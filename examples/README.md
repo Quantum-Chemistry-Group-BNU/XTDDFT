@@ -8,6 +8,8 @@ repository root.
 - `molecule/run_x2c_zeeman.py`: smallest X2C Zeeman smoke example. It builds
   only one-electron operators and does not run an SCF calculation.
 - `molecule/run_soc_si.py`: small N/6-31G end-to-end SOC-SI example.
+- `molecule/calc_analytic_nac.py`: CPU ROKS XTDA analytic couplings for
+  ground–excited and excited–excited state pairs of CH2.
 - `molecule/run_xsf_tda_down_cpu_simple.py`: complete CPU XSF-TDA workflow.
 - `molecule/run_xsf_tda_down_gpu_simple.py`: GPU counterpart; requires CUDA,
   CuPy and GPU4PySCF.
