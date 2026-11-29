@@ -415,7 +415,7 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
         dmHFb = xp.zeros_like(dmS)  # contract with F^{HF,\beta}
         dmS[:nc, :nc] = dmcc
         dmS[ni:, ni:] = dmvv
-        # dmS[ni:, :nc] = 2.0 * dmvc  # always zero
+        # shortcut: OO projection zeros the CV-OO trace term, add its orbital and nuclear derivatives for remove=False.
         dmHFa[:nc, nc:ni] = dmoca.T  # T_{iu}^{CO,\alpha} in \Delta Q_{ip}
         dmHFa[nc:ni, ni:] = dmvoa.T  # T_{ta}^{OV,\alpha} in \Delta Q_{tp}
         dmHFa[nc:ni, :nc] = dmoca  # T_{iu}^{CO,\alpha} in \Delta Q_{tp}
