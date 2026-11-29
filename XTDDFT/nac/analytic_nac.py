@@ -251,7 +251,8 @@ class AnalyticNAC(lib.StreamObject):
         xc_options = dict(max_memory=mf.max_memory)
         omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc, mol.spin)
         hybrid = hyb != 0 or alpha != 0
-        delta_a = td._should_use_delta_a(mf, td.ctx)
+        has_excited_pair = any(i > 0 and j > 0 and i != j for i, j in pairs)
+        delta_a = has_excited_pair and td._should_use_delta_a(mf, td.ctx)
         if delta_a:
             open_dm = coeff[:, opened] @ coeff[:, opened].T * 0.5
             # F_S
@@ -267,9 +268,8 @@ class AnalyticNAC(lib.StreamObject):
                 continue
 
             gamma = td.transition_density_matrix(i, j)
-            # 基态到激发态只有重叠项，轨道偏导的指标顺序是 gamma[q,p]。
+            # 基态到激发态的 Q 只来自轨道重叠项，指标顺序是 gamma[q,p]。
             q = gamma.T.copy()
-            relaxed = np.zeros_like(reference_spin_density)
             if i:
                 # 求Q部分的导数
                 gap = td.e[j - 1] - td.e[i - 1]
@@ -315,14 +315,13 @@ class AnalyticNAC(lib.StreamObject):
                     q += 2 * delta @ spin_fock
                     # 除外侧轨道外，单占轨道也进入修正项的全程交换密度。
                     q[opened] += (coeff.T @ mf.get_k(mol, delta_dm) @ coeff)[opened]
-                # 对核坐标求导的Fock部分
-                relaxed += t_ao / gap
                 # B[mu,nu,x] = B[nu,mu,x]，格点密度只取 D_sym = (D + D^T) / 2。
                 left_sym, right_sym = _sym(left_ao), _sym(right_ao)
 
             # 重叠和矩阵项已合进同一个 Q，每个态对只求解一次轨道响应。
             z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no)
-            relaxed += z_ao
+            # 两个不同的激发态之间，弛豫密度还包含 Fock 权重 T_ao / gap。
+            relaxed = z_ao if i == 0 else z_ao + t_ao / gap
             # \mathrm{fz}[\tau,0,\mu,\nu]=\sum_{g,y}u_Z^{\tau y}(g)B_{\mu\nu}^y(g).
             # \mathrm{fz}[\tau,k+1,\mu,\nu]=\sum_{g,y}u_Z^{\tau y}(g)\, \partial_k^{(1)}B_{\mu\nu}^y(g).
             # u_Z^{\tau y}(g)=w_g\sum_{\sigma,x}B_Z^{\sigma x}(g)f_{xy}^{\sigma\tau}(g)，
