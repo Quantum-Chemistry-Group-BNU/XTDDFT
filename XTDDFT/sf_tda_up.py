@@ -103,7 +103,7 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
     def __init__(self, mf, method, davidson=True, davidson_backend="cpu",
                  davidson_method="davidson",
                  collinear_samples=20, df_cache=None,
-                 davidson_matvec_batch_size=None):
+                 davidson_matvec_batch_size=None, *, davidson_verbose=True):
         if method not in (0, 1, 2):
             raise ValueError("method must be 0 (ALDA0), 1 (multicollinear), or 2 (collinear)")
         davidson_backend = davidson_backend.lower()
@@ -116,7 +116,8 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
             or collinear_samples < 1
         ):
             raise ValueError("collinear_samples must be a positive integer for method=1")
-        super().__init__(mf, method, davidson=davidson, df_cache=df_cache)
+        super().__init__(mf, method, davidson=davidson, df_cache=df_cache,
+                         davidson_verbose=davidson_verbose)
         logger.info("SF_TDA_up method=0 ALDA0, method=1 multicollinear, method=2 collinear")
         self.isf = 1
         self.davidson_backend = "cpu" if davidson_backend == "auto" else davidson_backend
@@ -366,11 +367,13 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
             self.mf, self.davidson_backend,
             vind, hdiag, x0, nroots,
             davidson_method=self.davidson_method,
+            davidson_verbose=self.davidson_verbose,
         )
         self.converged = converged
         self.e = xp.asarray(e)
         self.v = xp.asarray(_asnumpy(x1)).T
-        logger.info('SF_TDA_up {} converged: {}', self.davidson_method, converged)
+        if self.davidson_verbose:
+            logger.info('SF_TDA_up {} converged: {}', self.davidson_method, converged)
         return self.e, self.v
 
     def analyse(

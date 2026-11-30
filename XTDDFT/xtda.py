@@ -89,14 +89,15 @@ class XTDA(XTDDFT_base):
                  davidson_method="davidson",
                  so2st=True, dense_batch_size=64, jk_batch_size=None,
                  jk_block_split=False, use_delta_a=True, df_cache=None,
-                 davidson_matvec_batch_size=None):
+                 davidson_matvec_batch_size=None, *, davidson_verbose=True):
         if method != 0:
             raise NotImplementedError("XTDA currently implements method=0 spin-conserving response only.")
         davidson_backend = davidson_backend.lower()
         if davidson_backend not in ("cpu", "gpu", "auto"):
             raise ValueError("davidson_backend must be 'cpu', 'gpu', or 'auto'")
         davidson_method = _normalize_davidson_method(davidson_method)
-        super().__init__(mf, method, davidson=davidson, df_cache=df_cache)
+        super().__init__(mf, method, davidson=davidson, df_cache=df_cache,
+                         davidson_verbose=davidson_verbose)
         logger.info("XTDA spin-conserving TDA response")
         self.davidson_backend = "cpu" if davidson_backend == "auto" else davidson_backend
         self.davidson_method = davidson_method
@@ -390,6 +391,7 @@ class XTDA(XTDDFT_base):
             self.mf, self.davidson_backend,
             vind, hdiag, x0, nroots,
             davidson_method=self.davidson_method,
+            davidson_verbose=self.davidson_verbose,
         )
         self.converged = converged
         self.e = xp.asarray(e)
@@ -408,7 +410,8 @@ class XTDA(XTDDFT_base):
                     "after the Davidson solve, before property calculations.",
                     UserWarning, stacklevel=3,
                 )
-        logger.info("XTDA {} converged: {}", self.davidson_method, converged)
+        if self.davidson_verbose:
+            logger.info("XTDA {} converged: {}", self.davidson_method, converged)
         return self.e, self.v
 
     def _get_dense_integrals(self):

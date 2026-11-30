@@ -729,7 +729,8 @@ def _make_spinflip_vind(problem, vresp):
         return vs.reshape(zs.shape[0], -1)
     return vind
 
-def _cpu_davidson(vind, hdiag, x0, nroots, positive_eig_threshold=None):
+def _cpu_davidson(vind, hdiag, x0, nroots, positive_eig_threshold=None,
+                  *, verbose=lib.logger.DEBUG):
     def aop(xs):
         return _asnumpy(vind(xp.asarray(xs)))
 
@@ -748,9 +749,9 @@ def _cpu_davidson(vind, hdiag, x0, nroots, positive_eig_threshold=None):
         aop, x0, hdiag,
         tol=1e-8, lindep=1e-14,
         nroots=nroots, max_cycle=3000, max_space=max_space, pick=pick,
-        verbose=5
+        verbose=verbose,
     )
-def _krylov(vind, hdiag, x0, nroots):
+def _krylov(vind, hdiag, x0, nroots, *, verbose=lib.logger.DEBUG):
     try:
         from pyscf.tdscf._krylov_tools import krylov_solver
     except ImportError as err:
@@ -796,11 +797,12 @@ def _krylov(vind, hdiag, x0, nroots):
         extra_init=0,
         restart_iter=restart_iter,
         gram_schmidt=True,
-        verbose=5,
+        verbose=verbose,
     )
 
 
-def _gpu_davidson(vind, hdiag, x0, nroots, positive_eig_threshold=None):
+def _gpu_davidson(vind, hdiag, x0, nroots, positive_eig_threshold=None,
+                  *, verbose=lib.logger.DEBUG):
     cp = require_cupy()
     from gpu4pyscf.tdscf._lr_eig import eigh as lr_eigh
 
@@ -826,7 +828,7 @@ def _gpu_davidson(vind, hdiag, x0, nroots, positive_eig_threshold=None):
     return lr_eigh(
         vind, x0, precond,
         tol_residual=1e-7, lindep=1e-14,
-        nroots=nroots, pick=pick, max_cycle=3000, verbose=5
+        nroots=nroots, pick=pick, max_cycle=3000, verbose=verbose,
     )[:3]
 
 def _normalize_davidson_method(method):
@@ -837,26 +839,30 @@ def _normalize_davidson_method(method):
 
 
 def _run_davidson(mf, davidson_backend, vind, hdiag, x0, nroots,
-                  positive_eig_threshold=None, davidson_method="davidson"):
+                  positive_eig_threshold=None, davidson_method="davidson",
+                  *, davidson_verbose=True):
     davidson_method = _normalize_davidson_method(davidson_method)
+    verbose = lib.logger.DEBUG if davidson_verbose else lib.logger.QUIET
     if davidson_method == "krylov":
         if davidson_backend == "gpu" and not _is_gpu_mf(mf):
             raise RuntimeError("davidson_backend='gpu' requires the gpu backend/gpu4pyscf path.")
-        return _krylov(vind, hdiag, x0, nroots)
+        return _krylov(vind, hdiag, x0, nroots, verbose=verbose)
     if davidson_backend == "gpu":
         if not _is_gpu_mf(mf):
             raise RuntimeError("davidson_backend='gpu' requires the gpu backend/gpu4pyscf path.")
         return _gpu_davidson(
             vind, hdiag, x0, nroots,
-            positive_eig_threshold=positive_eig_threshold,
+            positive_eig_threshold=positive_eig_threshold, verbose=verbose,
         )
     return _cpu_davidson(
         vind, hdiag, x0, nroots,
-        positive_eig_threshold=positive_eig_threshold,
+        positive_eig_threshold=positive_eig_threshold, verbose=verbose,
     )
 
 class XTDDFT_base:
-    def __init__(self, mf, method, davidson=True, df_cache=None):
+    davidson_verbose = True
+
+    def __init__(self, mf, method, davidson=True, df_cache=None, *, davidson_verbose=True):
         self.mf = backend.cast(mf)
         occ = self.mf.mo_occ
         if getattr(occ, "ndim", None) == 1:
@@ -871,6 +877,7 @@ class XTDDFT_base:
         self.df_cache_config = _set_df_cache_config_on_mf(self.mf, df_cache)
         self.method = method
         self.davidson = davidson
+        self.davidson_verbose = davidson_verbose
         self.ctx = _build_sf_context(self.mf)
         self.__dict__.update(vars(self.ctx))
         self._fock_mo = None

@@ -189,6 +189,7 @@ class NAC(lib.StreamObject):
                 "davidson",
                 "davidson_backend",
                 "davidson_method",
+                "davidson_verbose",
                 "so2st",
                 "dense_batch_size",
                 "jk_batch_size",
@@ -304,7 +305,7 @@ class NAC(lib.StreamObject):
         return self.de
 
 
-def finite_difference_nac(mol, pairs, xc, step=1e-4, save=True):
+def finite_difference_nac(mol, pairs, xc, step=1e-4, save=True, *, davidson_verbose=True):
     """Compatibility entry point using physical states (0=ground, 1=S1, ...)."""
     pairs = _state_pairs(pairs)
     mf = dft.ROKS(mol)
@@ -315,7 +316,7 @@ def finite_difference_nac(mol, pairs, xc, step=1e-4, save=True):
     if not mf.converged:
         raise RuntimeError("ROKS did not converge")
 
-    td = XTDA(mf, davidson=True, davidson_backend="cpu")
+    td = XTDA(mf, davidson=True, davidson_backend="cpu", davidson_verbose=davidson_verbose)
     td.kernel(nstates=int(pairs.max()))
     energies = _asnumpy(td.e[:int(pairs.max())]).copy()
     nac_driver = NAC(td, pairs, step)

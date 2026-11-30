@@ -1,8 +1,10 @@
 """Regression checks for public vectors, root selection, and saved units."""
+import sys
 from types import SimpleNamespace
 
 import numpy as np
-from pyscf import dft, gto
+import pytest
+from pyscf import dft, gto, lib
 from pyscf.pbc import gto as pbcgto
 
 from XTDDFT.XTDDFT.xtda import XTDA
@@ -45,6 +47,28 @@ def test_pbc_davidson_keeps_negative_and_small_roots():
     np.testing.assert_allclose(td.e, hdiag[:2], atol=1e-12)
     dense_e, _ = td._diagonalize_dense(np.diag(hdiag), 2)
     np.testing.assert_allclose(dense_e, hdiag[:2], atol=1e-12)
+
+
+@pytest.mark.parametrize("method, marker", [
+    ("davidson", "|r|="), ("krylov", "Krylov Solver Starts"),
+])
+def test_xtda_davidson_verbose_switch(capfd, monkeypatch, method, marker):
+    monkeypatch.setattr(lib.StreamObject, "stdout", sys.stdout)
+    mol = gto.M(atom="C 0 0 0; H 0 .95 .15; H .1 -.75 .65",
+                basis="sto-3g", spin=2, verbose=0)
+    mf = dft.ROKS(mol, xc="HF").run()
+    verbose = XTDA(mf, davidson_method=method)
+    quiet = XTDA(mf, davidson_method=method, davidson_verbose=False)
+    capfd.readouterr()
+
+    verbose.kernel(nstates=2)
+    assert marker in capfd.readouterr().out
+    quiet.kernel(nstates=2)
+    captured = capfd.readouterr()
+    assert marker not in captured.out
+    assert "converged:" not in captured.err
+    np.testing.assert_array_equal(quiet.converged, verbose.converged)
+    np.testing.assert_allclose(quiet.e, verbose.e)
 
 
 def test_nac_compatibility_saves_hartree(monkeypatch, tmp_path):

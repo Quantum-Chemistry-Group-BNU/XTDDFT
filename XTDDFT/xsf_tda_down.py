@@ -125,7 +125,8 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                  collinear_samples=60, delta_a_jk_batch_size=None,
                  delta_a_diag_j_batch_size=None, df_cache=None,
                  delta_a_diag_method="response", delta_a_diag_df_aux_batch_size=256,
-                 delta_a_diag_df_backend="auto", davidson_matvec_batch_size=None,):
+                 delta_a_diag_df_backend="auto", davidson_matvec_batch_size=None,
+                 *, davidson_verbose=True):
         """SA=0: SF-TDA
            SA=1: only add diagonal block for dA
            SA=2: add all dA except for OO block
@@ -137,7 +138,8 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         if davidson_backend not in ("cpu", "gpu", "auto"):
             raise ValueError("davidson_backend must be 'cpu', 'gpu', or 'auto'")
         davidson_method = _normalize_davidson_method(davidson_method)
-        super().__init__(mf, method, davidson=davidson, df_cache=df_cache)
+        super().__init__(mf, method, davidson=davidson, df_cache=df_cache,
+                         davidson_verbose=davidson_verbose)
         logger.info("XSF_TDA_down method=0 ALDA0, method=1 multicollinear, method=2 collinear")
         self.isf = -1
         # spin flip down
@@ -1273,11 +1275,13 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             self.mf, self.davidson_backend,
             vind, hdiag, x0, nroots,
             davidson_method=self.davidson_method,
+            davidson_verbose=self.davidson_verbose,
         )
         self.converged = converged
         self.e = xp.asarray(e)
         self.v = xp.asarray(_asnumpy(x1)).T
-        logger.info(f'XSF_TDA_down {self.davidson_method} converged: {converged}\n')
+        if self.davidson_verbose:
+            logger.info(f'XSF_TDA_down {self.davidson_method} converged: {converged}\n')
         return self.e, self.v
 
     def _split_analysis_vectors(self, value):

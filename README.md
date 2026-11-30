@@ -51,6 +51,12 @@ GPU option requires a GPU4PySCF reference
 object and a working CUDA runtime. The repository pytest configuration forces
 tests to use the CPU backend for reproducible local and GitHub Actions runs.
 
+`XTDA`, `SF_TDA_up`, and `XSF_TDA_down` print eigensolver diagnostics by
+default (`davidson_verbose=True`). Pass `davidson_verbose=False` to silence
+the Davidson or Krylov solver log. The same option is available on `SOCSI`
+and the finite-difference gradient and NAC helpers. Displaced NAC solves
+inherit the setting from the reference XTDA solver.
+
 ## Response methods
 
 All three solvers accept a converged PySCF ROKS or UKS reference. Their
