@@ -24,6 +24,7 @@ basis = "sto-3g"
 xc = "b3lyp"
 charge = 0
 spin = 2  # N_alpha - N_beta
+use_delta_a = True  # Include the Delta A correction in XTDA and analytic NAC.
 pairs = [(0, 1), (2, 3)]  # State 0 is the ROKS reference.
 # ===========================
 
@@ -36,7 +37,7 @@ def main():
     mf.grids.level = 4
     mf.kernel()
 
-    td = XTDA(mf, davidson=False)
+    td = XTDA(mf, davidson=False, use_delta_a=use_delta_a)
     td.kernel(nstates=max(max(pair) for pair in pairs))
     couplings = AnalyticNAC(td, pairs=pairs).kernel()
 

@@ -211,7 +211,8 @@ class AnalyticNAC(lib.StreamObject):
 
     After td.kernel(), call AnalyticNAC(td, pairs).kernel(). State 0 denotes
     the reference determinant. XC derivatives follow the fixed-grid ROKS
-    gradient convention.
+    gradient convention. Set use_delta_a on XTDA before td.kernel() to control
+    the Delta A correction in both the excitation matrix and its derivative.
     """
 
     def __init__(self, td, pairs=(0, 1)):
@@ -252,7 +253,10 @@ class AnalyticNAC(lib.StreamObject):
         omega, alpha, hyb = mf._numint.rsh_and_hybrid_coeff(mf.xc, mol.spin)
         hybrid = hyb != 0 or alpha != 0
         has_excited_pair = any(i > 0 and j > 0 and i != j for i, j in pairs)
-        delta_a = has_excited_pair and td._should_use_delta_a(mf, td.ctx)
+        # 与解析梯度共用 XTDA 的开关，使矩阵求解和导数使用同一设置。
+        delta_a = has_excited_pair and td._should_use_delta_a(
+            mf, td.ctx, enabled=td.use_delta_a,
+        )
         if delta_a:
             open_dm = coeff[:, opened] @ coeff[:, opened].T * 0.5
             # F_S

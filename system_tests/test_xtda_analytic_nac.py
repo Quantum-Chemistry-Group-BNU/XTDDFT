@@ -1,13 +1,15 @@
 """Regression for analytic molecular ROKS XTDA nonadiabatic couplings."""
 
 import numpy as np
+import pytest
 from pyscf import dft, gto
 
 from XTDDFT.XTDDFT.nac.analytic_nac import AnalyticNAC
 from XTDDFT.XTDDFT.xtda import XTDA
 
 
-def test_analytic_nac_matches_finite_difference():
+@pytest.mark.parametrize("use_delta_a", [True, False])
+def test_analytic_nac_matches_finite_difference(use_delta_a):
     mol = gto.M(
         atom="C 0.00 0.00 0.00; H 0.00 0.95 0.15; H 0.10 -0.75 0.65",
         basis="sto-3g",
@@ -23,7 +25,7 @@ def test_analytic_nac_matches_finite_difference():
     mf.kernel()
     assert mf.converged
 
-    td = XTDA(mf, davidson=False)
+    td = XTDA(mf, davidson=False, use_delta_a=use_delta_a)
     td.kernel(nstates=3)
     pairs = [(0, 1), (2, 3)]
     analytic = AnalyticNAC(td, pairs=pairs + [(3, 2)]).kernel()
