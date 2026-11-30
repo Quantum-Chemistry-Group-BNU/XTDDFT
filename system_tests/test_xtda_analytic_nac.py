@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from pyscf import dft, gto
 
-from XTDDFT.XTDDFT.nac.analytic_nac import AnalyticNAC
+from XTDDFT.XTDDFT.nac.nac_roks_sc import AnalyticNAC
 from XTDDFT.XTDDFT.xtda import XTDA
 
 

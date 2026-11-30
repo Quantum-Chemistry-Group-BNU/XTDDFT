@@ -2,20 +2,18 @@
 
 import numpy as np
 from pyscf import lib
-from pyscf.grad import tdrks as tdrks_grad
-from scipy.sparse.linalg import LinearOperator, gmres
 
 from ..base import _get_mo_fock, _is_gpu_mf, mf_info
 from ..grad import _reference_family
-from ..grad._backend import cpu_df_get_jk, validate_gradient_backend
-from ..grad.gradient_roks_sc import SC_gradient, _RO2U, _contract_xc_kernel
+from ..grad._backend import validate_gradient_backend
+from ..grad.gradient_roks_sc import _RO2U, _contract_xc_kernel
 from ..xtda import XTDA, _st2so
 from ...utils.hxc_part import _add_spin_conserving_jk
+from ...utils.nac_tools import (
+    _contract_eri, _contract_one_electron, _contract_xc_derivative,
+    _roks_multipliers, _sym, _xc_grid_blocks,
+)
 from .nac import _check_solution, _state_pairs
-
-
-def _sym(matrix):
-    return (matrix + matrix.swapaxes(-1, -2)) * 0.5
 
 
 def _spin_amplitudes(td, i, j):
@@ -40,24 +38,8 @@ def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density):
     if xctype == "HF":
         return result
 
-    eval_mat = {
-        "LDA": tdrks_grad._lda_eval_mat_,
-        "GGA": tdrks_grad._gga_eval_mat_,
-        "MGGA": tdrks_grad._mgga_eval_mat_,
-    }.get(xctype)
-    if eval_mat is None or mf.do_nlc():
-        raise NotImplementedError(f"Analytic NAC XC derivatives are unavailable for {mf.xc}")
-
-    # 与 ROKS 梯度一致，先取跃迁密度的对称部分，再计算格点密度。
     densities = (_sym(left), _sym(right), fock_density)
-    shls_slice, ao_loc = (0, mol.nbas), mol.ao_loc_nr()
-    ao_deriv = 1 if xctype == "LDA" else 2
-    for ao, mask, weight, _ in ni.block_loop(mol, mf.grids, nao, ao_deriv, mf.max_memory):
-        ao_value = ao[0] if xctype == "LDA" else ao
-        rho = np.asarray([
-            ni.eval_rho2(mol, ao_value, coeff, occupation, mask, xctype, with_lapl=False)
-            for coeff, occupation in zip(spin_coeff, occ)
-        ])
+    for ao_value, mask, weight, rho, integrate in _xc_grid_blocks(mf, spin_coeff, occ):
         # 固定核坐标和格点，kxc = ∂fxc[sigma,x,tau,y] / ∂rho[kappa,z]。
         # ∂fxc/∂C[lambda,p] = sum_{kappa,z} kxc * ∂rho[kappa,z]/∂C[lambda,p]。
         # ∂rho[kappa,z]/∂C[lambda,p] = 2 n[kappa,p] sum_nu B[lambda,nu,z] C[nu,p]。
@@ -81,7 +63,7 @@ def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density):
         # 三阶核对应的 AO 矩阵值 K_xc[kappa,mu,nu] = sum_{g,z} B[mu,nu,z] field[kappa,z,g]。
         for matrices, field in zip(result, fields):
             for spin in range(2):
-                eval_mat(mol, matrices[spin], ao, field[spin], mask, shls_slice, ao_loc)
+                integrate(matrices[spin], field[spin])
 
     # AO 空间导数乘负号后得到基函数中心的导数。
     for matrices in result:
@@ -101,109 +83,6 @@ def _delta_weight(left, right, core, virtual, spin):
     weight[core, core] = _sym(c2 * (a.T @ c) + c1 * (b.T @ d) + c3 * (a.T @ d + b.T @ c))
     weight[virtual, virtual] = _sym(c1 * (a @ c.T) + c2 * (b @ d.T) + c3 * (a @ d.T + b @ c.T))
     return weight
-
-
-def _contract_eri(mf_grad, rows_by_atom, left, right, exchange=None):
-    r"""固定 AO 矩阵系数，求库仑或交换积分收缩的核坐标导数。
-
-    left[n] 和 right[n] 是第 n 对 AO 矩阵 U_n、V_n。
-    两个输入的形状均为 (n_pair, nao, nao)，输出 result[A, k] 为所有
-    密度对在核坐标 xi = R[A,k] 上的贡献之和，形状为 (natm, 3)。
-
-    exchange=None 时，库仑分支计算
-    \sum_{n,\mu\nu\lambda\eta} (U_n)_{\mu\nu}(V_n)_{\lambda\eta}
-        \partial_\xi (\mu\nu|\lambda\eta)_{\mathrm{full}}。
-    传入 (omega, alpha, hyb) 时，交换分支改用积分排列
-    (\mu\lambda|\nu\eta)，全程项乘 hyb，程分离项乘 alpha - hyb。
-    程分离项在 omega 非零时加入。偏导只作用于积分。
-
-    get_j 和 get_k 返回积分中第一个 AO 的中心导数，rows_by_atom[A]
-    选出属于原子 A 的 AO 行。J 分支先将 U_n、V_n 对称化，因而每对
-    积分指标内的两个 AO 导数可以合并为两倍的单侧导数。get_j 按
-    [left, right] 计算，J'[U_n] 与 V_n 收缩，J'[V_n] 与 U_n 收缩，
-    所以权重按 [2*right, 2*left] 排列。K 分支用原矩阵与转置矩阵
-    分别收缩，计入四个 AO 中心的导数。密度拟合时再加辅助基响应。
-    """
-    fitted = getattr(mf_grad.base, "with_df", None) is not None
-    if fitted:
-        mf_grad.auxbasis_response = True
-    count = len(left)
-    indices = np.arange(count)
-    if exchange is None:
-        left, right = _sym(left), _sym(right)
-        derivative = mf_grad.get_j(dm=np.concatenate((left, right)), hermi=0)
-        weights = np.concatenate((right, left)) * 2
-        aux_left = indices
-    else:
-        left_t, right_t = left.swapaxes(-1, -2), right.swapaxes(-1, -2)
-        dm = np.concatenate((left, right, left_t, right_t))
-        omega, alpha, hyb = exchange
-        if fitted:
-            derivative = cpu_df_get_jk(mf_grad, dm, hyb, alpha, omega, with_j=False)[1]
-        else:
-            derivative = hyb * mf_grad.get_k(dm=dm, hermi=0)
-            if omega != 0 and alpha != hyb:
-                derivative += (alpha - hyb) * mf_grad.get_k(dm=dm, hermi=0, omega=omega)
-        weights = np.concatenate((right, left, right_t, left_t))
-        # DF exchange weights contract the first density in trace order.
-        aux_left = indices + 2 * count
-
-    result = np.asarray([
-        np.einsum("sxpq,spq->x", derivative[:, :, rows], weights[:, rows])
-        for rows in rows_by_atom
-    ])
-    if fitted:
-        aux_right = indices + count
-        result += (derivative.aux[aux_left, aux_right]
-                   + derivative.aux[aux_right, aux_left]).sum(axis=0)
-    return result
-
-
-def _roks_multipliers(q, coeff, occ, fock, response, nc, no):
-    """Solve the VC/VO/OC equation and back-substitute the symmetric W."""
-    ni = nc + no
-    core, opened, virtual = slice(nc), slice(nc, ni), slice(ni, None)
-    blocks = ((virtual, core), (virtual, opened), (opened, core))
-    nv = coeff.shape[1] - ni
-
-    def pack(matrix):
-        return np.concatenate([matrix[r, c].ravel() for r, c in blocks])
-
-    def projected_fock(vector):
-        vc, vo, oc = np.split(vector, [nv * nc, nv * ni])
-        z = np.zeros_like(fock)
-        z[:, virtual, core] = vc.reshape(nv, nc)
-        z[0, virtual, opened] = vo.reshape(nv, no)
-        z[1, opened, core] = oc.reshape(no, nc)
-        z = _sym(z)
-        z_ao = coeff @ z @ coeff.T
-        z_q = 2 * (z @ fock + occ[:, :, None] * (coeff.T @ response(z_ao) @ coeff))
-        return z_ao, z_q.sum(axis=0)
-
-    def matvec(vector):
-        _, z_q = projected_fock(vector)
-        # 用 qp 方程减去 pq 方程，消去对称的 W。
-        return pack(z_q.T - z_q)
-
-    rhs = pack(q - q.T)
-    if not rhs.size or not np.any(rhs):
-        return np.zeros((2, coeff.shape[0], coeff.shape[0])), _sym(q) * 0.5
-
-    energies = fock.diagonal(axis1=1, axis2=2)
-    gaps = energies[:, :, None] - energies[:, None, :]
-    occupations = occ[:, None, :] - occ[:, :, None]
-    diagonal = pack((gaps * occupations).sum(axis=0))
-    diagonal = np.where(abs(diagonal) < 1e-8, np.copysign(1e-8, diagonal), diagonal)
-    shape = (rhs.size, rhs.size)
-    z, info = gmres(
-        LinearOperator(shape, matvec=matvec, dtype=rhs.dtype), rhs,
-        M=LinearOperator(shape, matvec=lambda v: v / diagonal, dtype=rhs.dtype),
-        rtol=SC_gradient.cphf_conv_tol, maxiter=SC_gradient.cphf_max_cycle,
-    )
-    if info != 0:
-        raise RuntimeError(f"Z-vector GMRES failed: info={info}")
-    z_ao, z_q = projected_fock(z)
-    return z_ao, _sym(q + z_q) * 0.5
 
 
 class AnalyticNAC(lib.StreamObject):
@@ -362,28 +241,15 @@ class AnalyticNAC(lib.StreamObject):
                 # 加上 ΔA 的全程交换积分导数 K_full^xi(D_O, D_delta)，D_delta 已包含 1/gap。
                 de += _contract_eri(mf_grad, rows_by_atom, open_dm[None], delta_dm[None], (0, 1, 1))
 
-            # 单侧 AO 导数只取当前原子的 AO 行，einsum 中 x 是笛卡尔方向。
-            for atom, rows in enumerate(rows_by_atom):
-                # d_h = sum_{mu,nu} h^xi[mu,nu] P_rel_ch[mu,nu]，hcore_deriv 已给出完整导数。
-                de[atom] += np.einsum("xpq,pq->x", hcore_deriv(atom), relaxed_charge)
-                # d_S 用左侧 AO 重叠导数乘 metric = C (gamma^T - 2 W) C^T。
-                de[atom] += np.einsum("xpq,pq->x", s1[:, rows], metric[rows])
-                # d_xc,outer 对 XC 势矩阵外侧的 AO 求导，权重为 relaxed = P_rel。
-                # vxc[sigma,k+1,mu,nu] = sum_{g,y} w_g v_y^sigma(g) ∂_k^(1) B[mu,nu,y](g)。
-                # P_rel 对称，单侧 AO 导数乘 2 就计入两侧。
-                de[atom] += 2 * np.einsum("sxpq,spq->x", vxc[:, 1:, rows], relaxed[:, rows])
-                # d_xc,rho 来自参考格点密度的变化，density_xc 已合并相应的单侧导数通道。
-                # 激发态对用 fz[:, 1:] + (ft[:, 1:] + kxc[:, 1:]) / gap。
-                # 它乘参考态 AO 密度 P，因子 2 合并 P 所乘的两个 AO 的导数。
-                de[atom] += 2 * np.einsum("sxpq,spq->x", density_xc[:, :, rows], reference_spin_density[:, rows])
-                if i:
-                    # d_xc,LR 来自 M_xc/gap 中对 B_L 和 B_R 分别求导。
-                    # fl 配 right_sym，对右侧 B_R 求导。fr 配 left_sym，对左侧 B_L 求导。
-                    # 交换 mu、nu 后，sum D * ∂B = 2 sum D_sym * ∂_left B，故乘 2 / gap。
-                    de[atom] += 2 / gap * (
-                        np.einsum("sxpq,spq->x", fl[:, 1:, rows], right_sym[:, rows])
-                        + np.einsum("sxpq,spq->x", fr[:, 1:, rows], left_sym[:, rows])
-                    )
+            de += _contract_one_electron(
+                hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
+                relaxed, vxc, density_xc,
+            )
+            if i:
+                de += (
+                    _contract_xc_derivative(fl[:, 1:], right_sym, rows_by_atom)
+                    + _contract_xc_derivative(fr[:, 1:], left_sym, rows_by_atom)
+                ) / gap
             results[i, j] = de
 
         self.de = {

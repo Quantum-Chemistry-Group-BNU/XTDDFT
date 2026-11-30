@@ -9,7 +9,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "8")
 
 from pyscf import dft, gto
 
-from XTDDFT.XTDDFT.nac.analytic_nac import AnalyticNAC
+from XTDDFT.XTDDFT.nac.nac_roks_sc import AnalyticNAC
 from XTDDFT.XTDDFT.xtda import XTDA
 from XTDDFT.utils.backend import set_backend
 

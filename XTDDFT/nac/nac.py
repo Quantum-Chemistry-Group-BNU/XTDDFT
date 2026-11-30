@@ -125,9 +125,9 @@ def _check_solution(td, nstates):
     if td.e is None or td.v is None:
         raise RuntimeError("Run td.kernel() before calculating NACs")
     if td.v.shape[1] < nstates or len(td.e) < nstates:
-        raise ValueError(f"NAC requires at least {nstates} XTDA roots")
+        raise ValueError(f"NAC requires at least {nstates} excited-state roots")
     if td.converged is not None and not np.all(_asnumpy(td.converged)):
-        raise RuntimeError("XTDA did not converge")
+        raise RuntimeError("The excited-state solver did not converge")
 
 
 class NAC(lib.StreamObject):
