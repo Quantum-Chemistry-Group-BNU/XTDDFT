@@ -179,7 +179,20 @@ def test_sf_up_hole_transition_uses_bra_ket_index_order(monkeypatch):
 
     expected = np.zeros((6, 6))
     expected[4, 3] = -1.0
-    np.testing.assert_array_equal(method.transition_density_matrix(0, 1), expected)
+    np.testing.assert_array_equal(method.transition_density_matrix(1, 2), expected)
+    np.testing.assert_array_equal(method.transition_density_matrix(2, 1), expected.T)
+    np.testing.assert_array_equal(method.transition_density_matrix(0, 1), np.zeros((6, 6)))
+    np.testing.assert_array_equal(method.transition_density_matrix(1, 0), np.zeros((6, 6)))
+    default = method.transition_density_matrix()
+    assert default[2, 2] == 1 and default[3, 3] == -1
+    singular_values, holes, particles = method.nto(1, 2)
+    np.testing.assert_allclose((particles * singular_values) @ holes.T, expected)
+    with pytest.raises(ValueError, match="physical state 0"):
+        method.transition_density_matrix(None, 1)
+    with pytest.raises(ValueError, match="at least one"):
+        method.transition_density_matrix(0, 0)
+    with pytest.raises(IndexError, match="out of range"):
+        method.transition_density_matrix(0, 3)
 
     operator = np.arange(27.0).reshape(3, 3, 3)
     monkeypatch.setattr(sf_tda_up, "_as_cpu_mf", lambda mf: mf)

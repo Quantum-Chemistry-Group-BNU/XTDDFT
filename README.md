@@ -122,13 +122,15 @@ singular_values, holes, particles = td.nto(state_f=1, state_i=0)
 blocks = td.block_nto(state=0)
 ```
 
-`transition_density_matrix`, `transition_dipole_matrix`, `nto`, and
-`block_nto` are also available on the SF-TDA and XSF-TDA solvers. SF-TDA
-uses zero-based excited-root indices and accepts `None` for the reference;
-its spin-independent reference-to-SF transition density is zero. XSF-TDA
-uses physical excited-state labels 1, 2, ...; its spin-free transition-density
-representation does not include state 0. Returned matrices use restricted
-C|O|V MO order or unrestricted alpha|beta spin-MO order, as appropriate.
+`transition_density_matrix` and `nto` also use physical state labels on
+the spin-flip solvers. SF-TDA-up returns a zero reference-to-excited
+transition density for pairs containing state 0 and an excited state.
+XSF-TDA-down accepts excited states only. SF-TDA-up returns matrices in
+alpha|beta spin-MO order. XSF-TDA-down uses C|O|V order for restricted
+references and alpha|beta spin-MO order for unrestricted references.
+`block_nto(state=0)` selects the first excited root by its zero-based
+array index on both spin-flip solvers. Both also provide
+`transition_dipole_matrix()` in excited-root array order.
 
 ## Excited-state gradients
 

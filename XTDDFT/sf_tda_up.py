@@ -464,20 +464,27 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
         nmo_b = int(mo_coeff[1].shape[1])
         return np.zeros((nmo_a + nmo_b, nmo_a + nmo_b), dtype=dtype)
 
-    def transition_density_matrix(self, state_f=0, state_i=0):
-        """Spin-MO transition density matrix for S+1 SF-TDA-UP states.
+    def transition_density_matrix(self, state_f=1, state_i=1):
+        """Normal-ordered spin-MO transition density using physical state labels.
 
-        ``state_i=None`` or ``state_f=None`` denotes the reference determinant.
-        The spin-independent one-body operator does not connect the reference
-        to SF-UP states, so those transition densities are zero.
+        State 0 is the reference determinant. Excited states start at 1.
+        A reference-to-excited transition density is zero in either direction
+        by spin selection. For identical excited states, return the density
+        change relative to the reference.
         """
-        if state_f is None and state_i is None:
-            raise ValueError("At least one of state_f/state_i must be an excited-state index")
         if state_f is None or state_i is None:
+            raise ValueError("use physical state 0 for the reference state")
+        state_f, state_i = int(state_f), int(state_i)
+        if min(state_f, state_i) < 0:
+            raise ValueError("physical state labels must be nonnegative")
+        if state_f == 0 and state_i == 0:
+            raise ValueError("at least one state must be an excited state")
+        if state_f == 0 or state_i == 0:
+            self._checked_state_index(max(state_f, state_i) - 1)
             return self._empty_transition_density_matrix()
 
-        amp_f = self._state_amplitude(state_f)
-        amp_i = self._state_amplitude(state_i)
+        amp_f = self._state_amplitude(state_f - 1)
+        amp_i = self._state_amplitude(state_i - 1)
         gamma = self._empty_transition_density_matrix(dtype=np.result_type(amp_f, amp_i))
         ctx = self.ctx
         vir_a = _asnumpy(ctx.viridx_a).astype(int)
@@ -489,8 +496,8 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
         gamma[np.ix_(beta + occ_b, beta + occ_b)] -= contract("ia,ja->ji", amp_f.conj(), amp_i)
         return gamma
 
-    def nto(self, state_f=0, state_i=0, nroots=None):
-        """Natural transition orbitals from the SF-TDA-UP transition density."""
+    def nto(self, state_f=1, state_i=1, nroots=None):
+        """Natural transition orbitals using the transition density's physical labels."""
         gamma = self.transition_density_matrix(state_f=state_f, state_i=state_i)
         particles, singular_values, holes_h = np.linalg.svd(gamma, full_matrices=False)
         holes = holes_h.conj().T
@@ -502,7 +509,7 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
         return singular_values, holes, particles
 
     def block_nto(self, state=0, nroots=None):
-        """SVD channel of the SF-TDA-UP spin-flip CV block."""
+        """SVD channel of the spin-flip CV block for a zero-based root index."""
         amp = self._state_amplitude(state)
         particles_local, singular_values, holes_h = np.linalg.svd(amp.T, full_matrices=False)
         holes_local = holes_h.conj().T

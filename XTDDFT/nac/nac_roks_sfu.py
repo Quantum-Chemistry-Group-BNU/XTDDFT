@@ -86,7 +86,7 @@ class AnalyticNAC(lib.StreamObject):
                 left[core, virtual] = vectors[:, i - 1].reshape(td.nc, td.nv)
                 right[core, virtual] = vectors[:, j - 1].reshape(td.nc, td.nv)
                 left_ao, right_ao = (coeff @ x @ coeff.T for x in (left, right))
-                transition = td.transition_density_matrix(i - 1, j - 1)
+                transition = td.transition_density_matrix(state_f=i, state_i=j)
                 gamma_spin = np.stack((transition[:nmo, :nmo], transition[nmo:, nmo:]))
                 gamma = gamma_spin.sum(axis=0)
                 t = _sym(gamma_spin)
