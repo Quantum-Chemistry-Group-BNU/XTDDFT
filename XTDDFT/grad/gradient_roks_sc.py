@@ -72,11 +72,46 @@ def jk_energies_per_atom(
     return ejk
 
 
-# dmov, dmoo in AO-representation
-# Note spin-trace is applied for fxc, kxc
-#TODO: to include the response of grids
 def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                         with_kxc=True, max_memory=2000):
+    """在固定格点上收缩参考态的纵向半局域 XC 势和核。
+
+    参考密度 ρ_z^σ(g) 由 td_grad.base._scf 的轨道和占据数给出。
+    v、f、k 均在该参考密度处求值。
+    z 是密度、梯度或动能密度分量，σ 是自旋，g 是求积权重为 w_g 的格点。
+    B^z_{μν}(g) 是该分量对应的 AO 积，例如 B^0_{μν} = χ_μ χ_ν。
+
+    dmvo、dmoo 是形状为 (2, nao, nao) 的 AO 权重矩阵，依次存 α、β。
+    dmvo 先取对称部分。可选的 dmoo 按对称矩阵传入。对任一输入 Y，定义
+    ρ^σ_{Y,z}(g) = Σ_{μν} Y^σ_{μν} B^z_{μν}(g)。
+    记 v_z^σ = ∂ε_XC/∂ρ_z^σ、f^{στ}_{zy} = ∂v_z^σ/∂ρ_y^τ，
+    k^{στκ}_{zyl} = ∂f^{στ}_{zy}/∂ρ_l^κ。四个返回值各自使用以下格点权重 u。
+
+    f1vo、f1oo
+        u_y^τ[Y](g) = w_g Σ_{σ,z} ρ^σ_{Y,z}(g) f^{στ}_{zy}(g)。
+        f1vo 取 Y=dmvo。f1oo 取 Y=dmoo，省略 dmoo 时返回 None。
+    v1ao
+        u_z^σ(g) = w_g v_z^σ(g)。with_vxc=False 时返回 None。
+    k1ao
+        u_l^κ[Y,Z](g) = w_g Σ_{σ,z,τ,y} ρ^σ_{Y,z}(g) ρ^τ_{Z,y}(g) k^{στκ}_{zyl}(g)。
+        此处双线性收缩取 Y=Z=dmvo。with_kxc=False 时返回 None。
+
+    每个启用的数组 M 的形状为 (2, 4, nao, nao)，第一轴是收缩后保留的输出自旋。
+    M[τ,0,μ,ν] = Σ_{g,y} u_y^τ(g) B^y_{μν}(g)。
+    M[τ,1:4,μ,ν] 按 x、y、z 存同一收缩对左侧 AO 中心的导数，
+    即将 B^y_{μν} 换为单侧 b^y_{μν}。积分函数计算的是电子坐标导数，
+    所以保存前对这三个槽取负。返回值供调用处按原子 AO 行收缩。
+
+    对任意固定的 AO 权重 Y，势矩阵 V^σ_{μν} = Σ_{g,z} w_g v_z^σ B^z_{μν}
+    的显式核导数满足
+    Σ_{σ,μν} Y^σ_{μν} ∂_ξ V^σ_{μν}
+        = Σ_{g,σ,z} w_g v_z^σ ∂_ξρ^σ_{Y,z} + Σ_{g,τ,y} u_y^τ[Y] ∂_ξρ_y^τ。
+    第一项来自 AO 积的变化，第二项来自 XC 势随参考密度的变化。
+    见 sftda_up_analytic_nac.pdf 式 (49)–(51) 的单侧矩阵及按原子收缩形式。
+
+    LDA、GGA、MGGA 沿用 mf.grids 的坐标和权重。HF 的已启用数组为零，
+    含非局域相关项的半局域路径会抛出 NotImplementedError。
+    """
     mol = td_grad.mol
     mf = td_grad.base._scf
     grids = mf.grids

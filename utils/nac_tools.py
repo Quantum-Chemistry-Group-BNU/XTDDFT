@@ -1,43 +1,82 @@
-"""AO derivative contractions shared by molecular ROKS NAC drivers."""
+"""分子 ROKS 解析 NAC 共用的 AO 收缩和乘子求解。
+
+下文式号沿用 sftda_up_analytic_nac.pdf。XSF-TDA 的对应推导见
+xsftda_analytic_nac.pdf 式 (35)–(42) 和 (44)–(60)。
+p,q 表示 MO，μ,ν,λ,η 表示 AO，
+σ,τ 依次表示 α、β，ξ = R[A,k] 表示原子 A 的第 k 个笛卡尔坐标。
+核导数在参考构型求值，固定轨道系数、AO 密度权重和积分格点及其权重。
+"""
 
 import numpy as np
+from pyscf import lib
 from pyscf.dft import numint2c
 from pyscf.grad import tdrks as tdrks_grad
 from scipy.sparse.linalg import LinearOperator, gmres
 
-from ..XTDDFT.base import _get_k
+from ..XTDDFT.base import _get_j, _get_jk, _get_k
 from ..XTDDFT.grad._backend import cpu_df_get_jk
 from ..XTDDFT.grad.gradient_roks_sc import SC_gradient
 from .hxc_part import (
-    _alda0_rho_and_denom, alda0_kernel_and_density_derivative,
+    _alda0_rho_and_denom, _use_short_range_k, alda0_kernel_and_density_derivative,
     mcfun_eval_xc_adapter_sf,
 )
 
 
 def _sym(matrix):
+    """对末尾两个轨道轴取 sym(M) = (M + M^T) / 2。"""
     return (matrix + matrix.swapaxes(-1, -2)) * 0.5
 
 
+def _nac_exchange_params(omega, alpha, hyb, *, davidson, dense_omega_tol=0.0):
+    """选择参考态 Fock 和激发态矩阵 A 各自使用的交换积分参数。
+
+    每组 (omega, alpha, hyb) 表示 hyb * K_full + (alpha - hyb) * K_omega。
+    omega 为正时 K_omega 取长程积分，为负时取短程积分。
+    纯短程形式 (-omega, hyb, 0) 只留下 hyb * K_SR。
+    reference_exchange 用于参考态密度与弛豫密度的交换导数。
+    transition_exchange 用于左右跃迁势及跃迁密度对的交换导数。
+    """
+    exchange = (omega, alpha, hyb)
+    short_range = (-omega, hyb, 0.0)
+    # PySCF 构造参考 Fock 时，对只有短程交换的泛函直接使用短程积分。
+    reference_exchange = short_range if omega and alpha == 0 else exchange
+    # 只有短程 HF 交换时，dense 用全程减长程，Davidson 直接算短程。
+    # 两种写法的 DF 拟合度量不同，求导需沿用构造 A 或计算 A @ X 时的积分。
+    omega_tol = 1e-10 if davidson else dense_omega_tol
+    transition_exchange = (omega if abs(omega) > omega_tol else 0.0, alpha, hyb)
+    if davidson and _use_short_range_k(omega, alpha, hyb):
+        transition_exchange = short_range
+    return reference_exchange, transition_exchange
+
+
 def _contract_eri(mf_grad, rows_by_atom, left, right, exchange=None):
-    r"""固定 AO 矩阵系数，求库仑或交换积分收缩的核坐标导数。
+    """展开式 (46)–(47) 中两组固定 AO 矩阵的积分导数收缩。
 
-    left[n] 和 right[n] 是第 n 对 AO 矩阵 U_n、V_n。
-    两个输入的形状均为 (n_pair, nao, nao)，输出 result[A, k] 为所有
-    密度对在核坐标 xi = R[A,k] 上的贡献之和，形状为 (natm, 3)。
+    left[n] = U、right[n] = V 是第 n 对 AO 矩阵。两输入均为
+    (n_pair, nao, nao)。以下给出单对的式子，返回值 (natm, 3) 对 n 求和。
 
-    exchange=None 时，库仑分支计算
-    \sum_{n,\mu\nu\lambda\eta} (U_n)_{\mu\nu}(V_n)_{\lambda\eta}
-        \partial_\xi (\mu\nu|\lambda\eta)_{\mathrm{full}}。
-    传入 (omega, alpha, hyb) 时，交换分支改用积分排列
-    (\mu\lambda|\nu\eta)，全程项乘 hyb，程分离项乘 alpha - hyb。
-    程分离项在 omega 非零时加入。偏导只作用于积分。
+    E_J^ξ(U,V) = Σ_{μνλη} U_{μν} V_{λη} ∂_ξ(μν|λη)_0
+    E_K^ξ(U,V) = Σ_{μνλη} U_{μν} V_{λη} ∂_ξ(μλ|νη)_hyb
 
-    get_j 和 get_k 返回积分中第一个 AO 的中心导数，rows_by_atom[A]
-    选出属于原子 A 的 AO 行。J 分支先将 U_n、V_n 对称化，因而每对
-    积分指标内的两个 AO 导数可以合并为两倍的单侧导数。get_j 按
-    [left, right] 计算，J'[U_n] 与 V_n 收缩，J'[V_n] 与 U_n 收缩，
-    所以权重按 [2*right, 2*left] 排列。K 分支用原矩阵与转置矩阵
-    分别收缩，计入四个 AO 中心的导数。密度拟合时再加辅助基响应。
+    exchange=None 取 E_J^ξ，否则取 E_K^ξ。式 (47) 中的交换负号由调用处加。
+    记 ⟨M,N⟩_A = Σ_{μ∈A,ν} M_{μν} N_{μν}。get_j、get_k 返回的
+    J_k^L[Y]、K_k^L[Y] 由 AO 积分第一个基函数的中心导数构造。
+    以 ḋμ 记 -∂_kχ_μ，原子选择由 ⟨·,·⟩_A 中的 μ∈A 完成。
+
+    J_k^L[Y]_{μν} = Σ_{λη} (ḋμ ν|λη)_0 Y_{ηλ}
+    K_k^L[Y]_{μν} = Σ_{λη} (ḋμ λ|ην)_hyb Y_{λη}
+
+    J 分支先令 U、V 各自对称化，再用同一积分对内的置换合并两个 AO 导数。
+    式 (47a) 的主基贡献为 2⟨V,J_k^L[U]⟩_A + 2⟨U,J_k^L[V]⟩_A。
+    K 分支保留矩阵方向，将其余三个导数位置通过积分置换移到第一个 AO。
+    式 (47b) 的主基贡献为 ⟨V,K_k^L[U]⟩_A + ⟨U,K_k^L[V]⟩_A
+                        + ⟨V^T,K_k^L[U^T]⟩_A + ⟨U^T,K_k^L[V^T]⟩_A。
+
+    DF 使用 B V_DF^(-1) B^T。其中 B_{μν,P} = (μν|P)，V_DF[P,Q] = (P|Q)。
+    式 (47c) 对它求导得到 Ḃ V_DF^(-1) B^T + B V_DF^(-1) Ḃ^T
+                        - B V_DF^(-1) V̇_DF V_DF^(-1) B^T。
+    主基中心导数来自 get_j/get_k 的矩阵值，辅助基与度量导数来自 .aux。
+    aux[i,j,A,k] 和 aux[j,i,A,k] 对应辅助基的两侧贡献，都要计入。
     """
     fitted = getattr(mf_grad.base, "with_df", None) is not None
     if fitted:
@@ -51,16 +90,23 @@ def _contract_eri(mf_grad, rows_by_atom, left, right, exchange=None):
         aux_left = indices
     else:
         left_t, right_t = left.swapaxes(-1, -2), right.swapaxes(-1, -2)
+        # 四组 K 输入对应 E_K^ξ 的四个 AO 导数位置，weights 取各自的另一侧。
         dm = np.concatenate((left, right, left_t, right_t))
         omega, alpha, hyb = exchange
-        if fitted:
+        if omega and alpha and hyb == 0:
+            # 单一程分离算符只计算对应的导数，并用同一系数缩放辅助基响应。
+            vk = mf_grad.get_k(dm=dm, hermi=0, omega=omega)
+            derivative = alpha * np.asarray(vk)
+            if fitted:
+                derivative = lib.tag_array(derivative, aux=alpha * vk.aux)
+        elif fitted:
             derivative = cpu_df_get_jk(mf_grad, dm, hyb, alpha, omega, with_j=False)[1]
         else:
             derivative = hyb * mf_grad.get_k(dm=dm, hermi=0)
             if omega != 0 and alpha != hyb:
                 derivative += (alpha - hyb) * mf_grad.get_k(dm=dm, hermi=0, omega=omega)
         weights = np.concatenate((right, left, right_t, left_t))
-        # DF exchange weights contract the first density in trace order.
+        # DF 的 .aux 按迹收缩。⟨U,K[V]⟩ = Tr(U^T K[V])，取 (U^T,V) 的批次索引。
         aux_left = indices + 2 * count
 
     result = np.asarray([
@@ -75,7 +121,26 @@ def _contract_eri(mf_grad, rows_by_atom, left, right, exchange=None):
 
 
 def _roks_multipliers(q, coeff, occ, fock, response, nc, no):
-    """Solve the VC/VO/OC equation and back-substitute the symmetric W."""
+    """按式 (39)–(42) 解 VC、VO、OC 的 Z，再回代 W。
+
+    q[p,q] 存 Q^{IJ,orb}_{pq}，形状为 (nmo, nmo)。occ[σ,p] 存 n_p^σ，
+    fock[σ,p,q] 存 F^σ_{pq}。coeff[μ,p] 是两自旋共用的空间 MO 展开系数 C。
+    response(Y) 返回参考 Fock 对分自旋 AO 密度变化 Y 的线性响应 𝒢[Y]。
+
+    试探向量依次展开为 Z_VC(a,i)、Z_VO(a,t)、Z_OC(t,i)。
+    α、β 共用 Z_VC，α 另取 Z_VO，β 另取 Z_OC。
+    各自嵌入 MO 方阵 Z_MO^σ，取 Z_MO^{S,σ} = sym(Z_MO^σ)，再变换为
+    Z_AO^{S,σ} = C Z_MO^{S,σ} C^T。式 (39) 的两个外侧 Fock 项相加给出
+    Σ_r (Z_MO^σ[p,r] + Z_MO^σ[r,p]) F^σ_{rq} = 2(Z_MO^{S,σ} F^σ)_{pq}。
+    式 (27) 中 𝒟_pq D^σ_{μν} = n_p^σ(C_{μq} C_{νp} + C_{μp} C_{νq})，
+    与对称的 𝒢^σ[Z_AO^S] 收缩时，两项相同。因此
+    G_{pq}[Z] = 2 Σ_σ [(Z_MO^{S,σ} F^σ)_{pq}
+                      + n_p^σ [C^T 𝒢^σ[Z_AO^S] C]_{pq}]。
+
+    HZ = pack(G[Z]^T - G[Z])，右端为 pack(Q^{IJ,orb} - (Q^{IJ,orb})^T)。
+    pack 依次取 VC、VO、OC 元素。求解后返回 Z_AO^S (2, nao, nao)
+    和 W = sym(Q^{IJ,orb} + G[Z]) / 2 (nmo, nmo)。
+    """
     ni = nc + no
     core, opened, virtual = slice(nc), slice(nc, ni), slice(ni, None)
     blocks = ((virtual, core), (virtual, opened), (opened, core))
@@ -102,8 +167,11 @@ def _roks_multipliers(q, coeff, occ, fock, response, nc, no):
 
     rhs = pack(q - q.T)
     if not rhs.size or not np.any(rhs):
+        # 零右端取 Z = 0，式 (40) 回代得到 W = sym(q) / 2。
         return np.zeros((2, coeff.shape[0], coeff.shape[0])), _sym(q) * 0.5
 
+    # 取 H 的 Fock 对角近似 Σ_σ (F^σ_pp - F^σ_qq)(n^σ_q - n^σ_p) 作预条件。
+    # 小分母只在预条件器中截断，GMRES 的 HZ 仍由 matvec 给出。
     energies = fock.diagonal(axis1=1, axis2=2)
     gaps = energies[:, :, None] - energies[:, None, :]
     occupations = occ[:, None, :] - occ[:, :, None]
@@ -122,7 +190,23 @@ def _roks_multipliers(q, coeff, occ, fock, response, nc, no):
 
 
 def _xc_grid_blocks(mf, spin_coeff, occ):
-    """Yield reference densities and an AO integrator for each fixed grid block."""
+    """按式 (15) 在固定格点上生成参考密度及 AO 积分器。
+
+    D^σ_{μν} = Σ_p C_{μp} n_p^σ C_{νp}，rho 存 ρ_z^σ(g) = Σ_{μν} D^σ_{μν} B^z_{μν}(g)。
+    B^0_{μν} = χ_μ χ_ν，B^j_{μν} = (∂_jχ_μ)χ_ν + χ_μ(∂_jχ_ν)，
+    B^kin_{μν} = (1/2) Σ_j (∂_jχ_μ)(∂_jχ_ν)。
+    rho 的轴为 (spin, component, grid)，LDA 仅有密度分量并省去 component 轴。
+
+    integrate(matrix, field) 接收含求积权重的 field[z,g]，逐块累加
+    matrix[0,μ,ν] += Σ_{g,z} field[z,g] B^z_{μν}(g)。
+    matrix[1:4] 在同样的格点收缩中只对第一个 AO 做电子坐标导数。
+    调用处对 1:4 取负，得到式 (48) 使用的单侧 AO 中心导数。
+
+    b^{0,k}_{μν} = -(∂_kχ_μ)χ_ν
+    b^{j,k}_{μν} = -(∂_k∂_jχ_μ)χ_ν - (∂_kχ_μ)(∂_jχ_ν)
+    b^{kin,k}_{μν} = -(1/2) Σ_j (∂_k∂_jχ_μ)(∂_jχ_ν)
+    此处 k 是原子位移方向，j 是密度梯度分量。原子 A 的选择在最终收缩时做。
+    """
     mol, ni = mf.mol, mf._numint
     xctype = ni._xc_type(mf.xc)
     eval_mat = {
@@ -150,7 +234,16 @@ def _xc_grid_blocks(mf, spin_coeff, occ):
 
 
 def _contract_xc_derivative(xc, density, rows_by_atom):
-    """Sum left and right AO center derivatives against symmetric density blocks."""
+    """把式 (48) 的单侧 AO 导数收缩成每个原子的完整核导数。
+
+    xc[s,k,μ,ν] 是已做格点求和的单侧中心导数，形状为 (nchannel, 3, nao, nao)。
+    density[s,μ,ν] 是相应的对称 AO 矩阵 M^s。s 可为一个跃迁通道或 α、β 两通道。
+    ξ = R[A,k]，固定格点与权重。对 B^z_{μν} 的左右 AO 因子分别求导：
+    ∂_ξ B^z_{μν} = 1_{μ∈A} b^{z,k}_{μν} + 1_{ν∈A} b^{z,k}_{νμ}。
+    第二项交换 μ、ν 后与第一项相同，因为 M^s 对称。
+    result[A,k] = 2 Σ_{s,μ∈A,ν} xc[s,k,μ,ν] M^s_{μν}。
+    此处的 2 合并两个 AO 中心的导数。
+    """
     return 2 * np.asarray([
         np.einsum("sxpq,spq->x", xc[:, :, rows], density[:, rows])
         for rows in rows_by_atom
@@ -159,7 +252,20 @@ def _contract_xc_derivative(xc, density, rows_by_atom):
 
 def _contract_one_electron(hcore_deriv, s1, rows_by_atom, metric, reference, relaxed,
                           vxc, density_xc):
-    """Combine core, overlap, and longitudinal XC contributions."""
+    """汇总式 (43a)、(45) 及式 (55) 括号内的两项 XC 收缩。
+
+    relaxed = P_rel^σ，reference = D^σ，metric = C((γ^{IJ})^T - 2W)C^T。
+    d_h^ξ = Σ_{μν} ḣ_{μν}(P_rel^ch)_{μν}，其中 P_rel^ch = Σ_σ P_rel^σ。
+    d_S^ξ = Σ_{μ∈A,ν} s^L_{k,μν} metric[μ,ν]，其中 s1[k,μ,ν] = s^L_{k,μν}。
+
+    写 ρ^σ_{rel,z} = Σ_{μν} (P_rel^σ)_{μν} B^z_{μν}。纵向 XC 的两类格点权重为
+    w_g v_z^σ 和 u^τ_y(g) = w_g Σ_{σ,z} ρ^σ_{rel,z}(g) f^{στ}_{zy}(g)。
+    式 (50) 的 vxc[:,1:] 用第一类权重收缩单侧 AO 导数，结果与 P_rel^σ 配对。
+    density_xc 用 u^τ_y 及调用处已合入的混合核导数权重收缩单侧 AO 导数，
+    结果与 D^τ 配对。SF-TDA 与 XSF-TDA 均把横向 XC 的参考密度项除以 Δ_IJ
+    后合入，分别见 SF-up 的式 (53) 和 XSF-TDA 的式 (58)。
+    返回 d_h^ξ + d_S^ξ 和以上两项 XC 贡献，形状为 (natm, 3)。
+    """
     charge = relaxed.sum(axis=0)
     result = np.asarray([
         np.einsum("xpq,pq->x", hcore_deriv(atom), charge)
@@ -172,11 +278,23 @@ def _contract_one_electron(hcore_deriv, s1, rows_by_atom, metric, reference, rel
 
 
 def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype):
-    """Return transverse AO potentials for each side and their joint XC derivative.
+    """把式 (18) 的横向 XC 项 𝓜_⊥ 对左右跃迁及参考密度求偏导。
 
-    Index 0 stores the potential matrix. Indices 1:4 store its three
-    single-sided AO center derivatives. The joint term has a reference
-    spin axis and weights the derivative of the transverse kernel.
+    left、right 是两个 (nao, nao) 的有向跃迁矩阵。式 (17) 的
+    ρ_{X,z}(g) = Σ_{μν} (D_X)_{μν} B^z_{μν}(g)，X = L,R。
+    B^z_{μν} = B^z_{νμ}，故格点密度只依赖 sym(D_X)。
+
+    在各格点对式 (18) 的 ρ_L 𝒦 ρ_R 收缩，得到下列含 w_g 的权重。
+    A_{X,z}(g) = w_g Σ_{z'} 𝒦_{zz'}(g) ρ_{X,z'}(g)
+    A^σ_y(g) = w_g Σ_{zz'} ρ_{L,z}(g) ρ_{R,z'}(g) 𝒦'_{zz',σy}(g)
+    𝒦'_{zz',σy} = ∂𝒦_{zz'}/∂ρ_y^σ，求偏导时固定两侧跃迁密度。
+
+    fl、fr 的形状为 (4, nao, nao)，其第 0 槽为式 (36) 的
+    Σ_{g,z} A_{X,z}(g) B^z_{μν}(g)。左侧生成的 fl 配对右侧导数，反之亦然。
+    kxc 的形状为 (2, 4, nao, nao)，其 [:,0] 为式 (37) 前的
+    𝒥_⊥^σ = Σ_{g,y} A^σ_y(g) B^y(g)，按参考态的 α、β 排列。
+    为计算式 (52) 的核导数，第 1:4 槽按式 (48) 将 B 换成单侧 AO 中心导数 b。
+    这些槽随后用于式 (53) 的参考密度权重和式 (54) 的左右跃迁密度收缩。
     """
     mf = td.mf
     nao = spin_coeff.shape[1]
@@ -184,7 +302,7 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype):
     kxc = np.zeros((2, 4, nao, nao))
     if xctype == "HF" or td.method == 2:
         return fl, fr, kxc
-    # Match which transverse terms the dense energy builders include.
+    # 沿用 dense 构造 A 时实际包含的横向核分量。
     if (
         td.method == 0 and not td.davidson
         and (xctype not in ("LDA", "GGA") or getattr(td, "collinear", False))
@@ -202,40 +320,68 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype):
     ni, mol = mf._numint, mf.mol
     left, right = _sym(left), _sym(right)
     for ao_value, mask, weight, rho, integrate in _xc_grid_blocks(mf, spin_coeff, occ):
+        # tl[z,g] 和 tr[z,g] 分别是式 (17) 的 ρ_{L,z}(g)、ρ_{R,z}(g)。
         tl, tr = (
             ni.eval_rho(mol, ao_value, dm, mask, xctype, hermi=1, with_lapl=False)
             .reshape(-1, weight.size)
             for dm in (left, right)
         )
         if td.method == 0:
+            # 式 (35) 仅含 z=z'=y=0。令 m_ε = ρ_0^α - ρ_0^β + 10^(-9)。
+            # 𝒦_00 = (v̄_0^α - v̄_0^β) / m_ε。
+            # da、db 是 (f̄_00^{ασ} - f̄_00^{βσ} - ζ_σ 𝒦_00) / m_ε，
+            # 其中 ζ_α=+1、ζ_β=-1，横杠表示把梯度和动能密度分量置零。
             rho_alda, magnetization = _alda0_rho_and_denom(np, *rho, xctype)
             vxc, fxc = ni.eval_xc_eff(mf.xc, rho_alda, deriv=2, xctype=xctype, spin=1)[1:3]
             kernel, da, db = alda0_kernel_and_density_derivative(vxc, fxc, magnetization)
+            # 四行依次存 A_L、A_R、A^α、A^β，ALDA0 只写入密度分量 0。
             fields = np.zeros((4, *tl.shape))
             fields[:, 0] = weight * np.stack((
                 kernel * tl[0], kernel * tr[0], da * tl[0] * tr[0], db * tl[0] * tr[0],
             ))
         else:
-            # Match cache_xc_kernel_sf_mc, including the shift of the reference input.
+            # §3.3.3 的 MCOL 用 n=ρ^α+ρ^β、m=ρ^α-ρ^β，并沿用 10^(-11) 位移。
+            # kernel[z,z',g] = f_sf^MC，derivative[z,z',s,y,g] = ∂f_sf^MC/∂s_y，
+            # s 依次取 n、m。𝒦=2 f_sf^MC，下面把这个 2 乘到格点权重里。
             rho_tmz = np.stack((rho[0] + rho[1], rho[0] - rho[1])) + 1e-11
             kernel, derivative = eval_mc(mf.xc, rho_tmz, deriv=3, xctype=xctype)[2:4]
             fl_field, fr_field = np.einsum("xyg,lyg,g->lxg", kernel, (tl, tr), 2 * weight)
             dn, dm = np.einsum("xg,yg,xyszg,g->szg", tl, tr, derivative, 2 * weight)
+            # ∂/∂ρ^α_y = ∂/∂n_y + ∂/∂m_y，∂/∂ρ^β_y = ∂/∂n_y - ∂/∂m_y。
             fields = (fl_field, fr_field, dn + dm, dn - dm)
 
         for matrix, field in zip((fl, fr, *kxc), fields):
             integrate(matrix, field)
 
-    # The grid integrators return electron-coordinate derivatives.
+    # 只对 1:4 槽取负，把电子坐标导数换成 AO 中心导数。
     fl[1:] *= -1
     fr[1:] *= -1
     kxc[:, 1:] *= -1
     return fl, fr, kxc
 
 
-def _transition_exchange_potential(mf, density, exchange):
+def _transition_potential(mf, xc, density, exchange, *, with_j=False):
+    """在 AO 基组装激发矩阵的跃迁势 𝒱_X。
+
+    SF-up 对应式 (36) 的 𝒱_X = xc - K_hyb[D_X]。
+    with_j=True 时 density[σ,μ,ν] 保留两个同自旋块，SC 中使用
+    𝒱_X^σ = xc^σ + J_0[D_X^α + D_X^β] - K_hyb[D_X^σ]。
+    J_0[Y]_{μν} = Σ_{λη} (μν|λη)_0 Y_{λη}，
+    K_hyb[Y]_{μν} = Σ_{λη} (μλ|νη)_hyb Y_{λη}。
+    exchange=None 表示零精确交换。K 收缩以 hermi=0 保留 D_X 的方向。
+    """
+    if exchange is None:
+        return xc + _get_j(mf, density, hermi=0).sum(axis=0) if with_j else xc
+
     omega, alpha, hyb = exchange
-    result = hyb * _get_k(mf, density, hermi=0) if hyb else np.zeros_like(density)
+    if with_j and hyb:
+        vj, vk = _get_jk(mf, density, hermi=0)
+        xc = xc + vj.sum(axis=0)
+        vk = hyb * vk
+    else:
+        if with_j:
+            xc = xc + _get_j(mf, density, hermi=0).sum(axis=0)
+        vk = hyb * _get_k(mf, density, hermi=0) if hyb else 0
     if omega and alpha != hyb:
-        result += (alpha - hyb) * _get_k(mf, density, hermi=0, omega=omega)
-    return result
+        vk += (alpha - hyb) * _get_k(mf, density, hermi=0, omega=omega)
+    return xc - vk

@@ -147,9 +147,9 @@ supported by the analytic gradient driver.
 
 ## Non-adiabatic couplings
 
-The finite-difference NAC driver is implemented for molecular CPU ROKS + XTDA
-(`method=0`). State 0 is the ground state, so ground/excited and
-excited/excited pairs can be requested. All atoms are always included:
+The finite-difference NAC driver supports molecular CPU ROKS with XTDA
+(`method=0`), SF-TDA-up, and XSF-TDA-down. State 0 is the reference determinant.
+Its couplings to spin-flip states vanish by spin selection. All atoms are included.
 
 ```python
 td = XTDA(mf, method=0, davidson_backend="cpu")
@@ -164,8 +164,9 @@ coupling_01 = vectors[(0, 1)]  # shape: (mol.natm, 3), unit: bohr^-1
 ```
 
 The driver aligns molecular orbitals and excited-state amplitudes at displaced
-geometries before applying the central finite difference. Requested physical
-state pairs must be covered by the roots from `td.kernel()`.
+geometries before applying the central finite difference. Excited-state labels
+refer to the original `td.kernel()` solution. Finite-spin XSF-TDA requires the
+untruncated excitation space with the traceless OO projection (`remove=True`).
 
 ## Periodic calculations
 

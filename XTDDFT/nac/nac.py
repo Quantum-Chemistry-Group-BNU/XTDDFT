@@ -7,6 +7,8 @@ from pyscf.lib import logger
 
 from ..base import _is_gpu_mf, _is_pbc_mf
 from ..grad import _reference_family
+from ..sf_tda_up import SF_TDA_up
+from ..xsf_tda_down import XSF_TDA_down
 from ..xtda import XTDA
 from ...utils.backend import _asnumpy
 from ...utils.unit import bohr
@@ -54,7 +56,7 @@ def signed_permutation(overlap, label, threshold=0.5):
     ):
         raise ValueError(
             f"{label} overlap cannot be mapped to a signed permutation. "
-            "Try a smaller step or more XTDA roots; degenerate rotations "
+            "Try a smaller step or more TDA roots; degenerate rotations "
             f"require a different alignment.\n{overlap}"
         )
     return np.where(selected, np.sign(overlap), 0.0)
@@ -74,37 +76,58 @@ def mo_overlap(reference_mf, displaced_mf):
 
 
 def align_mos(reference_mf, displaced_mf, threshold=0.5):
-    """把位移构型的 MO 换序、换号，使其与参考构型逐一对应。
+    """在各占据块内换序、换号，使位移构型 MO 与参考构型逐一对应。
 
     对齐后第 ``p`` 列仍表示参考构型中的第 ``p`` 个轨道。随后建立的
-    XTDA 组态基也就与参考构型具有相同顺序，位移前后的振幅分量才可以
+    TDA 组态基也就与参考构型具有相同顺序，位移前后的振幅分量才可以
     直接相减。
     """
-    permutation = signed_permutation(
-        mo_overlap(reference_mf, displaced_mf), "MO", threshold
-    )
-    order = np.argmax(np.abs(permutation), axis=1)
-    phase = permutation[np.arange(len(order)), order]
-    if not np.array_equal(reference_mf.mo_occ, displaced_mf.mo_occ[order]):
+    reference_occ, displaced_occ = reference_mf.mo_occ, displaced_mf.mo_occ
+    if not np.array_equal(np.sort(reference_occ), np.sort(displaced_occ)):
         raise ValueError("Displaced SCF changed the reference orbital occupations")
 
+    overlap = mo_overlap(reference_mf, displaced_mf)
+    order = np.empty(reference_occ.size, dtype=int)
+    phase = np.empty(reference_occ.size)
+    for occupation in np.unique(reference_occ):
+        rows = np.flatnonzero(reference_occ == occupation)
+        cols = np.flatnonzero(displaced_occ == occupation)
+        permutation = signed_permutation(
+            overlap[np.ix_(rows, cols)], f"MO (occupation {occupation:g})", threshold
+        )
+        partners = np.argmax(np.abs(permutation), axis=1)
+        order[rows] = cols[partners]
+        phase[rows] = permutation[np.arange(rows.size), partners]
+
+    coeff, energy = displaced_mf.mo_coeff, displaced_mf.mo_energy
+    aligned_coeff = np.asarray(coeff)[:, order] * phase
+    if getattr(coeff, "orbsym", None) is not None:
+        aligned_coeff = lib.tag_array(aligned_coeff, orbsym=np.asarray(coeff.orbsym)[order])
+    energy_tags = {
+        name: np.asarray(getattr(energy, name))[order]
+        for name in ("mo_ea", "mo_eb", "orbsym")
+        if getattr(energy, name, None) is not None
+    }
+    aligned_energy = np.asarray(energy)[order]
     aligned_mf = copy.copy(displaced_mf)
-    aligned_mf.mo_coeff = displaced_mf.mo_coeff[:, order] * phase
-    aligned_mf.mo_energy = displaced_mf.mo_energy[order]
-    aligned_mf.mo_occ = displaced_mf.mo_occ[order]
+    aligned_mf.mo_coeff = aligned_coeff
+    aligned_mf.mo_energy = (
+        lib.tag_array(aligned_energy, **energy_tags) if energy_tags else aligned_energy
+    )
+    aligned_mf.mo_occ = displaced_occ[order]
     return aligned_mf
 
 
 def align_amplitudes(reference_amplitudes, displaced_amplitudes, threshold=0.5):
-    """把位移构型的 XTDA 根换序、换号到参考态顺序。
+    """把位移构型的 TDA 根换序、换号到参考态顺序。
 
-    MO 对齐后，两边振幅位于同一个组态基中，因此态重叠可写为
-    ``X(R0).T @ X(R)``。返回值的第 ``J`` 列始终对应参考构型的第
-    ``J`` 个激发态。
+    MO 对齐后，两边振幅使用相同的组态标签，按 ``X(R0).T @ X(R)``
+    配对。跨构型 MO 重叠另用于 NAC 的轨道项。返回值的第 ``J`` 列
+    对应参考构型的第 ``J`` 个激发态。
     """
     permutation = signed_permutation(
         reference_amplitudes.T @ displaced_amplitudes,
-        "XTDA state",
+        "TDA state",
         threshold,
     )
     return displaced_amplitudes @ permutation.T
@@ -139,15 +162,17 @@ class NAC(lib.StreamObject):
         nac = td.nac_method(pairs=[(0, 1), (1, 2)])
         vectors = nac.kernel()  # dict: (I, J) -> (natom, 3), bohr^-1
 
-    State 0 is the ground state and states 1, 2, ... are XTDA excited states.
+    Supports molecular CPU ROKS references with XTDA, SF-TDA-up and
+    XSF-TDA-down. State 0 denotes the reference. States 1, 2, ... are roots
+    of the supplied TDA solution. Reference-to-spin-flip couplings vanish.
     All available reference roots are tracked, including unused buffer roots.
     ``kernel`` always calculates all atoms and does not write files.
     """
 
     def __init__(self, td, pairs=(0, 1), step=1e-4, align_threshold=0.5):
         supported = (
-            isinstance(td, XTDA)
-            and td.method == 0
+            isinstance(td, (XTDA, SF_TDA_up, XSF_TDA_down))
+            and (not isinstance(td, XTDA) or td.method == 0)
             and not _is_pbc_mf(td.mf)
             and not _is_gpu_mf(td.mf)
             and _reference_family(td.mf) == "roks"
@@ -155,7 +180,7 @@ class NAC(lib.StreamObject):
         )
         if not supported:
             raise NotImplementedError(
-                "NAC currently supports molecular CPU ROKS/XTDA only"
+                "Finite-difference NAC requires molecular CPU ROKS with XTDA, SF-TDA-up or XSF-TDA-down"
             )
         self.base = td
         self.mol = td.mf.mol
@@ -167,7 +192,8 @@ class NAC(lib.StreamObject):
         self.de = None
 
     def _solve_displaced(self, mol, reference_amplitudes):
-        reference_mf = self.base.mf
+        reference_td = self.base
+        reference_mf = reference_td.mf
         # 每个位移点都复用参考 SCF 的泛函、收敛阈值、积分网格等设置。
         # 先深拷贝再 reset，避免新的几何和缓存反过来修改参考构型 R0。
         displaced_mf = copy.deepcopy(reference_mf).reset(mol)
@@ -176,36 +202,45 @@ class NAC(lib.StreamObject):
         if not displaced_mf.converged:
             raise RuntimeError("Displaced ROKS did not converge")
 
-        # 先对齐 MO，再用对齐后的 MO 建立 XTDA 组态基。
+        # 先对齐 MO，再用对齐后的 MO 建立同一模型的 TDA 组态基。
         aligned_mf = align_mos(
             reference_mf, displaced_mf, self.align_threshold
         )
 
-        # 位移点沿用参考 XTDA 的 Davidson/dense 等求解设置。
-        xtda_options = {
-            name: getattr(self.base, name)
-            for name in (
-                "method",
-                "davidson",
-                "davidson_backend",
-                "davidson_method",
-                "davidson_verbose",
-                "so2st",
-                "dense_batch_size",
-                "jk_batch_size",
-                "jk_block_split",
-                "use_delta_a",
-                "davidson_matvec_batch_size",
+        option_names = (
+            "method", "davidson", "davidson_backend", "davidson_method",
+            "davidson_verbose", "davidson_matvec_batch_size",
+        )
+        kernel_options = {"nstates": reference_amplitudes.shape[1]}
+        if isinstance(reference_td, XTDA):
+            solver = XTDA
+            option_names += (
+                "so2st", "dense_batch_size", "jk_batch_size", "jk_block_split", "use_delta_a",
             )
-        }
-        displaced_td = XTDA(
-            aligned_mf, df_cache=self.base.df_cache_config, **xtda_options
+        elif isinstance(reference_td, SF_TDA_up):
+            solver = SF_TDA_up
+            option_names += ("collinear_samples",)
+        else:
+            solver = XSF_TDA_down
+            option_names += (
+                "SA", "collinear_samples", "delta_a_jk_batch_size",
+                "delta_a_diag_j_batch_size", "delta_a_diag_method",
+                "delta_a_diag_df_aux_batch_size", "delta_a_diag_df_backend",
+            )
+            # 两侧位移沿用同一个有限自旋模型和 OO 投影。
+            kernel_options.update(
+                remove=reference_td.re, foo=reference_td.foo, fglobal=reference_td.fglobal,
+            )
+        displaced_td = solver(
+            aligned_mf,
+            df_cache=reference_td.df_cache_config,
+            **{name: getattr(reference_td, name) for name in option_names},
         )
         # 跟踪参考计算已有的全部根，包括用户为稳定 Davidson 求解而额外
         # 请求的 buffer roots；根数过少时，目标态可能在位移后跑出子空间。
-        displaced_td.kernel(nstates=reference_amplitudes.shape[1])
+        displaced_td.kernel(**kernel_options)
         _check_solution(displaced_td, reference_amplitudes.shape[1])
-        # MO 对齐只统一了组态基，XTDA 本征态本身仍需再换序和换号。
+        # 根换序后的两侧振幅必须对应同一个参考态 J 才能相减。
         displaced_amplitudes = align_amplitudes(
             reference_amplitudes,
             _asnumpy(displaced_td.v),
@@ -216,7 +251,7 @@ class NAC(lib.StreamObject):
     def kernel(self):
         """Return ``{(state_i, state_j): NAC}`` for all atoms."""
         self.de = None
-        pairs = _state_pairs(self.pairs)
+        requested_pairs = _state_pairs(self.pairs)
         if not np.isfinite(self.step) or self.step <= 0:
             raise ValueError("step must be positive and finite (angstrom)")
         if (
@@ -226,8 +261,7 @@ class NAC(lib.StreamObject):
             raise ValueError("align_threshold must lie between zero and one")
         reference_td = self.base
         reference_mf = reference_td.mf
-        # Physical state N maps to XTDA root N-1.
-        _check_solution(reference_td, int(pairs.max()))
+        _check_solution(reference_td, int(requested_pairs.max()))
 
         # 物理态 I>0 对应 reference_amplitudes[:, I-1]；态 0 是基态。
         reference_amplitudes = _asnumpy(reference_td.v)
@@ -237,19 +271,34 @@ class NAC(lib.StreamObject):
             raise NotImplementedError(
                 "NAC currently requires real orbitals and amplitudes"
             )
-        # PDF 式 (6)：gamma^{IJ} 固定取参考构型 R0 的值。
-        # 对激发态对，左侧振幅 X_I 也固定在 R0，右侧 X_J 做差分。
-        gamma = np.asarray(
-            [
-                reference_td.transition_density_matrix(state_i, state_j)
-                for state_i, state_j in pairs
-            ]
-        )
+        # 实态的对角 NAC 为零；自旋投影不同使参考态与翻转自旋态之间的 NAC 为零。
+        spin_flip = not isinstance(reference_td, XTDA)
+        results = {tuple(pair): np.zeros((self.mol.natm, 3)) for pair in requested_pairs}
+        pairs = np.unique(np.sort(requested_pairs, axis=1), axis=0)
+        pairs = pairs[(pairs[:, 0] != pairs[:, 1]) & ((pairs[:, 0] != 0) | (not spin_flip))]
+        if not len(pairs):
+            self.de = results
+            return self.de
+        if isinstance(reference_td, XSF_TDA_down):
+            nc, no, nv = reference_td.nc, reference_td.no, reference_td.nv
+            if reference_amplitudes.shape[0] != (nc + no) * (no + nv) - int(reference_td.re):
+                raise NotImplementedError("XSF-TDA NAC requires an untruncated excitation space")
+            if reference_td.SA > 0 and not reference_td.re:
+                raise NotImplementedError("Finite-spin XSF-TDA NAC requires td.kernel(remove=True)")
+
+        # 固定参考构型的 γ^{IJ}。SF-up 的空间轨道连接对两个自旋通道相同。
+        gamma = np.asarray([
+            reference_td.transition_density_matrix(state_f=i, state_i=j) for i, j in pairs
+        ])
+        if isinstance(reference_td, SF_TDA_up):
+            nmo = reference_mf.mo_coeff.shape[1]
+            gamma = gamma[:, :nmo, :nmo] + gamma[:, nmo:, nmo:]
+        excited_pairs = np.all(pairs > 0, axis=1)
         # gamma.shape = (npair, nmo, nmo)。
         # nac[k, A, alpha] 对应第 k 个态对在原子 A、方向 alpha 的 NAC。
         nac = np.zeros((len(pairs), self.mol.natm, 3))
         # self.step 的单位为 angstrom；utils.unit.bohr 是 1 bohr 的 angstrom
-        # 数值，所以 dR 是以 bohr 表示的半步长 h，与原程序的 dR 相同。
+        # 数值，所以 dR 是以 bohr 表示的半步长 h。
         dR = self.step / bohr
 
         # 对每个核坐标 R_{A alpha} 独立求解 R0+h 和 R0-h。
@@ -290,10 +339,8 @@ class NAC(lib.StreamObject):
                     "kpq,pq->k", gamma, orbital_derivative
                 )
                 # PDF 式 (6) 第二项只存在于两个激发态之间。
-                # X_I.T dX_J exists only when both physical states are
-                # excited.  The ground determinant has no XTDA amplitude.
+                # 固定左态振幅 X_I，只对右态振幅 X_J 求核导数。参考态没有 TDA 振幅。
                 amplitude_term = np.zeros(len(pairs))
-                excited_pairs = np.all(pairs > 0, axis=1)
                 amplitude_term[excited_pairs] = np.einsum(
                     "dk,dk->k",
                     reference_amplitudes[:, pairs[excited_pairs, 0] - 1],
@@ -301,7 +348,13 @@ class NAC(lib.StreamObject):
                 )
                 nac[:, atom, axis] = orbital_term + amplitude_term
 
-        self.de = {tuple(pair): nac[index] for index, pair in enumerate(pairs)}
+        # 只计算 I<J，按实正交态的 d_JI = -d_IJ 恢复反向态对。
+        for (i, j), coupling in zip(pairs, nac):
+            if (i, j) in results:
+                results[i, j] = coupling
+            if (j, i) in results:
+                results[j, i] = -coupling
+        self.de = results
         return self.de
 
 
