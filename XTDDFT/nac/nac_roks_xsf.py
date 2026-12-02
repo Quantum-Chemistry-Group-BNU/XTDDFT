@@ -35,11 +35,10 @@ def _delta_weights(td, left, right):
     """
     j, k = np.zeros((2, 4, 4))
     weights = np.zeros((2, td.nc + td.no + td.nv, td.nc + td.no + td.nv))
-    if td.fglobal == 0 or (td.SA == 0 and td.davidson):
+    if td.fglobal == 0 or td.SA == 0:
         return weights, j, k
 
-    # The dense solver retains the diagonal-block correction with Si=1e10 for SA=0.
-    spin = td.no / 2 if td.SA else 1e10
+    spin = td.no / 2
     denominator = 2 * spin - 1
     core, opened, virtual = slice(td.nc), slice(td.nc, td.nc + td.no), slice(td.nc + td.no, None)
     lcv, lco, lov, loo = left
@@ -190,7 +189,7 @@ class AnalyticNAC(lib.StreamObject):
                 omega, alpha, hyb, davidson=td.davidson, dense_omega_tol=1e-10,
             )
             hf_fock = None
-            if td.fglobal and (td.SA or not td.davidson):
+            if td.fglobal and td.SA:
                 # 式 (16) 的有限自旋权重乘同组轨道上的全程 HF Fock f^σ。
                 hf_fock = np.asarray(_get_hf_mo_fock(mf, spin_coeff, occ))
 
@@ -225,7 +224,7 @@ class AnalyticNAC(lib.StreamObject):
             t = _sym(np.stack((-right @ left_t, left_t @ right)))
             t_ao = coeff @ t @ coeff.T
 
-            # 式 (35) 固定格点与 AO 积，分别对跃迁密度和参考密度求横向 XC 偏导。
+            # 式 (30a) 把式 (35) 的三个横向 XC 密度偏导积成 AO 权重。
             # fl[0]、fr[0] 为 𝒜_X[μ,ν] = Σ_g,z,z′ w_g B^z[μ,ν] 𝒦_zz′ ρ_X,z′，X=L,R。
             # kxc[σ,0] = 𝒥_⊥^σ = Σ_g,z,z′,y w_g ρ_L,z ρ_R,z′ 𝒦′_zz′,σy B^y。
             # 𝒦′_zz′,σy = ∂𝒦_zz′/∂ρ_y^σ。式 (56) 的 1:4 槽用单侧 AO 中心导数 b 替换 B。
@@ -239,12 +238,14 @@ class AnalyticNAC(lib.StreamObject):
                 for fx, dm in ((fl, left_ao), (fr, right_ao))
             )
             # 式 (38) 求 𝓜_A 的基础部分对 MO 列 p 的偏导并投影到列 q。
+            # 基础 Fock 取式 (26a)，横向 XC 的参考密度项取式 (30b) 第二行。
             # 第一行求 (T^σ F^σ)_pq + n_p^σ [C^T (𝒢^σ[T_AO] + 𝒥_⊥^σ) C]_pq。
             matrix_q = t @ fock + occ[:, :, None] * (
                 coeff.T @ (response(t_ao) + kxc[:, 0]) @ coeff
             )
-            # 两侧轨道系数各贡献一次。第二行对 D_L、D_R 各自的两个 MO 系数求导。
+            # 乘 2 合并对称权重下参考密度与 Fock 变换各自的两侧导数。
             matrix_q = 2 * matrix_q.sum(axis=0)
+            # 式 (30b) 的四个跃迁项使用含交换的 V_L、V_R 后并入式 (38)。
             matrix_q += left @ vr.T + left_t @ vr + right @ vl.T + right_t @ vl
             # 式 (34) 的有限自旋轨道偏导加到基础项上，复用 U、j、k 计算显式核导数。
             if hf_fock is not None:

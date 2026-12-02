@@ -4,20 +4,26 @@ import numpy as np
 import pytest
 from pyscf import dft, gto, scf
 
+from XTDDFT.XTDDFT import xsf_tda_down
+from XTDDFT.XTDDFT.nac import nac_roks_xsf
 from XTDDFT.XTDDFT.nac.nac_roks_xsf import AnalyticNAC
 from XTDDFT.XTDDFT.xsf_tda_down import XSF_TDA_down
+
+
+@pytest.fixture
+def mol():
+    return gto.M(
+        atom=[("H", (0, 0, 0)), ("H", (0, 0, 1.1)),
+              ("H", (0.1, 0.2, 3.2)), ("H", (-0.1, 0.7, 5.7))],
+        unit="Bohr", basis="sto-3g", spin=2, verbose=0,
+    )
 
 
 @pytest.mark.parametrize("xc, method, expected", [
     ("lda,vwn", 0, (0.0872929643, 3.5014627089, 0.4613161094)),
     (None, 2, (0.1338951429, 0.7144728691, 0.2446569309)),
 ])
-def test_xsf_analytic_nac_against_cross_geometry_overlaps(xc, method, expected):
-    mol = gto.M(
-        atom=[("H", (0, 0, 0)), ("H", (0, 0, 1.1)),
-              ("H", (0.1, 0.2, 3.2)), ("H", (-0.1, 0.7, 5.7))],
-        unit="Bohr", basis="sto-3g", spin=2, verbose=0,
-    )
+def test_xsf_analytic_nac_against_cross_geometry_overlaps(mol, xc, method, expected):
     if xc is None:
         mf = scf.ROHF(mol)
     else:
@@ -37,3 +43,25 @@ def test_xsf_analytic_nac_against_cross_geometry_overlaps(xc, method, expected):
     np.testing.assert_array_equal(result[4, 3], -result[3, 4])
     np.testing.assert_array_equal(result[0, 1], np.zeros((mol.natm, 3)))
     np.testing.assert_array_equal(result[1, 1], np.zeros((mol.natm, 3)))
+
+
+def test_xsf_sa0_skips_finite_spin_correction(mol, monkeypatch):
+    mf = scf.ROHF(mol).run(conv_tol=1e-13, conv_tol_grad=1e-10)
+    assert mf.converged
+
+    def unexpected_correction(*args, **kwargs):
+        pytest.fail("SA=0 should skip finite-spin correction work")
+
+    monkeypatch.setattr(xsf_tda_down, "_make_rohf_reference_mf", unexpected_correction)
+    monkeypatch.setattr(xsf_tda_down, "_ao2mo_full_gamma", unexpected_correction)
+    monkeypatch.setattr(xsf_tda_down, "_get_hf_mo_fock", unexpected_correction)
+    monkeypatch.setattr(nac_roks_xsf, "_get_hf_mo_fock", unexpected_correction)
+    td = XSF_TDA_down(mf, method=2, SA=0, davidson=False, davidson_verbose=False)
+    td.kernel(nstates=6, fglobal=0.79)
+
+    np.testing.assert_array_equal(td.A, td.sf_tda_A)
+    vind, _ = td.gen_tda_operation_sf(fglobal=td.fglobal)
+    np.testing.assert_allclose(vind(np.eye(len(td.A))), td.A.T, atol=1e-12, rtol=0)
+    coupling = AnalyticNAC(td, (2, 3)).kernel()[2, 3]
+    assert coupling.shape == (mol.natm, 3)
+    assert np.isfinite(coupling).all()

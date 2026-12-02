@@ -373,6 +373,10 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         if _asnumpy(self.mf.mo_coeff).ndim == 3:
             self.A = self.sf_tda_A
             return self.A
+        if SA == 0:
+            logger.info("Performing SF-TDA without finite-spin Delta A.")
+            self.A = self.sf_tda_A.copy()
+            return self.A
 
         mf = _as_cpu_mf(self.mf)
         ctx = _as_cpu_ctx(mf, self.ctx)
@@ -381,10 +385,8 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         dim1 = nc * nv
         dim2 = dim1 + nc * no
         dim3 = dim2 + no * nv
-        si = 1.0e10 if SA == 0 else no / 2
-        if SA == 0:
-            logger.info("Perform SF-TDA calculating without finite-spin Delta A.")
-        elif abs(2 * si - 1) < 1e-12:
+        si = no / 2
+        if abs(2 * si - 1) < 1e-12:
             raise ValueError(
                 "Table-3 Delta A contains 2*S_i-1 denominators and is singular for S_i=1/2. "
                 "Use SA=0 for doublet references."
