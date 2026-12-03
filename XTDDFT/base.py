@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from inspect import signature
 from types import SimpleNamespace
 import numpy as np
 from pyscf import ao2mo, lib, scf
@@ -758,7 +759,15 @@ def _krylov(vind, hdiag, x0, nroots, *, verbose=lib.logger.DEBUG):
         raise NotImplementedError("davidson_method='krylov' requires real trial vectors and diagonals.")
 
     max_space = max(12, min(80, max(4 * nroots, x0.shape[0] + 2 * nroots)))
-    restart_iter = max(1, int(np.ceil(max(max_space, x0.shape[0]) / max(nroots, 1))))
+    if "restart_subspace" in signature(krylov_solver).parameters:
+        # Leave room for a block of residuals after loading the initial vectors.
+        restart = {"restart_subspace": max(max_space, x0.shape[0] + nroots)}
+        # Forge writes iter_record.json in the working directory at DEBUG level.
+        verbose = min(verbose, lib.logger.INFO)
+    else:
+        # Older Forge versions measure the restart interval in iterations.
+        restart_iter = max(1, int(np.ceil(max(max_space, x0.shape[0]) / max(nroots, 1))))
+        restart = {"restart_iter": restart_iter}
 
     def aop(xs):
         return np.asarray(_asnumpy(vind(xp.asarray(xs))))
@@ -787,9 +796,9 @@ def _krylov(vind, hdiag, x0, nroots, *, verbose=lib.logger.DEBUG):
         conv_tol=1e-7,
         max_iter=3000,
         extra_init=0,
-        restart_iter=restart_iter,
         gram_schmidt=True,
         verbose=verbose,
+        **restart,
     )
 
 
