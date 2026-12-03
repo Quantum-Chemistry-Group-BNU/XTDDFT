@@ -145,21 +145,13 @@ def _molecular_dipole_integrals(mf):
 
 
 def _molecular_ground_dipole(mf):
-    if _is_pbc_mf(mf):
-        raise NotImplementedError(
-            "Length-gauge transition dipole moments are only implemented for molecular systems."
-        )
-    mol = mf.mol
-    origin = _charge_center(mol)
-    with mol.with_common_orig(origin):
-        dip_ao = np.asarray(mol.intor_symmetric("int1e_r", comp=3))
+    """Use the same bare position operator and origin as the transition dipoles."""
+    dip_ao = _molecular_dipole_integrals(mf)
     dm = _asnumpy(mf.make_rdm1())
     if dm.ndim == 3:
         dm = dm.sum(axis=0)
-    # elec = -np.einsum("xpq,qp->x", dip_ao, dm)
-    # nuc = np.einsum("z,zx->x", mol.atom_charges(), mol.atom_coords() - origin)
-    dip_elec = -mf.dip_moment(unit='au') # zhaohw@20260909 ground state dipole
-    return dip_elec
+    # The nuclear dipole vanishes at this origin. Keep the +r convention of the TDM.
+    return np.einsum("xpq,qp->x", dip_ao, dm).real
 
 
 def _safe_filename_part(value):

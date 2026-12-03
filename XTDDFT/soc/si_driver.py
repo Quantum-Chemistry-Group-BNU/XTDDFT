@@ -252,7 +252,7 @@ class SI_driver():
         Transfer Vso to hm
         '''
         Vso = self.xp.asarray(Vso)
-        hm = self.xp.zeros((self.mol.nao,self.mol.nao,3,), dtype=np.complex128)
+        hm = self.xp.zeros((*Vso.shape[1:], 3), dtype=np.complex128)
         hm[...,0]  =  1j*Vso[0,:,:] - Vso[1,:,:] # h^1
         hm[...,1]  =  1j*Vso[2,:,:]*sqrt2 # h^0
         hm[...,2]  = -1j*Vso[0,:,:] - Vso[1,:,:] # h^-1
@@ -268,7 +268,7 @@ class SI_driver():
         '''
         Calculate some dimesions
         '''
-        self.norb = self.mol.nao
+        self.norb = self.hm.shape[0]
         self.nelec = self.mol.nelectron
         Smax = int(self.S*2)
         self.n = (self.nelec-Smax)//2, Smax, self.norb-(self.nelec-Smax)//2-Smax

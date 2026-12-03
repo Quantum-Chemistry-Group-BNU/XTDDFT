@@ -225,8 +225,9 @@ def get_wso(mol):
     for iatom in range(mol.natm):
         zA  = mol.atom_charge(iatom)
         xyz = mol.atom_coord(iatom)
-        mol.set_rinv_orig(xyz)
-        wso += -zA*mol.intor('cint1e_prinvxp_sph', 3) # sign due to integration by part
+        # The working molecule can be the caller's molecule.
+        with mol.with_rinv_origin(xyz):
+            wso += -zA*mol.intor('cint1e_prinvxp_sph', 3) # sign due to integration by part
     return wso
 
 def get_kint(mol,debug=0):
@@ -708,6 +709,25 @@ def get_fso2e_block_par(mol,x,rp,pLL,pLS,pSS,nproc,max_block_ao=_DEFAULT_BLOCK_A
     logger.info("block-par finalize: assembling fso2e from accumulated Gso blocks")
     return _finalize_fso2e(gsoLL,gsoLS,gsoSS,x,rp)
 
+def _x2c_basis_and_contraction(with_x2c, mol):
+    """Return the working molecule and its map to the original AO basis."""
+    # With xuncontract=True, decouple in the primitive working basis and map
+    # the operator back to the original SCF AO basis. With False, decouple
+    # directly in that AO basis. Set xuncontract before scalar-X2C SCF to
+    # use the same decoupling space for the reference and the SOC operators.
+    xmol, coeff = mol, None
+    if with_x2c is not None:
+        xmol, coeff = with_x2c.get_xmol(mol)
+    if coeff is None:
+        if xmol is not mol:
+            raise NotImplementedError(
+                "A separate X2C working basis requires a projection to the original AO basis"
+            )
+        # PySCF returns no contraction for the original AO basis with xuncontract=False.
+        coeff = np.eye(mol.nao_nr())
+    return xmol, coeff
+
+
 def get_soDKH1_somf(myhf,
                     mol,
                     c,
@@ -745,15 +765,7 @@ def get_soDKH1_somf(myhf,
     time0 = time.time()
     mode = resolve_backend(backend)
     xp = require_cupy() if mode == "gpu" else np
-    #xmol,contr_coeff = myhf.with_x2c.get_xmol(mol) # change basis
-    if hasattr(myhf, 'with_x2c'):
-        xmol,contr_coeff = myhf.with_x2c.get_xmol(mol) # change basis
-    else:
-        #myhf = pyscf.scf.sfx2c(myhf)
-        #myhf.kernel()
-        #xmol,contr_coeff = myhf.with_x2c.get_xmol(mol)
-        xmol = mol
-        contr_coeff = np.eye(mol.nao_nr())
+    xmol, contr_coeff = _x2c_basis_and_contraction(getattr(myhf, "with_x2c", None), mol)
     nb = contr_coeff.shape[0]
     nc = contr_coeff.shape[1]
     resolved_impl = mf2e_impl

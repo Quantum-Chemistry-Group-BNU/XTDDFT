@@ -11,7 +11,7 @@ import numpy as np
 import scipy.linalg
 
 from ...utils.backend import asnumpy, require_cupy, resolve_backend
-from .x2c_somf import sfx2c1e
+from .x2c_somf import _x2c_basis_and_contraction, sfx2c1e
 
 try:
     from loguru import logger
@@ -81,7 +81,7 @@ def get_zeeman(myhf, mol, c, origin, backend="auto", debug=False):
     time0 = time.time()
     mode = resolve_backend(backend)
     xp = require_cupy() if mode == "gpu" else np
-    xmol, contr_coeff = with_x2c.get_xmol(mol)
+    xmol, contr_coeff = _x2c_basis_and_contraction(with_x2c, mol)
     nb, nc = contr_coeff.shape
     logger.info(
         f"Begin to generate Zeeman operators: backend={mode}, "
