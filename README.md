@@ -168,6 +168,25 @@ geometries before applying the central finite difference. Excited-state labels
 refer to the original `td.kernel()` solution. Finite-spin XSF-TDA requires the
 untruncated excitation space with the traceless OO projection (`remove=True`).
 
+### Analytic unrestricted SF-TDA
+
+The separate driver supports molecular CPU UKS/UHF with conventional integrals
+for SF-TDA-up and XSF-TDA-down (`SA=0`, `remove=False`). It supports MCOL
+(`method=1`), COL (`method=2`), and pure HF. Install a PySCF-forge revision
+that includes [PR #210](https://github.com/pyscf/pyscf-forge/pull/210).
+
+```bash
+pip install 'pyscf-forge @ git+https://github.com/pyscf/pyscf-forge.git@808ec98dd591e3b10a0959a6d0702efe6bae4d76'
+```
+
+```python
+from XTDDFT.XTDDFT.nac.nac_uks_sf import AnalyticNAC
+
+# td is an unrestricted SF-TDA object after td.kernel()
+vectors = AnalyticNAC(td, pairs=[(1, 2)]).kernel()
+coupling_12 = vectors[(1, 2)]  # bohr^-1
+```
+
 ## Periodic calculations
 
 The response solvers support molecular systems and the Gamma-point periodic

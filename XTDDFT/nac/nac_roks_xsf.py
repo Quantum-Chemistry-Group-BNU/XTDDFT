@@ -10,7 +10,7 @@ from ..base import _get_hf_mo_fock, _get_jk, _get_mo_fock, _is_gpu_mf, mf_info
 from ..grad._backend import validate_gradient_backend
 from ..xsf_tda_down import XSF_TDA_down
 from ...utils.nac_tools import (
-    _contract_eri, _contract_mixed_sf_xc, _contract_one_electron,
+    _NACXCCache, _contract_eri, _contract_mixed_sf_xc, _contract_one_electron,
     _contract_xc_derivative, _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
     _roks_multipliers, _sym, _transition_potential,
 )
@@ -170,11 +170,13 @@ class AnalyticNAC(lib.StreamObject):
             response, tdro, (xctype, hybrid, omega, alpha, hyb) = _nac_reference_response(
                 self, mf, spin_coeff, occ,
             )
+            xc_cache = _NACXCCache(mf, pairs)
 
             # §6.3 分别沿用参考 Fock 和激发矩阵 A 的交换积分表示，保留各自的 RI 度量。
             reference_exchange, transition_exchange = _nac_exchange_params(
                 omega, alpha, hyb, davidson=td.davidson, dense_omega_tol=1e-10,
             )
+            same_exchange = reference_exchange == transition_exchange
             hf_fock = None
             if td.fglobal and td.SA:
                 # 式 (16) 的有限自旋权重乘同组轨道上的全程 HF Fock f^σ。
@@ -215,7 +217,9 @@ class AnalyticNAC(lib.StreamObject):
             # fl[0]、fr[0] 为 𝒜_X[μ,ν] = Σ_g,z,z′ w_g B^z[μ,ν] 𝒦_zz′ ρ_X,z′，X=L,R。
             # kxc[σ,0] = 𝒥_⊥^σ = Σ_g,z,z′,y w_g ρ_L,z ρ_R,z′ 𝒦′_zz′,σy B^y。
             # 𝒦′_zz′,σy = ∂𝒦_zz′/∂ρ_y^σ。式 (56) 的 1:4 槽用单侧 AO 中心导数 b 替换 B。
-            fl, fr, kxc = _contract_mixed_sf_xc(td, spin_coeff, occ, left_ao, right_ao, xctype)
+            fl, fr, kxc = _contract_mixed_sf_xc(
+                td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache,
+            )
             # 式 (36) 的 V_X = C^T (𝒜_X - K_hyb[D_X]) C。源码的跃迁矩阵按空穴行存放，
             # 所以 vl、vr 存 V_L^T、V_R^T。对 D_L 求导乘 V_R，对 D_R 求导乘 V_L。
             vl, vr = (
@@ -256,7 +260,7 @@ class AnalyticNAC(lib.StreamObject):
             # f_rel[τ,k,μ,ν] = Σ_g,y u_rel,y^τ b^{y,k}_{μν}，和 D^τ 收缩。
             # u_rel,y^τ = w_g Σ_σ,z ρ_rel,z^σ f_zy^{στ}，ρ_rel,z^σ = Σ_μν P_rel^σ[μ,ν] B^z_{μν}。
             # v、f 在参考密度处求值，k=1,2,3 对应 x、y、z。ROHF 的两项均为零。
-            f_rel, vxc = _nac_xc_kernel(tdro, mf, relaxed)
+            f_rel, vxc = _nac_xc_kernel(tdro, mf, relaxed, xc_cache)
             # 式 (58) 合并两种乘参考密度导数的权重：𝓕_den^L = 𝓕_rel^L + 𝒥_⊥^L / Δ_IJ。
             density_xc = f_rel[:, 1:] + kxc[:, 1:] / gap
 
@@ -270,10 +274,14 @@ class AnalyticNAC(lib.StreamObject):
             de = _contract_eri(mf_grad, rows_by_atom, j_left, j_right)
             if hybrid:
                 transition_left, transition_right = left_ao[None] / gap, right_ao[None]
+                if same_exchange:
+                    k_left = np.concatenate((k_left, transition_left))
+                    k_right = np.concatenate((k_right, transition_right))
                 de -= _contract_eri(mf_grad, rows_by_atom, k_left, k_right, reference_exchange)
-                de -= _contract_eri(
-                    mf_grad, rows_by_atom, transition_left, transition_right, transition_exchange,
-                )
+                if not same_exchange:
+                    de -= _contract_eri(
+                        mf_grad, rows_by_atom, transition_left, transition_right, transition_exchange,
+                    )
 
             # 式 (60) 加入 d_h、d_S 及两个格点收缩。
             # 2Σ_{σ,μ∈A,ν} [P_rel^σ[μ,ν] vxc[σ,k,μ,ν] + D^σ[μ,ν] 𝓕_den^L[σ,k,μ,ν]]。

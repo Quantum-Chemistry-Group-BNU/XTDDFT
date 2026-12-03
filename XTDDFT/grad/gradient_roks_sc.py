@@ -73,7 +73,7 @@ def jk_energies_per_atom(
 
 
 def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
-                        with_kxc=True, max_memory=2000):
+                        with_kxc=True, max_memory=2000, *, xc_cache=None):
     """在固定格点上收缩参考态的纵向半局域 XC 势和核。
 
     参考密度 ρ_z^σ(g) 由 td_grad.base._scf 的轨道和占据数给出。
@@ -111,6 +111,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
 
     LDA、GGA、MGGA 沿用 mf.grids 的坐标和权重。HF 的已启用数组为零，
     含非局域相关项的半局域路径会抛出 NotImplementedError。
+    xc_cache 供解析 NAC 在固定参考态和格点分块下复用 v、f、k。
     """
     mol = td_grad.mol
     mf = td_grad.base._scf
@@ -195,7 +196,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
     else:
         block_loop = ni.block_loop(mol, grids, nao, ao_deriv, max_memory)
 
-    for ao, mask, weight, coords in block_loop:
+    for block, (ao, mask, weight, coords) in enumerate(block_loop):
         if xctype == 'LDA':
             ao0 = ao[0]
         else:
@@ -209,14 +210,17 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
             coeff_a, coeff_b = mo_coeff
             dmvo_a, dmvo_b = dmvo
 
-        rho = xp.asarray((
-            ni.eval_rho2(eval_mol, ao0, coeff_a, mo_occ[0], mask, xctype, with_lapl=False),
-            ni.eval_rho2(eval_mol, ao0, coeff_b, mo_occ[1], mask, xctype, with_lapl=False),
-        ))
-        #TODO(WHB): libxc gpu version used in gpu4pyscf may have problem
-        vxc, fxc, kxc = ni.eval_xc_eff(
-            xc_code, rho, deriv, xctype=xctype
-        )[1:]
+        def reference_xc():
+            rho = xp.asarray((
+                ni.eval_rho2(eval_mol, ao0, coeff_a, mo_occ[0], mask, xctype, with_lapl=False),
+                ni.eval_rho2(eval_mol, ao0, coeff_b, mo_occ[1], mask, xctype, with_lapl=False),
+            ))
+            return ni.eval_xc_eff(xc_code, rho, deriv, xctype=xctype)[1:]
+
+        if xc_cache is None:
+            vxc, fxc, kxc = reference_xc()
+        else:
+            vxc, fxc, kxc = xc_cache.get(("longitudinal", deriv, block), reference_xc)
 
         rho1 = xp.asarray((
             ni.eval_rho(eval_mol, ao0, dmvo_a, mask, xctype, hermi=1, with_lapl=False),

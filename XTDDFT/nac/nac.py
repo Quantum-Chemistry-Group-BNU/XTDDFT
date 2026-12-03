@@ -144,7 +144,7 @@ def displaced_mol(mol, atom, axis, step):
 
 def _check_solution(td, nstates):
     if not td.mf.converged:
-        raise RuntimeError("ROKS did not converge")
+        raise RuntimeError("Reference SCF did not converge")
     if td.e is None or td.v is None:
         raise RuntimeError("Run td.kernel() before calculating NACs")
     if td.v.shape[1] < nstates or len(td.e) < nstates:

@@ -1,11 +1,14 @@
-"""分子 ROKS/ROHF 解析 NAC 共用的响应、AO 收缩和乘子求解。
+"""分子解析 NAC 共用的响应、AO 收缩和乘子求解。
 
 下文式号沿用 sftda_up_analytic_nac.pdf。XSF-TDA 的对应推导见
 xsftda_analytic_nac.pdf 式 (35)–(42) 和 (44)–(60)。
+UTDA 的分自旋乘子及 AO 收缩见 utda_analytic_nac.pdf 式 (25)–(41)。
 p,q 表示 MO，μ,ν,λ,η 表示 AO，
 σ,τ 依次表示 α、β，ξ = R[A,k] 表示原子 A 的第 k 个笛卡尔坐标。
 核导数在参考构型求值，固定轨道系数、AO 密度权重和积分格点及其权重。
 """
+
+from types import SimpleNamespace
 
 import numpy as np
 from pyscf import lib
@@ -35,11 +38,42 @@ def _nac_reference_response(driver, mf, spin_coeff, occ):
     # 参考 Fock 响应和 XC 核导数共用 mf.grids。
     grid_options = {"grids": mf.grids} if getattr(mf, "second_grids", None) is not None else {}
     response = mf.gen_response(spin_coeff, occ, hermi=1, **grid_options)
-    tdro = None if xctype == "HF" else _RO2U(driver, mf)
+    tdro = None
+    if xctype != "HF":
+        if mf.mo_coeff.ndim == 3:
+            # UKS 的两套轨道已在参考对象上，XC 核直接使用它们。
+            tdro = SimpleNamespace(
+                mol=driver.mol, verbose=driver.verbose, stdout=driver.stdout,
+                base=SimpleNamespace(_scf=mf),
+            )
+        else:
+            tdro = _RO2U(driver, mf)
     return response, tdro, (xctype, hybrid, omega, alpha, hyb)
 
 
-def _nac_xc_kernel(tdro, mf, density, *, with_vxc=True):
+class _NACXCCache:
+    """复用一次 NAC 计算中固定参考密度处的 XC 导数。"""
+
+    def __init__(self, mf, pairs):
+        self.blocks = {}
+        distinct = {(min(i, j), max(i, j)) for i, j in pairs if i != j}
+        # 只占用一部分剩余内存，给 AO 积分和轨道响应留出空间。
+        free_bytes = max(0, int((mf.max_memory - lib.current_memory()[0]) * 1e6))
+        self.remaining = free_bytes // 4 if len(distinct) > 1 else 0
+
+    def get(self, key, evaluate):
+        if key in self.blocks:
+            return self.blocks[key]
+        values = evaluate()
+        if self.remaining:
+            size = sum(value.nbytes for value in values if value is not None)
+            if size <= self.remaining:
+                self.blocks[key] = values
+                self.remaining -= size
+        return values
+
+
+def _nac_xc_kernel(tdro, mf, density, xc_cache, *, with_vxc=True):
     """返回纵向 XC 核与密度的收缩及可选 XC 势，纯 HF 时贡献为零。"""
     if tdro is None:
         fxc = np.zeros((2, 4, *density.shape[-2:]), dtype=density.dtype)
@@ -47,6 +81,7 @@ def _nac_xc_kernel(tdro, mf, density, *, with_vxc=True):
         return fxc, vxc
     fxc, _, vxc, _ = _contract_xc_kernel(
         tdro, mf.xc, density, with_vxc=with_vxc, with_kxc=False, max_memory=mf.max_memory,
+        xc_cache=xc_cache,
     )
     return fxc, vxc
 
@@ -54,6 +89,56 @@ def _nac_xc_kernel(tdro, mf, density, *, with_vxc=True):
 def _sym(matrix):
     """对末尾两个轨道轴取 sym(M) = (M + M^T) / 2。"""
     return (matrix + matrix.swapaxes(-1, -2)) * 0.5
+
+
+def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xctype, xc_cache):
+    """在同一次格点循环构造 SC 的 fl、fr、ft、vxc 和 kxc。
+
+    对 Y = D_L、D_R、T_AO，二阶核的收缩权重为
+    u_Y[τ,y,g] = w_g Σ_{σ,z} ρ_Y[σ,z,g] f[σ,z,τ,y,g]。
+    势使用 w_g v，混合三阶核使用 w_g Σ ρ_L f' ρ_R，f' 对参考密度求偏导。
+    五个输出的形状均为 (2, 4, nao, nao)，第 0 层收缩 AO 积 B，
+    第 1–3 层固定权重，只对 B 的第一个 AO 中心求导。
+    见 utda_analytic_nac.pdf 式 (14)、(21)、(40)。
+    """
+    nao = spin_coeff.shape[1]
+    result = tuple(np.zeros((2, 4, nao, nao)) for _ in range(5))
+    if xctype == "HF":
+        return result
+
+    mol, ni = mf.mol, mf._numint
+
+    def evaluate(rho):
+        return ni.eval_xc_eff(mf.xc, rho, deriv=3, xctype=xctype)[1:]
+
+    densities = (_sym(left), _sym(right), fock_density)
+    blocks = _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, "spin_conserving", evaluate)
+    for ao_value, mask, weight, (vxc, fxc, kxc), integrate in blocks:
+        # 每个格点上 B_S[sigma,x] = sum_{mu,nu} B[mu,nu,x] D_S[sigma,mu,nu]。
+        # S = L、R 或 T，B[mu,nu,rho] = chi_mu * chi_nu，其他 x 对应密度导数等分量。
+        rho_left, rho_right, rho_fock = (
+            np.asarray([
+                ni.eval_rho(mol, ao_value, dm, mask, xctype, hermi=1, with_lapl=False)
+                for dm in spin_density
+            ]).reshape(2, -1, weight.size)
+            for spin_density in densities
+        )
+        fields = [
+            np.einsum("axg,axbyg,g->byg", rho_dm, fxc, weight)
+            for rho_dm in (rho_left, rho_right, rho_fock)
+        ]
+        fields.append(vxc * weight)
+        # field[kappa,z,g] = w_g sum_{sigma,x,tau,y} B_L[sigma,x] * kxc * B_R[tau,y]。
+        fields.append(np.einsum("axg,byg,axbyczg,g->czg", rho_left, rho_right, kxc, weight))
+        # 三阶核对应的 AO 矩阵值 K_xc[kappa,mu,nu] = sum_{g,z} B[mu,nu,z] field[kappa,z,g]。
+        for matrices, field in zip(result, fields):
+            for spin in range(2):
+                integrate(matrices[spin], field[spin])
+
+    # AO 空间导数乘负号后得到基函数中心的导数。
+    for matrices in result:
+        matrices[:, 1:] *= -1
+    return result
 
 
 def _nac_exchange_params(omega, alpha, hyb, *, davidson, dense_omega_tol=0.0):
@@ -205,6 +290,50 @@ def _roks_multipliers(q, coeff, occ, fock, response, nc, no):
     gaps = energies[:, :, None] - energies[:, None, :]
     occupations = occ[:, None, :] - occ[:, :, None]
     diagonal = pack((gaps * occupations).sum(axis=0))
+    z_ao, z_q = projected_fock(_solve_z_vector(matvec, rhs, diagonal))
+    return z_ao, _sym(q + z_q) * 0.5
+
+
+def _uks_multipliers(q, coeff, occ, fock, response, blocks):
+    """解两自旋的占据–虚轨道响应并回代 W，见 UTDA 推导式 (25)–(26)。
+
+    每个 blocks[σ] 是该自旋的 (虚轨道, 占据轨道) 索引。对试探向量 Z，
+    G^σ = 2 [sym(Z^σ) F^σ + n^σ C^{σT} 𝒢^σ[Z_AO] C^σ]。
+    方程在两个自旋上分别投影 G^T - G，参考 Fock 响应 𝒢 同时依赖两自旋。
+    """
+    coeff_t = coeff.swapaxes(-1, -2)
+    split = blocks[0][0].size * blocks[0][1].size
+
+    def pack(matrix):
+        return np.concatenate([matrix[spin][indices].ravel() for spin, indices in enumerate(blocks)])
+
+    def projected_fock(vector):
+        z = np.zeros_like(fock)
+        for spin, (indices, part) in enumerate(zip(blocks, np.split(vector, [split]))):
+            z[spin][indices] = part.reshape(indices[0].size, indices[1].size)
+        z = _sym(z)
+        z_ao = coeff @ z @ coeff_t
+        z_q = 2 * (z @ fock + occ[:, :, None] * (coeff_t @ response(z_ao) @ coeff))
+        return z_ao, z_q
+
+    def matvec(vector):
+        _, z_q = projected_fock(vector)
+        return pack(z_q.swapaxes(-1, -2) - z_q)
+
+    rhs = pack(q - q.swapaxes(-1, -2))
+    if not np.any(rhs):
+        nao = coeff.shape[1]
+        return np.zeros((2, nao, nao)), _sym(q) * 0.5
+
+    # 独立的自旋轨道能隙 F_aa^σ - F_ii^σ 用于 GMRES 预条件。
+    energies = fock.diagonal(axis1=1, axis2=2)
+    diagonal = pack(energies[:, :, None] - energies[:, None, :])
+    z_ao, z_q = projected_fock(_solve_z_vector(matvec, rhs, diagonal))
+    return z_ao, _sym(q + z_q) * 0.5
+
+
+def _solve_z_vector(matvec, rhs, diagonal):
+    """求解 H Z = rhs。只截断预条件器中的小能隙。"""
     diagonal = np.where(abs(diagonal) < 1e-8, np.copysign(1e-8, diagonal), diagonal)
     shape = (rhs.size, rhs.size)
     z, info = gmres(
@@ -214,12 +343,11 @@ def _roks_multipliers(q, coeff, occ, fock, response, nc, no):
     )
     if info != 0:
         raise RuntimeError(f"Z-vector GMRES failed: info={info}")
-    z_ao, z_q = projected_fock(z)
-    return z_ao, _sym(q + z_q) * 0.5
+    return z
 
 
-def _xc_grid_blocks(mf, spin_coeff, occ):
-    """按式 (15) 在固定格点上生成参考密度及 AO 积分器。
+def _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, channel, evaluate):
+    """按式 (15) 在固定格点上生成参考 XC 导数及 AO 积分器。
 
     D^σ_{μν} = Σ_p C_{μp} n_p^σ C_{νp}，rho 存 ρ_z^σ(g) = Σ_{μν} D^σ_{μν} B^z_{μν}(g)。
     B^0_{μν} = χ_μ χ_ν，B^j_{μν} = (∂_jχ_μ)χ_ν + χ_μ(∂_jχ_ν)，
@@ -249,17 +377,23 @@ def _xc_grid_blocks(mf, spin_coeff, occ):
     nao = spin_coeff.shape[1]
     shls_slice, ao_loc = (0, mol.nbas), mol.ao_loc_nr()
     ao_deriv = 1 if xctype == "LDA" else 2
-    for ao, mask, weight, _ in ni.block_loop(mol, mf.grids, nao, ao_deriv, mf.max_memory):
+    blocks = ni.block_loop(mol, mf.grids, nao, ao_deriv, mf.max_memory)
+    for block, (ao, mask, weight, _) in enumerate(blocks):
         ao_value = ao[0] if xctype == "LDA" else ao
-        rho = np.asarray([
-            ni.eval_rho2(mol, ao_value, coeff, occupation, mask, xctype, with_lapl=False)
-            for coeff, occupation in zip(spin_coeff, occ)
-        ])
+
+        def reference_xc():
+            rho = np.asarray([
+                ni.eval_rho2(mol, ao_value, coeff, occupation, mask, xctype, with_lapl=False)
+                for coeff, occupation in zip(spin_coeff, occ)
+            ])
+            return evaluate(rho)
+
+        xc = xc_cache.get((channel, block), reference_xc)
 
         def integrate(matrix, field):
             eval_mat(mol, matrix, ao, field, mask, shls_slice, ao_loc)
 
-        yield ao_value, mask, weight, rho, integrate
+        yield ao_value, mask, weight, xc, integrate
 
 
 def _contract_xc_derivative(xc, density, rows_by_atom):
@@ -306,7 +440,7 @@ def _contract_one_electron(hcore_deriv, s1, rows_by_atom, metric, reference, rel
     return result
 
 
-def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype):
+def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache):
     """把式 (18) 的横向 XC 项 𝓜_⊥ 对左右跃迁及参考密度求偏导。
 
     left、right 是两个 (nao, nao) 的有向跃迁矩阵。式 (17) 的
@@ -340,15 +474,27 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype):
     if td.method == 1 and not td.davidson and td.collinear_samples < 0:
         return fl, fr, kxc
 
-    if td.method == 1:
+    ni, mol = mf._numint, mf.mol
+    if td.method == 0:
+        def evaluate(rho):
+            # ALDA0 在梯度和动能密度分量置零后求值。
+            rho_alda, magnetization = _alda0_rho_and_denom(np, *rho, xctype)
+            vxc, fxc = ni.eval_xc_eff(mf.xc, rho_alda, deriv=2, xctype=xctype, spin=1)[1:3]
+            return alda0_kernel_and_density_derivative(vxc, fxc, magnetization)
+    else:
         ni_mc = numint2c.NumInt2C()
         ni_mc.collinear = "mcol"
         ni_mc.collinear_samples = td.collinear_samples
         eval_mc = mcfun_eval_xc_adapter_sf(ni_mc, mf.xc)
 
-    ni, mol = mf._numint, mf.mol
+        def evaluate(rho):
+            # MCOL 沿用能量路径在总密度和磁化上的 10^(-11) 位移。
+            rho_tmz = np.stack((rho[0] + rho[1], rho[0] - rho[1])) + 1e-11
+            return eval_mc(mf.xc, rho_tmz, deriv=3, xctype=xctype)[2:4]
+
     left, right = _sym(left), _sym(right)
-    for ao_value, mask, weight, rho, integrate in _xc_grid_blocks(mf, spin_coeff, occ):
+    blocks = _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, "spin_flip", evaluate)
+    for ao_value, mask, weight, xc, integrate in blocks:
         # tl[z,g] 和 tr[z,g] 分别是式 (17) 的 ρ_{L,z}(g)、ρ_{R,z}(g)。
         tl, tr = (
             ni.eval_rho(mol, ao_value, dm, mask, xctype, hermi=1, with_lapl=False)
@@ -360,9 +506,7 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype):
             # 𝒦_00 = (v̄_0^α - v̄_0^β) / m_ε。
             # da、db 是 (f̄_00^{ασ} - f̄_00^{βσ} - ζ_σ 𝒦_00) / m_ε，
             # 其中 ζ_α=+1、ζ_β=-1，横杠表示把梯度和动能密度分量置零。
-            rho_alda, magnetization = _alda0_rho_and_denom(np, *rho, xctype)
-            vxc, fxc = ni.eval_xc_eff(mf.xc, rho_alda, deriv=2, xctype=xctype, spin=1)[1:3]
-            kernel, da, db = alda0_kernel_and_density_derivative(vxc, fxc, magnetization)
+            kernel, da, db = xc
             # 四行依次存 A_L、A_R、A^α、A^β，ALDA0 只写入密度分量 0。
             fields = np.zeros((4, *tl.shape))
             fields[:, 0] = weight * np.stack((
@@ -372,8 +516,7 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype):
             # §3.3.3 的 MCOL 用 n=ρ^α+ρ^β、m=ρ^α-ρ^β，并沿用 10^(-11) 位移。
             # kernel[z,z',g] = f_sf^MC，derivative[z,z',s,y,g] = ∂f_sf^MC/∂s_y，
             # s 依次取 n、m。𝒦=2 f_sf^MC，下面把这个 2 乘到格点权重里。
-            rho_tmz = np.stack((rho[0] + rho[1], rho[0] - rho[1])) + 1e-11
-            kernel, derivative = eval_mc(mf.xc, rho_tmz, deriv=3, xctype=xctype)[2:4]
+            kernel, derivative = xc
             fl_field, fr_field = np.einsum("xyg,lyg,g->lxg", kernel, (tl, tr), 2 * weight)
             dn, dm = np.einsum("xg,yg,xyszg,g->szg", tl, tr, derivative, 2 * weight)
             # ∂/∂ρ^α_y = ∂/∂n_y + ∂/∂m_y，∂/∂ρ^β_y = ∂/∂n_y - ∂/∂m_y。

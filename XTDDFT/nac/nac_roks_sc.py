@@ -8,9 +8,10 @@ from ..grad._backend import validate_gradient_backend
 from ..xtda import XTDA, _st2so
 from ...utils.backend import _asnumpy
 from ...utils.nac_tools import (
-    _contract_eri, _contract_one_electron, _contract_xc_derivative,
+    _NACXCCache, _contract_eri, _contract_mixed_xc_kernel, _contract_one_electron,
+    _contract_xc_derivative,
     _nac_exchange_params, _nac_reference_response, _nac_xc_kernel, _roks_multipliers,
-    _sym, _transition_potential, _xc_grid_blocks,
+    _sym, _transition_potential,
 )
 from .nac import _check_solution, _state_pairs
 
@@ -26,47 +27,6 @@ def _spin_amplitudes(td, vectors, i, j):
     x[:, 0, ni:, :ni] = alpha.transpose(0, 2, 1)
     x[:, 1, nc:, :nc] = beta.transpose(0, 2, 1)
     return x
-
-
-def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xctype):
-    """Return the AO tensors fl, fr, ft, vxc and mixed kxc in one grid pass."""
-    nao = spin_coeff.shape[1]
-    result = tuple(np.zeros((2, 4, nao, nao)) for _ in range(5))
-    if xctype == "HF":
-        return result
-
-    mol, ni = mf.mol, mf._numint
-    densities = (_sym(left), _sym(right), fock_density)
-    for ao_value, mask, weight, rho, integrate in _xc_grid_blocks(mf, spin_coeff, occ):
-        # 固定核坐标和格点，kxc = ∂fxc[sigma,x,tau,y] / ∂rho[kappa,z]。
-        # ∂fxc/∂C[lambda,p] = sum_{kappa,z} kxc * ∂rho[kappa,z]/∂C[lambda,p]。
-        # ∂rho[kappa,z]/∂C[lambda,p] = 2 n[kappa,p] sum_nu B[lambda,nu,z] C[nu,p]。
-        vxc, fxc, kxc = ni.eval_xc_eff(mf.xc, rho, deriv=3, xctype=xctype)[1:]
-        # 每个格点上 B_S[sigma,x] = sum_{mu,nu} B[mu,nu,x] D_S[sigma,mu,nu]。
-        # S = L、R 或 T，B[mu,nu,rho] = chi_mu * chi_nu，其他 x 对应密度导数等分量。
-        rho_left, rho_right, rho_fock = (
-            np.asarray([
-                ni.eval_rho(mol, ao_value, dm, mask, xctype, hermi=1, with_lapl=False)
-                for dm in spin_density
-            ]).reshape(2, -1, weight.size)
-            for spin_density in densities
-        )
-        fields = [
-            np.einsum("axg,axbyg,g->byg", rho_dm, fxc, weight)
-            for rho_dm in (rho_left, rho_right, rho_fock)
-        ]
-        fields.append(vxc * weight)
-        # field[kappa,z,g] = w_g sum_{sigma,x,tau,y} B_L[sigma,x] * kxc * B_R[tau,y]。
-        fields.append(np.einsum("axg,byg,axbyczg,g->czg", rho_left, rho_right, kxc, weight))
-        # 三阶核对应的 AO 矩阵值 K_xc[kappa,mu,nu] = sum_{g,z} B[mu,nu,z] field[kappa,z,g]。
-        for matrices, field in zip(result, fields):
-            for spin in range(2):
-                integrate(matrices[spin], field[spin])
-
-    # AO 空间导数乘负号后得到基函数中心的导数。
-    for matrices in result:
-        matrices[:, 1:] *= -1
-    return result
 
 
 def _delta_weight(left, right, core, virtual, spin):
@@ -132,6 +92,7 @@ class AnalyticNAC(lib.StreamObject):
             response, tdro, (xctype, hybrid, omega, alpha, hyb) = _nac_reference_response(
                 self, mf, spin_coeff, occ,
             )
+            xc_cache = _NACXCCache(mf, pairs)
             # 参考态和跃迁项分别沿用 Fock 和 A 的交换积分。
             reference_exchange, transition_exchange = _nac_exchange_params(
                 omega, alpha, hyb, davidson=td.davidson,
@@ -175,7 +136,7 @@ class AnalyticNAC(lib.StreamObject):
                 # vxc 来自参考态 XC 势，kxc 是三阶 XC 核与 D_L、D_R 的混合收缩。
                 # 各 AO 数组的 [:, 0] 存矩阵值，[:, 1:] 存三个方向的单侧 AO 中心导数。
                 fl, fr, ft, vxc, kxc = _contract_mixed_xc_kernel(
-                    mf, spin_coeff, occ, left_ao, right_ao, t_ao, xctype,
+                    mf, spin_coeff, occ, left_ao, right_ao, t_ao, xctype, xc_cache,
                 )
                 # 对 S = L、R，给 f_xc[D_S] 的 AO 矩阵值加总电荷 J，减同自旋 K_hyb。
                 # V_S^sigma = C^T (f_xc[D_S]^sigma + J[D_S^alpha + D_S^beta]
@@ -213,7 +174,7 @@ class AnalyticNAC(lib.StreamObject):
             # \mathrm{fz}[\tau,k+1,\mu,\nu]=\sum_{g,y}u_Z^{\tau y}(g)\, \partial_k^{(1)}B_{\mu\nu}^y(g).
             # u_Z^{\tau y}(g)=w_g\sum_{\sigma,x}B_Z^{\sigma x}(g)f_{xy}^{\sigma\tau}(g)，
             # B_Z^{\sigma x}(g)=\sum_{\lambda\eta}(Z_{\mathrm{AO}}^\sigma)_{\lambda\eta}B_{\lambda\eta}^x(g).
-            fz, ground_xc = _nac_xc_kernel(tdro, mf, z_ao, with_vxc=not i)
+            fz, ground_xc = _nac_xc_kernel(tdro, mf, z_ao, xc_cache, with_vxc=not i)
             if i:
                 density_xc = fz[:, 1:] + (ft[:, 1:] + kxc[:, 1:]) / gap
             else:

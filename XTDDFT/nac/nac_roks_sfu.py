@@ -8,7 +8,7 @@ from ..grad._backend import validate_gradient_backend
 from ..sf_tda_up import SF_TDA_up
 from ...utils.backend import _asnumpy
 from ...utils.nac_tools import (
-    _contract_eri, _contract_mixed_sf_xc, _contract_one_electron,
+    _NACXCCache, _contract_eri, _contract_mixed_sf_xc, _contract_one_electron,
     _contract_xc_derivative, _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
     _roks_multipliers, _sym, _transition_potential,
 )
@@ -84,6 +84,7 @@ class AnalyticNAC(lib.StreamObject):
             response, tdro, (xctype, hybrid, omega, alpha, hyb) = _nac_reference_response(
                 self, mf, spin_coeff, occ,
             )
+            xc_cache = _NACXCCache(mf, pairs)
             # 参考态和跃迁项分别沿用 Fock 和 A 的交换积分。
             reference_exchange, transition_exchange = _nac_exchange_params(
                 omega, alpha, hyb, davidson=td.davidson, dense_omega_tol=1e-10,
@@ -128,7 +129,7 @@ class AnalyticNAC(lib.StreamObject):
             # 按式 (48) 用单侧 AO 中心导数 b 替换 B，1:4 槽供式 (52)–(54) 收缩。
             # fl 由左跃迁密度生成，乘右侧导数。fr 由右跃迁密度生成，乘左侧导数。
             fl, fr, kxc = _contract_mixed_sf_xc(
-                td, spin_coeff, occ, left_ao, right_ao, xctype,
+                td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache,
             )
             # PDF 式 (36) 对 X = L, R 先在 AO 基中组合横向 XC 和交换。
             # (𝒱_X)_{μν} = Σ_{g,z,z'} w_g B^z_{μν} 𝒦_{zz'} ρ_{X,z'} - K_hyb[D_X]_{μν}
@@ -176,7 +177,7 @@ class AnalyticNAC(lib.StreamObject):
             # vxc[σ,k,μ,ν] = Σ_{g,z} w_g v_z^σ b^{z,k}_{μν}，随后与 P_rel^σ 收缩。
             # f_rel[τ,k,μ,ν] = Σ_{g,y} u^τ_{rel,y} b^{y,k}_{μν}，随后与 D^τ 收缩。
             # 上述 k=1,2,3 对应 x、y、z。式 (51) 按原子选 AO 行并合并两侧。
-            f_rel, vxc = _nac_xc_kernel(tdro, mf, relaxed)
+            f_rel, vxc = _nac_xc_kernel(tdro, mf, relaxed, xc_cache)
             # 式 (52) 第三项也乘参考密度导数，按式 (53) 合并两个权重。
             # density_xc = 𝓕_rel^L + 𝒥_⊥^L / Δ_IJ，后续只与 D^σ 收缩一次。
             density_xc = f_rel[:, 1:] + kxc[:, 1:] / gap
