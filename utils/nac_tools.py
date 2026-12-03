@@ -1,4 +1,4 @@
-"""分子 ROKS 解析 NAC 共用的 AO 收缩和乘子求解。
+"""分子 ROKS/ROHF 解析 NAC 共用的响应、AO 收缩和乘子求解。
 
 下文式号沿用 sftda_up_analytic_nac.pdf。XSF-TDA 的对应推导见
 xsftda_analytic_nac.pdf 式 (35)–(42) 和 (44)–(60)。
@@ -13,13 +13,42 @@ from pyscf.dft import numint2c
 from pyscf.grad import tdrks as tdrks_grad
 from scipy.sparse.linalg import LinearOperator, gmres
 
-from ..XTDDFT.base import _get_j, _get_jk, _get_k
+from ..XTDDFT.base import _get_j, _get_jk, _get_k, _is_ks_mf
 from ..XTDDFT.grad._backend import cpu_df_get_jk
-from ..XTDDFT.grad.gradient_roks_sc import SC_gradient
+from ..XTDDFT.grad.gradient_roks_sc import SC_gradient, _RO2U, _contract_xc_kernel
 from .hxc_part import (
-    _alda0_rho_and_denom, _use_short_range_k, alda0_kernel_and_density_derivative,
-    mcfun_eval_xc_adapter_sf,
+    _alda0_rho_and_denom, _use_short_range_k, _xc_response_params,
+    alda0_kernel_and_density_derivative, gen_response_tda, mcfun_eval_xc_adapter_sf,
 )
+
+
+def _nac_reference_response(driver, mf, spin_coeff, occ):
+    """返回参考 Fock 的密度响应、纵向 XC 所用的视图和泛函参数。"""
+    if not _is_ks_mf(mf):
+        response = gen_response_tda(mf, spin_coeff, occ, hermi=1)
+        return response, None, ("HF", True, 0.0, 0.0, 1.0)
+
+    if mf.do_nlc():
+        raise NotImplementedError(f"Analytic NAC XC derivatives are unavailable for {mf.xc}")
+    xctype, hybrid, omega, alpha, hyb = _xc_response_params(mf, mf._numint)
+    hybrid = hybrid and (hyb != 0 or alpha != 0)
+    # 参考 Fock 响应和 XC 核导数共用 mf.grids。
+    grid_options = {"grids": mf.grids} if getattr(mf, "second_grids", None) is not None else {}
+    response = mf.gen_response(spin_coeff, occ, hermi=1, **grid_options)
+    tdro = None if xctype == "HF" else _RO2U(driver, mf)
+    return response, tdro, (xctype, hybrid, omega, alpha, hyb)
+
+
+def _nac_xc_kernel(tdro, mf, density, *, with_vxc=True):
+    """返回纵向 XC 核与密度的收缩及可选 XC 势，纯 HF 时贡献为零。"""
+    if tdro is None:
+        fxc = np.zeros((2, 4, *density.shape[-2:]), dtype=density.dtype)
+        vxc = np.zeros_like(fxc) if with_vxc else None
+        return fxc, vxc
+    fxc, _, vxc, _ = _contract_xc_kernel(
+        tdro, mf.xc, density, with_vxc=with_vxc, with_kxc=False, max_memory=mf.max_memory,
+    )
+    return fxc, vxc
 
 
 def _sym(matrix):

@@ -8,12 +8,11 @@ from pyscf import lib, scf
 
 from ..base import _get_hf_mo_fock, _get_jk, _get_mo_fock, _is_gpu_mf, mf_info
 from ..grad._backend import validate_gradient_backend
-from ..grad.gradient_roks_sc import _RO2U, _contract_xc_kernel
 from ..xsf_tda_down import XSF_TDA_down
-from ...utils.hxc_part import _xc_response_params
 from ...utils.nac_tools import (
     _contract_eri, _contract_mixed_sf_xc, _contract_one_electron,
-    _contract_xc_derivative, _nac_exchange_params, _roks_multipliers, _sym, _transition_potential,
+    _contract_xc_derivative, _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
+    _roks_multipliers, _sym, _transition_potential,
 )
 from .nac import _check_solution, _state_pairs
 
@@ -154,12 +153,10 @@ class AnalyticNAC(lib.StreamObject):
             _, occ, spin_coeff = mf_info(mf)
             coeff = spin_coeff[0]
             nc, no = td.nc, td.no
-            expected_occ = np.arange(coeff.shape[1]) < np.array([nc + no, nc])[:, None]
-            if not np.array_equal(occ, expected_occ):
-                raise ValueError("XSF-TDA NAC requires MOs ordered as closed, open, virtual")
 
             # 式 (10) 的参考 Fock 按 F^σ = C^T F_AO^σ C 回到 MO 基，两自旋共用 C。
             fock = np.asarray(_get_mo_fock(mf, spin_coeff, occ))
+
             mf_grad = mf.nuc_grad_method()
             # 式 (46) 的 ḣ 含 AO 和核势中心的位移，式 (44) 的 s1 只微分左侧 AO。
             hcore_deriv = mf_grad.hcore_generator(mol)
@@ -169,20 +166,10 @@ class AnalyticNAC(lib.StreamObject):
             # 式 (9) 的 D^σ = C n^σ C^T；Hartree 用 D^ch = D^α + D^β。
             reference_spin_density = (spin_coeff * occ[:, None, :]) @ spin_coeff.transpose(0, 2, 1)
             reference_charge = reference_spin_density.sum(axis=0)
-            if hasattr(mf, "_numint"):
-                if mf.do_nlc():
-                    raise NotImplementedError(f"Analytic NAC XC derivatives are unavailable for {mf.xc}")
-                xctype, hybrid, omega, alpha, hyb = _xc_response_params(mf, mf._numint)
-                # 式 (25) 的 𝒢[Y] 对参考密度求 Fock 响应。与 XC 核导数共用 mf.grids。
-                # 配置 second_grids 时显式选回参考格点。
-                grid_options = {"grids": mf.grids} if getattr(mf, "second_grids", None) is not None else {}
-                response = mf.gen_response(spin_coeff, occ, hermi=1, **grid_options)
-                tdro = _RO2U(self, mf)
-            else:
-                xctype, hybrid, (omega, alpha, hyb) = "HF", True, _FULL_EXCHANGE
-
-                def response(density):
-                    return _hf_response(mf, density)
+            # 式 (25) 的 𝒢[Y] 对参考密度求 Fock 响应。
+            response, tdro, (xctype, hybrid, omega, alpha, hyb) = _nac_reference_response(
+                self, mf, spin_coeff, occ,
+            )
 
             # §6.3 分别沿用参考 Fock 和激发矩阵 A 的交换积分表示，保留各自的 RI 度量。
             reference_exchange, transition_exchange = _nac_exchange_params(
@@ -203,15 +190,15 @@ class AnalyticNAC(lib.StreamObject):
                 results[i, j] = np.zeros((mol.natm, 3))
                 continue
 
+            gamma = td.transition_density_matrix(state_f=i, state_i=j)
+            # 式 (21) 的第一项为轨道连接权重 γ[q,p]。
+            q = gamma.T
+            nmo = coeff.shape[1]
+
             # 式 (2) 的 Δ_IJ = ω_J - ω_I，式 (7) 的 γ 求和了两自旋。
             gap = energies[j - 1] - energies[i - 1]
             if gap == 0:
                 raise ValueError(f"Analytic NAC requires a nonzero gap for states {(i, j)}")
-            gamma = td.transition_density_matrix(state_f=i, state_i=j)
-            # 式 (21) 的第一项为轨道连接权重 γ[q,p]。
-            q = gamma.T
-
-            nmo = coeff.shape[1]
             left_blocks, left_by_block = _block_amplitudes(td, i, nmo)
             right_blocks, right_by_block = _block_amplitudes(td, j, nmo)
             left, right = left_by_block.sum(axis=0), right_by_block.sum(axis=0)
@@ -269,13 +256,7 @@ class AnalyticNAC(lib.StreamObject):
             # f_rel[τ,k,μ,ν] = Σ_g,y u_rel,y^τ b^{y,k}_{μν}，和 D^τ 收缩。
             # u_rel,y^τ = w_g Σ_σ,z ρ_rel,z^σ f_zy^{στ}，ρ_rel,z^σ = Σ_μν P_rel^σ[μ,ν] B^z_{μν}。
             # v、f 在参考密度处求值，k=1,2,3 对应 x、y、z。ROHF 的两项均为零。
-            if xctype == "HF":
-                f_rel = vxc = np.zeros_like(kxc)
-            else:
-                f_rel, _, vxc, _ = _contract_xc_kernel(
-                    tdro, mf.xc, relaxed, with_vxc=True, with_kxc=False,
-                    max_memory=mf.max_memory,
-                )
+            f_rel, vxc = _nac_xc_kernel(tdro, mf, relaxed)
             # 式 (58) 合并两种乘参考密度导数的权重：𝓕_den^L = 𝓕_rel^L + 𝒥_⊥^L / Δ_IJ。
             density_xc = f_rel[:, 1:] + kxc[:, 1:] / gap
 

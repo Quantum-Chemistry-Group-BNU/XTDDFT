@@ -1,18 +1,16 @@
-"""Analytic nonadiabatic couplings for molecular CPU ROKS XTDA."""
+"""Analytic nonadiabatic couplings for molecular CPU ROKS/ROHF XTDA."""
 
 import numpy as np
-from pyscf import lib
+from pyscf import lib, scf
 
 from ..base import _get_mo_fock, _is_gpu_mf, mf_info
-from ..grad import _reference_family
 from ..grad._backend import validate_gradient_backend
-from ..grad.gradient_roks_sc import _RO2U, _contract_xc_kernel
 from ..xtda import XTDA, _st2so
 from ...utils.backend import _asnumpy
-from ...utils.hxc_part import _xc_response_params
 from ...utils.nac_tools import (
     _contract_eri, _contract_one_electron, _contract_xc_derivative,
-    _nac_exchange_params, _roks_multipliers, _sym, _transition_potential, _xc_grid_blocks,
+    _nac_exchange_params, _nac_reference_response, _nac_xc_kernel, _roks_multipliers,
+    _sym, _transition_potential, _xc_grid_blocks,
 )
 from .nac import _check_solution, _state_pairs
 
@@ -32,12 +30,12 @@ def _spin_amplitudes(td, vectors, i, j):
 
 def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xctype):
     """Return the AO tensors fl, fr, ft, vxc and mixed kxc in one grid pass."""
-    mol, ni = mf.mol, mf._numint
     nao = spin_coeff.shape[1]
     result = tuple(np.zeros((2, 4, nao, nao)) for _ in range(5))
     if xctype == "HF":
         return result
 
+    mol, ni = mf.mol, mf._numint
     densities = (_sym(left), _sym(right), fock_density)
     for ao_value, mask, weight, rho, integrate in _xc_grid_blocks(mf, spin_coeff, occ):
         # 固定核坐标和格点，kxc = ∂fxc[sigma,x,tau,y] / ∂rho[kappa,z]。
@@ -86,24 +84,21 @@ def _delta_weight(left, right, core, virtual, spin):
 
 
 class AnalyticNAC(lib.StreamObject):
-    """Fixed-grid ROKS XTDA derivative couplings in bohr^-1.
+    """Fixed-grid ROKS/ROHF XTDA derivative couplings in bohr^-1.
 
     After td.kernel(), call AnalyticNAC(td, pairs).kernel(). State 0 denotes
-    the ROKS reference. Positive labels select the converged XTDA roots
+    the reference. Positive labels select the converged XTDA roots
     starting at 1. Set use_delta_a before td.kernel() to control the Delta A
     correction in both the excitation matrix and its derivative.
     """
 
     def __init__(self, td, pairs=(0, 1)):
-        validate_gradient_backend(td.mf)
-        if (
-            not isinstance(td, XTDA)
-            or _is_gpu_mf(td.mf)
-            or _reference_family(td.mf) != "roks"
-        ):
-            raise NotImplementedError("Analytic NAC requires molecular CPU ROKS/XTDA")
+        mf = td.mf
+        validate_gradient_backend(mf)
+        if not isinstance(td, XTDA) or _is_gpu_mf(mf) or not isinstance(mf, scf.rohf.ROHF):
+            raise NotImplementedError("Analytic NAC requires molecular CPU ROKS/ROHF XTDA")
         self.base = td
-        self.mol = td.mf.mol
+        self.mol = mf.mol
         self.verbose = self.mol.verbose
         self.stdout = self.mol.stdout
         self.pairs = _state_pairs(pairs)
@@ -134,12 +129,9 @@ class AnalyticNAC(lib.StreamObject):
 
             reference_spin_density = (spin_coeff * occ[:, None, :]) @ spin_coeff.transpose(0, 2, 1)
             reference_charge = reference_spin_density.sum(axis=0)
-            # 保持 second_grids 为 None，使轨道响应和 XC 导数共用 mf.grids。
-            response = mf.gen_response(spin_coeff, occ, hermi=1)
-            tdro = _RO2U(self, mf)
-
-            xctype, hybrid, omega, alpha, hyb = _xc_response_params(mf, mf._numint)
-            hybrid = hybrid and (hyb != 0 or alpha != 0)
+            response, tdro, (xctype, hybrid, omega, alpha, hyb) = _nac_reference_response(
+                self, mf, spin_coeff, occ,
+            )
             # 参考态和跃迁项分别沿用 Fock 和 A 的交换积分。
             reference_exchange, transition_exchange = _nac_exchange_params(
                 omega, alpha, hyb, davidson=td.davidson,
@@ -221,10 +213,7 @@ class AnalyticNAC(lib.StreamObject):
             # \mathrm{fz}[\tau,k+1,\mu,\nu]=\sum_{g,y}u_Z^{\tau y}(g)\, \partial_k^{(1)}B_{\mu\nu}^y(g).
             # u_Z^{\tau y}(g)=w_g\sum_{\sigma,x}B_Z^{\sigma x}(g)f_{xy}^{\sigma\tau}(g)，
             # B_Z^{\sigma x}(g)=\sum_{\lambda\eta}(Z_{\mathrm{AO}}^\sigma)_{\lambda\eta}B_{\lambda\eta}^x(g).
-            fz, _, ground_xc, _ = _contract_xc_kernel(
-                tdro, mf.xc, z_ao, with_vxc=not i, with_kxc=False,
-                max_memory=mf.max_memory,
-            )
+            fz, ground_xc = _nac_xc_kernel(tdro, mf, z_ao, with_vxc=not i)
             if i:
                 density_xc = fz[:, 1:] + (ft[:, 1:] + kxc[:, 1:]) / gap
             else:

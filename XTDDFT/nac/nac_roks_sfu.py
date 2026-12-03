@@ -1,18 +1,16 @@
-"""Analytic nonadiabatic couplings for molecular CPU ROKS SF-TDA-up."""
+"""Analytic nonadiabatic couplings for molecular CPU ROKS/ROHF SF-TDA-up."""
 
 import numpy as np
-from pyscf import lib
+from pyscf import lib, scf
 
 from ..base import _get_mo_fock, _is_gpu_mf, mf_info
-from ..grad import _reference_family
 from ..grad._backend import validate_gradient_backend
-from ..grad.gradient_roks_sc import _RO2U, _contract_xc_kernel
 from ..sf_tda_up import SF_TDA_up
 from ...utils.backend import _asnumpy
-from ...utils.hxc_part import _xc_response_params
 from ...utils.nac_tools import (
     _contract_eri, _contract_mixed_sf_xc, _contract_one_electron,
-    _contract_xc_derivative, _nac_exchange_params, _roks_multipliers, _sym, _transition_potential,
+    _contract_xc_derivative, _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
+    _roks_multipliers, _sym, _transition_potential,
 )
 from .nac import _check_solution, _state_pairs
 
@@ -33,23 +31,20 @@ def _spin_amplitudes(td, vectors, i, j):
 
 
 class AnalyticNAC(lib.StreamObject):
-    """Fixed-grid ROKS SF-TDA-up derivative couplings in bohr^-1.
+    """Fixed-grid ROKS/ROHF SF-TDA-up derivative couplings in bohr^-1.
 
     After td.kernel(), call AnalyticNAC(td, pairs).kernel(). State 0 denotes
-    the ROKS reference. Positive labels select the converged SF-up roots
+    the reference. Positive labels select the converged SF-up roots
     starting at 1. Reference-to-SF-up couplings vanish by spin selection.
     """
 
     def __init__(self, td, pairs=(0, 1)):
-        validate_gradient_backend(td.mf)
-        if (
-            not isinstance(td, SF_TDA_up)
-            or _is_gpu_mf(td.mf)
-            or _reference_family(td.mf) != "roks"
-        ):
-            raise NotImplementedError("Analytic NAC requires molecular CPU ROKS/SF-TDA-up")
+        mf = td.mf
+        validate_gradient_backend(mf)
+        if not isinstance(td, SF_TDA_up) or _is_gpu_mf(mf) or not isinstance(mf, scf.rohf.ROHF):
+            raise NotImplementedError("Analytic NAC requires molecular CPU ROKS/ROHF SF-TDA-up")
         self.base = td
-        self.mol = td.mf.mol
+        self.mol = mf.mol
         self.verbose = self.mol.verbose
         self.stdout = self.mol.stdout
         self.pairs = _state_pairs(pairs)
@@ -67,8 +62,6 @@ class AnalyticNAC(lib.StreamObject):
             raise NotImplementedError("NAC currently requires real orbitals and amplitudes")
 
         has_active_pair = any(i > 0 and j > 0 and i != j for i, j in pairs)
-        if has_active_pair and mf.do_nlc():
-            raise NotImplementedError(f"Analytic NAC XC derivatives are unavailable for {mf.xc}")
         if has_active_pair:
             _, occ, spin_coeff = mf_info(mf)
             coeff = spin_coeff[0]
@@ -88,12 +81,9 @@ class AnalyticNAC(lib.StreamObject):
             reference_charge = reference_spin_density.sum(axis=0)
             # 式 (29) 的 𝒢^σ[Y] 以分自旋 AO 矩阵 Y 为输入。
             # 返回 J_0[Y^α + Y^β] - K_hyb[Y^σ] 加上纵向 XC 核对 Y 的收缩。
-            # 保持 second_grids 为 None，使轨道响应和 XC 导数共用 mf.grids。
-            response = mf.gen_response(spin_coeff, occ, hermi=1)
-            tdro = _RO2U(self, mf)
-
-            xctype, hybrid, omega, alpha, hyb = _xc_response_params(mf, mf._numint)
-            hybrid = hybrid and (hyb != 0 or alpha != 0)
+            response, tdro, (xctype, hybrid, omega, alpha, hyb) = _nac_reference_response(
+                self, mf, spin_coeff, occ,
+            )
             # 参考态和跃迁项分别沿用 Fock 和 A 的交换积分。
             reference_exchange, transition_exchange = _nac_exchange_params(
                 omega, alpha, hyb, davidson=td.davidson, dense_omega_tol=1e-10,
@@ -122,7 +112,7 @@ class AnalyticNAC(lib.StreamObject):
             if gap == 0:
                 raise ValueError(f"Analytic NAC requires a nonzero gap for states {(i, j)}")
             left, right = _spin_amplitudes(td, vectors, i, j)
-            left_t, right_t = left.swapaxes(-1, -2), right.swapaxes(-1, -2)
+            left_t, right_t = left.T, right.T
             left_ao, right_ao = coeff @ left @ coeff.T, coeff @ right @ coeff.T
             # §2.4 的 T^σ = sym(γ^σ)，与 F^σ 分别收缩。α 取粒子块，β 取空穴块。
             t = _sym(gamma_spin)
@@ -164,8 +154,8 @@ class AnalyticNAC(lib.StreamObject):
             # 对 D_L 求导乘 V_R，对 D_R 求导乘 V_L。
             # 源码把振幅和势同时转置存放，同一侧的两项在和式中互换。
             matrix_q += (
-                left @ vr.swapaxes(-1, -2) + left_t @ vr
-                + right @ vl.swapaxes(-1, -2) + right_t @ vl
+                left @ vr.T + left_t @ vr
+                + right @ vl.T + right_t @ vl
             )
             # PDF 式 (23) 给出 Q^{IJ,orb}_{pq} = γ^{IJ}_{qp} + 𝒬_pq / Δ_IJ。
             q = q + matrix_q / gap
@@ -186,10 +176,7 @@ class AnalyticNAC(lib.StreamObject):
             # vxc[σ,k,μ,ν] = Σ_{g,z} w_g v_z^σ b^{z,k}_{μν}，随后与 P_rel^σ 收缩。
             # f_rel[τ,k,μ,ν] = Σ_{g,y} u^τ_{rel,y} b^{y,k}_{μν}，随后与 D^τ 收缩。
             # 上述 k=1,2,3 对应 x、y、z。式 (51) 按原子选 AO 行并合并两侧。
-            f_rel, _, vxc, _ = _contract_xc_kernel(
-                tdro, mf.xc, relaxed, with_vxc=True, with_kxc=False,
-                max_memory=mf.max_memory,
-            )
+            f_rel, vxc = _nac_xc_kernel(tdro, mf, relaxed)
             # 式 (52) 第三项也乘参考密度导数，按式 (53) 合并两个权重。
             # density_xc = 𝓕_rel^L + 𝒥_⊥^L / Δ_IJ，后续只与 D^σ 收缩一次。
             density_xc = f_rel[:, 1:] + kxc[:, 1:] / gap
