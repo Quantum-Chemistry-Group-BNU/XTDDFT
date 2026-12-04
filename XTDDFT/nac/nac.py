@@ -109,7 +109,9 @@ def align_mos(reference_mf, displaced_mf, threshold=0.5):
         if getattr(energy, name, None) is not None
     }
     aligned_energy = np.asarray(energy)[order]
-    aligned_mf = copy.copy(displaced_mf)
+    # PySCF 的 copy 保留当前位移构型的积分优化器 _opt，Python 的 copy.copy 会将其置为 None。
+    # 轨道对齐只换序、换号，原子坐标和 AO 基组不变。J/K 仍按当前位移构型和密度重新计算。
+    aligned_mf = displaced_mf.copy()
     aligned_mf.mo_coeff = aligned_coeff
     aligned_mf.mo_energy = (
         lib.tag_array(aligned_energy, **energy_tags) if energy_tags else aligned_energy

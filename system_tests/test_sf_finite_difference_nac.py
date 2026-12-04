@@ -96,14 +96,16 @@ def test_align_mos_keeps_occupation_and_energy_tags(monkeypatch):
     order = [2, 3, 1, 0]
     coeff = np.eye(4)[:, order] * [-1, 1, -1, 1]
     reference = SimpleNamespace(mo_occ=occupations)
-    displaced = SimpleNamespace(
-        mo_occ=occupations[order],
-        mo_coeff=lib.tag_array(coeff, orbsym=symmetries[order]),
-        mo_energy=lib.tag_array(energies[order], mo_ea=energies[order] + 0.1,
-                               mo_eb=energies[order] - 0.1, orbsym=symmetries[order]),
+    displaced = dft.ROKS(gto.M(verbose=0))
+    displaced.mo_occ = occupations[order]
+    displaced.mo_coeff = lib.tag_array(coeff, orbsym=symmetries[order])
+    displaced.mo_energy = lib.tag_array(
+        energies[order], mo_ea=energies[order] + 0.1,
+        mo_eb=energies[order] - 0.1, orbsym=symmetries[order],
     )
     monkeypatch.setattr(nac_module, "mo_overlap", lambda ref, moved: coeff)
     aligned = nac_module.align_mos(reference, displaced)
+    assert aligned._opt is displaced._opt
     np.testing.assert_array_equal(aligned.mo_coeff, np.eye(4))
     np.testing.assert_array_equal(aligned.mo_occ, occupations)
     np.testing.assert_array_equal(aligned.mo_energy, energies)
