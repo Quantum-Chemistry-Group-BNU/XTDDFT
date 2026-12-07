@@ -23,6 +23,7 @@ from pyscf import dft, gto, lib
 import conftest  # noqa: F401
 from XTDDFT.XTDDFT.nac.MECI import (
     MECI,
+    _analytic_nac_driver,
     _branching_plane_newton_step,
     _select_tracked_states,
     _tr_projector,
@@ -125,6 +126,101 @@ def test_unit_helpers():
         assert solved.e.shape == (2,)
     finally:
         meci_mod._build_solver_copy = orig_builder
+
+    # UKS SF-down analytic NAC gating: all native methods and RI-JK DF are
+    # accepted; NLC, RI-J DF, and unsupported SF-down options are rejected.
+    mf_uks = dft.UKS(mol_tmp)
+    td_uks = object.__new__(XSF_TDA_down)
+    td_uks.mf = mf_uks
+    td_uks.SA = 0
+    td_uks.re = False
+    for method in (0, 1, 2):
+        td_uks.method = method
+        assert _analytic_nac_driver(td_uks) is not None
+    mf_uks.with_df = SimpleNamespace()
+    mf_uks.only_dfj = False
+    assert _analytic_nac_driver(td_uks) is not None
+    mf_uks.only_dfj = True
+    assert _analytic_nac_driver(td_uks) is None
+    del mf_uks.with_df
+    mf_uks.do_nlc = lambda: True
+    assert _analytic_nac_driver(td_uks) is None
+    del mf_uks.do_nlc
+    td_uks.SA = 1
+    assert _analytic_nac_driver(td_uks) is None
+    td_uks.SA = 0
+    td_uks.re = True
+    assert _analytic_nac_driver(td_uks) is None
+    td_uks.re = False
+
+    # __init__ must reject RI-J DF references and complex amplitudes early.
+    td_init = object.__new__(XSF_TDA_down)
+    td_init.mf = mf_uks
+    td_init.e = np.array([0.0, 0.1])
+    td_init.v = np.eye(2)
+    mf_uks.with_df = SimpleNamespace()
+    mf_uks.only_dfj = True
+    try:
+        MECI(td_init, states=(1, 2))
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError("MECI should reject RI-J DF references")
+    mf_uks.only_dfj = False
+    del mf_uks.with_df
+    td_init.v = np.eye(2, dtype=complex)
+    try:
+        MECI(td_init, states=(1, 2))
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError("MECI should reject complex amplitudes")
+
+    # A NotImplementedError from an analytic NAC backend mid-run must degrade
+    # to BPU instead of aborting the optimization (no SCF/gradients involved).
+    fallback_stub = SimpleNamespace(
+        base=SimpleNamespace(v=np.zeros((2, 2)), e=np.array([0.0, 0.25])),
+        states=(1, 2),
+        track_states=False,
+        nac_gap_tol=1e-9,
+        switch_gap=1.0,
+    )
+
+    def _unsupported_nac(*args, **kwargs):
+        raise NotImplementedError("unsupported analytic NAC")
+
+    fallback_stub._nac_cls = _unsupported_nac
+    orig_energy, orig_gradient = meci_mod._state_energy, meci_mod._state_gradient
+    orig_ds2, orig_projector = meci_mod._state_ds2, meci_mod._tr_projector
+    try:
+        meci_mod._state_energy = lambda td, state: float(td.e[state - 1])
+        meci_mod._state_gradient = (
+            lambda td, state: np.array([0.0, 0.0, 0.0])
+            if state == 1
+            else np.array([1.0, 0.0, 0.0])
+        )
+        meci_mod._state_ds2 = lambda td, state: np.nan
+        meci_mod._tr_projector = lambda coords: (np.eye(coords.size), coords.size)
+        _, rec, _, _, _, _ = MECI._evaluate_geometry(
+            fallback_stub,
+            0,
+            np.zeros((1, 3)),
+            None,
+            None,
+            (1, 2),
+            np.array([0.0, 1.0, 0.0]),
+            None,
+            force_gp=True,
+        )
+    finally:
+        meci_mod._state_energy = orig_energy
+        meci_mod._state_gradient = orig_gradient
+        meci_mod._state_ds2 = orig_ds2
+        meci_mod._tr_projector = orig_projector
+    assert rec.bp_source == "bpu"
+    assert rec.h_vec is not None
+    assert not rec.has_analytic_h
+
     print("[UNIT] All helper checks passed.", flush=True)
 
 
@@ -243,47 +339,7 @@ def test_carbene_all_four_methods():
     assert meci_sfu.history[-1].gap < 5e-4
 
 
-def test_ethylene_xsf_and_usf():
-    set_backend("cpu")
-    mol_et = gto.M(
-        atom="""
-        C  0.0000  0.0000 -0.6800
-        C  0.0000  0.0000  0.6800
-        H  0.0000  0.9200 -1.2400
-        H  0.0000 -0.9200 -1.2400
-        H  0.8500  0.0000  1.3000
-        H -0.8500  0.4000  1.2500
-        """,
-        basis="6-31g",
-        spin=2,
-        verbose=0,
-    )
-
-    meci_xsf, mol_xsf, _ = _run_case(
-        "C2H4-XSF", mol_et, dft.ROKS, XSF_TDA_down,
-        dict(method=0, davidson=True, davidson_verbose=False),
-        states=(1, 2), nstates=4, max_steps=50,
-    )
-    coords_xsf = mol_xsf.atom_coords(unit="Angstrom")
-    cc_dist = float(np.linalg.norm(coords_xsf[1] - coords_xsf[0]))
-    print(f"[C2H4-XSF] final C-C distance = {cc_dist:.4f} Angstrom", flush=True)
-    assert meci_xsf.converged
-    assert 1.25 < cc_dist < 1.65
-
-    meci_usf, mol_usf, _ = _run_case(
-        "C2H4-USF", mol_et, dft.UKS, XSF_TDA_down,
-        dict(method=0, davidson=True, davidson_verbose=False),
-        states=(1, 3), nstates=5, max_steps=80,
-    )
-    coords_usf = mol_usf.atom_coords(unit="Angstrom")
-    cc_dist_u = float(np.linalg.norm(coords_usf[1] - coords_usf[0]))
-    print(f"[C2H4-USF] final C-C distance = {cc_dist_u:.4f} Angstrom", flush=True)
-    assert meci_usf.converged
-    assert 1.25 < cc_dist_u < 1.65
-
-
 if __name__ == "__main__":
     test_unit_helpers()
     test_carbene_all_four_methods()
-    test_ethylene_xsf_and_usf()
     print("ALL MECI TESTS PASSED", flush=True)

@@ -10,12 +10,12 @@ Implements a two-stage hybrid single-ended MECI strategy for XTDDFT:
      (``g_diff . s = -gap``, ``h_int . s = 0``) alongside a seam-space
      Lagrangian damped-BFGS step. Falls back to Maeda-Ohno-Morokuma (2010)
      updated branching plane (BPU) when analytic NACs are unavailable for a
-     route (e.g. DF-USF or ALDA0-USF) or when the gap drops below ``nac_gap_tol``.
+     route (e.g. SA != 0 or remove=True XSF-down) or when the gap drops below
+     ``nac_gap_tol``.
 """
 
 import copy
 from dataclasses import dataclass
-import importlib.util
 from pathlib import Path
 
 import numpy as np
@@ -50,10 +50,9 @@ def _analytic_nac_driver(td):
 
     if is_uks:
         if (
-            getattr(mf, "with_df", None) is not None
-            or td.method not in (1, 2)
+            (getattr(mf, "with_df", None) is not None and getattr(mf, "only_dfj", False))
+            or (hasattr(mf, "do_nlc") and mf.do_nlc())
             or (isinstance(td, XSF_TDA_down) and (td.SA != 0 or td.re))
-            or importlib.util.find_spec("pyscf.nac.tduks_sf") is None
         ):
             return None
         from .nac_uks_sf import AnalyticNAC
@@ -494,6 +493,12 @@ class MECI(lib.StreamObject):
             raise ValueError("Spin-flip MECI requires excited-state roots >= 1")
         if td.e is None or td.v is None:
             raise RuntimeError("Run td.kernel() before constructing MECI(td)")
+        if getattr(mf, "with_df", None) is not None and getattr(mf, "only_dfj", False):
+            raise NotImplementedError(
+                "MECI requires RI-JK (only_dfj=False) for DF references, not RI-J"
+            )
+        if np.iscomplexobj(_asnumpy(mf.mo_coeff)) or np.iscomplexobj(_asnumpy(td.v)):
+            raise NotImplementedError("MECI currently requires real orbitals and amplitudes")
 
         self.base = td
         self.mol = mf.mol
@@ -644,7 +649,7 @@ class MECI(lib.StreamObject):
                                 h_vec = cand_h
                                 has_analytic_h = True
                                 bp_source = "analytic"
-                    except ValueError:
+                    except (ValueError, NotImplementedError):
                         h_vec = None
                 if h_vec is None:
                     h_bpu = _bpu_update(g_diff_int, prev_x, prev_y)
