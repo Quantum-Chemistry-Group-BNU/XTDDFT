@@ -168,10 +168,9 @@ def mcfun_eval_xc_adapter_sf(ni, xc_code):
 def _xc_response_params(mf, ni, xc_code=None):
     xc_code = mf.xc if xc_code is None else xc_code
     xctype = ni._xc_type(xc_code)
-    if xctype == "HF":
-        return xctype, True, 0.0, 0.0, 1.0
     omega, alpha, hyb = ni.rsh_and_hybrid_coeff(xc_code, _system(mf).spin)
-    return xctype, ni.libxc.is_hybrid_xc(xc_code), omega, alpha, hyb
+    hybrid = bool(hyb or alpha) if xctype == "HF" else ni.libxc.is_hybrid_xc(xc_code)
+    return xctype, hybrid, omega, alpha, hyb
 
 def _use_short_range_k(omega, alpha, hyb):
     return abs(omega) > 1e-10 and abs(alpha) < 1e-12 and abs(hyb) > 1e-12
