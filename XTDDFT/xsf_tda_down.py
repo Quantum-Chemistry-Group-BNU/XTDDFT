@@ -628,15 +628,29 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             if aux_batch_size is None:
                 aux_batch_size = naux
 
+            # The real Gamma GDF pair map stores one orientation per AO
+            # pair. Its native J contracts D[p,q] + D[q,p] off diagonal.
+            # Without a pair map, a dense nao**2 block already has both.
+            # A truncated 2D metric can also have a negative CDERI block.
+            negative = None
+            if getattr(self.mf.cell, "dimension", 3) == 2:
+                cderip = getattr(with_df, "_cderip", None)
+                negative = cderip.get(0) if isinstance(cderip, dict) else cderip
+                if negative is not None and (negative.ndim != 2 or negative.shape[1] != pair_idx.size):
+                    raise ValueError("PBC DF negative-metric block has incompatible AO pairs")
+
             def iter_blocks():
                 for l0 in range(0, naux, aux_batch_size):
-                    yield cderi0[l0:min(l0 + aux_batch_size, naux)]
+                    yield cderi0[l0:min(l0 + aux_batch_size, naux)], 1
+                if negative is not None:
+                    for l0 in range(0, negative.shape[0], aux_batch_size):
+                        yield negative[l0:l0 + aux_batch_size], -1
 
             return SimpleNamespace(
                 mo_coeff=mo_coeff,
                 pair_p=pair_idx // nao,
                 pair_q=pair_idx % nao,
-                symmetric_pairs=False,
+                symmetric_pairs=cderi_idx is not None,
                 iter_blocks=iter_blocks,
             )
 
@@ -680,7 +694,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                 except TypeError:
                     blocks = with_df.loop(**kwargs)
                 for block in blocks:
-                    yield normalize_loop_block(block)
+                    yield normalize_loop_block(block), 1
         elif cderi0 is not None:
             if int(cderi0.shape[1]) == nao * nao:
                 pair_idx = np.arange(nao * nao, dtype=np.int64)
@@ -696,7 +710,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
 
             def iter_blocks():
                 for l0 in range(0, naux, aux_batch_size):
-                    yield cderi0[l0:min(l0 + aux_batch_size, naux)]
+                    yield cderi0[l0:min(l0 + aux_batch_size, naux)], 1
 
             return SimpleNamespace(
                 mo_coeff=mo_coeff,
@@ -784,7 +798,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         def diagonal_block(orbo, orbv):
             nrow, ncol = orbo.shape[1], orbv.shape[1]
             out = arr.zeros(nrow * ncol, dtype=dtype)
-            for cblk in data.iter_blocks():
+            for cblk, sign in data.iter_blocks():
                 if isinstance(cblk, (tuple, list)):
                     if len(cblk) == 2 and cblk[1] is not None:
                         cblk = cblk[1].T
@@ -802,7 +816,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                     ket = pair_coeff(orbo, orbv, row, col, ket=True)
                     lbra = cblk @ bra
                     lket = cblk @ ket
-                    out[p0:p1] += arr.einsum("Lb,Lb->b", lbra, lket)
+                    out[p0:p1] += sign * arr.einsum("Lb,Lb->b", lbra, lket)
             return _asnumpy(out).reshape(nrow, ncol)
 
         co_j = diagonal_block(orbca, orbbo)
@@ -1026,6 +1040,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             缩放全部 Delta-A 修正；不会缩放基础 TDA 响应。
         hdiag_file : str or None
             Davidson 预条件器对角元的可选缓存文件；存在时读取，否则计算并保存。
+            旧版本生成的周期 DF 对角元须用新文件名重新计算。
 
         Returns
         -------
