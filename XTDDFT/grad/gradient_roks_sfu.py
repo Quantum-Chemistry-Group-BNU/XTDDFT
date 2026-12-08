@@ -8,12 +8,16 @@ from pyscf.grad import rohf as rohf_grad
 from pyscf.grad import tdrks as tdrks_grad
 from pyscf.grad import tduks as tduks_grad
 # from pyscf.sftda.numint2c_sftd import mcfun_eval_xc_adapter_sf
-from ...utils.hxc_part import alda0_weighted_potentials, mcfun_eval_xc_adapter_sf
+from ...utils.hxc_part import (
+    alda0_weighted_potentials, cpu_tda_gga_eval_mat, mcfun_eval_xc_adapter_sf,
+)
 
 from ...utils.backend import asnumpy
 from ._backend import (
     array_module, is_gpu_mf, nuclear_gradient,
     cpu_df_get_jk, cpu_df_td_aux, validate_gradient_backend, df_jk_energies_per_atom,
+    cpu_td_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
+    reference_xc_derivatives,
 )
 
 
@@ -89,7 +93,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
         f1vo : (4, nao, nao)
         f1oo : (2, 4, nao, nao) or None
         v1ao : (2, 4, nao, nao) or None
-        k1ao : (2, 4, nao, nao) or None
+        k1ao : (2, 4, nao, nao) or None, zero when merged into f1oo
     """
     mol = td_grad.mol
     mf = td_grad.base._scf
@@ -162,7 +166,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
             nimc = numint2c.NumInt2C()
             nimc.collinear = 'mcol'
             nimc.collinear_samples = td_grad.base.collinear_samples
-            eval_xc_eff = mcfun_eval_xc_adapter_sf(nimc, xc_code)
+            eval_xc_eff = mcfun_eval_xc_adapter_sf(nimc, xc_code, parallel=True)
 
     if xctype == 'HF':
         return f1vo, f1oo, v1ao, k1ao
@@ -173,7 +177,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
     elif xctype == 'GGA':
         # gpu4pyscf v1.8.1
         fmat_, ao_deriv = (
-            (gpu_tdrks_grad._gga_eval_mat_ if gpu else tdrks_grad._gga_eval_mat_), 2
+            (gpu_tdrks_grad._gga_eval_mat_ if gpu else cpu_tda_gga_eval_mat), 2
         )
         # # gpu4pyscf v1.7.0
         # fmat_, ao_deriv = (
@@ -192,7 +196,11 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
     else:
         block_loop = ni.block_loop(mol, grids, nao, ao_deriv, max_memory)
 
-    for ao, mask, weight, coords in block_loop:
+    cache = None if gpu or not with_kxc else getattr(td_grad.base, "_meci_xc_blocks", None)
+    combine_fock = not gpu and xctype == 'GGA' and dmoo is not None
+    for block, (ao, mask, weight, coords) in enumerate(block_loop):
+        k_field = None
+        fmat_k = fmat_
         if xctype == 'LDA':
             ao0 = ao[0]
         else:
@@ -210,7 +218,10 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
         )
         if td_grad.base.collinear_samples > 0:
             rho_z = xp.asarray([rho[0] + rho[1], rho[0] - rho[1]])
-            fxc_sf, kxc_sf = eval_xc_eff(xc_code, rho_z, deriv, xctype=xctype)[2:4]
+            key = (block, xc_code, xctype, deriv, td_grad.base.collinear_samples)
+            fxc_sf, kxc_sf = reference_xc_derivatives(
+                cache, key, rho_z, lambda: eval_xc_eff(xc_code, rho_z, deriv, xctype=xctype)[2:4],
+            )
             rho1 = ni.eval_rho(eval_mol, ao0, dmvo_block, mask, xctype, hermi=1, with_lapl=False)
             if xctype == 'LDA':
                 rho1 = rho1[xp.newaxis]
@@ -254,20 +265,25 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
                             'xg,yg,xyczg,g->czg', rho1, rho1,
                             2 * kxc_sf, weight,
                         )
-                fmat_(eval_mol, k1ao[0], ao, wv[0], mask, shls_slice, ao_loc)
-                fmat_(eval_mol, k1ao[1], ao, wv[1], mask, shls_slice, ao_loc)
+                k_field = wv
         elif td_grad.base.collinear_samples == 0:
-            # ALDA0: f = (v_a - v_b) / (rho_a - rho_b), density component only.
+            # ALDA0 projects only the density component of the XC kernel.
+            density_only = not gpu and xctype == 'GGA'
             rho1 = ni.eval_rho(
-                eval_mol, ao0, dmvo_block, mask, xctype, hermi=1, with_lapl=False,
+                eval_mol, ao[0] if density_only else ao0, dmvo_block, mask,
+                'LDA' if density_only else xctype, hermi=1, with_lapl=False,
             )
             wv, wv_k = alda0_weighted_potentials(
-                ni, xc_code, rho, rho1, weight, xctype, with_kxc, xp,
+                ni, xc_code, rho, rho1, weight, xctype, with_kxc, xp, density_only=density_only,
             )
-            fmat_(eval_mol, f1vo, ao, wv, mask, shls_slice, ao_loc)
-            if with_kxc:
-                fmat_(eval_mol, k1ao[0], ao, wv_k[0], mask, shls_slice, ao_loc)
-                fmat_(eval_mol, k1ao[1], ao, wv_k[1], mask, shls_slice, ao_loc)
+            fmat_alda0 = tdrks_grad._lda_eval_mat_ if density_only else fmat_
+            fmat_alda0(eval_mol, f1vo, ao, wv, mask, shls_slice, ao_loc)
+            k_field, fmat_k = wv_k, fmat_alda0
+
+        if k_field is not None and not combine_fock:
+            fmat_k(eval_mol, k1ao[0], ao, k_field[0], mask, shls_slice, ao_loc)
+            fmat_k(eval_mol, k1ao[1], ao, k_field[1], mask, shls_slice, ao_loc)
+            k_field = None
 
         if dmoo is not None or with_vxc:
             vxc, fxc, kxc = ni.eval_xc_eff(
@@ -296,6 +312,8 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
                 #     wv[:, 0] *= .5
             else:
                 wv = xp.einsum('axg,axbyg,g->byg', rho2, fxc, weight)
+            if k_field is not None:
+                wv[:, :k_field.shape[1]] += k_field
             fmat_(eval_mol, f1oo[0], ao, wv[0], mask, shls_slice, ao_loc)
             fmat_(eval_mol, f1oo[1], ao, wv[1], mask, shls_slice, ao_loc)
 
@@ -663,6 +681,10 @@ def grad_elec(td, atmlst=None, max_memory=2000, verbose=logger.INFO):
                 veff1 = vj[0] + vj[1] - vk
             else:
                 veff1 = xp.stack((vj[0] + vj[1], vj[0] + vj[1]))
+        elif with_k and omega == 0 and supports_cpu_full_range_jk_derivatives():
+            j, k, k_transition = cpu_td_full_range_jk_derivatives(mol, dm, (dmt, dmt.T))
+            veff1 = j - k.reshape(2, 2, 3, nao, nao) * hyb
+            vk1 = -k_transition * hyb
         elif with_k:
             vj, vk = td.get_jk(mol, dm)
             vj = vj.reshape(2, 2, 3, nao, nao)

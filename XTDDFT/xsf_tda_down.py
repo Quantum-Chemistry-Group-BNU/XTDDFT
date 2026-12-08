@@ -3,8 +3,8 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import numpy as np
-from pyscf import ao2mo
-from pyscf.dft import numint2c
+from pyscf import ao2mo, df, lib
+from pyscf.dft import numint2c, roks
 from pyscf.pbc.dft import numint2c as pbc_numint2c
 from ..utils.hxc_part import (
     cache_xc_kernel_sf_mc,
@@ -25,6 +25,7 @@ from .base import (
     _get_mo_fock,
     _get_ovlp,
     _is_gpu4pyscf_df,
+    _is_gpu_mf,
     _is_pbc_mf,
     _iter_block_data,
     _make_rohf_reference_mf,
@@ -118,6 +119,55 @@ def _convert_a2b_to_cv_co_ov_oo(amat, nc, no, nv):
 
     ordered = np.asarray(amat)[np.ix_(idx, idx)]
     return ordered
+
+def _df_delta_a_response(mf, core, opened):
+    with_df = getattr(mf, "with_df", None)
+    if type(with_df) is not df.DF or getattr(mf, "only_dfj", False):
+        return None
+    cderi = with_df._cderi
+    nao = core.shape[0]
+    if (type(cderi) is not np.ndarray or cderi.dtype != np.double
+            or cderi.ndim != 2 or cderi.shape[1] != nao * (nao + 1) // 2):
+        return None
+
+    left = (core, opened)
+    rank = core.shape[1] + opened.shape[1]
+    spare = max(0, (mf.max_memory - lib.current_memory()[0]) * 1e6)
+    budget = min(128 * 1024**2, spare / 4)
+    factor_bytes = len(cderi) * nao * rank * cderi.itemsize
+    # Bound resident half-transformed integrals and the per-matvec work buffers.
+    room = budget - factor_bytes
+    aux_batch = 64
+    factors = []
+
+    def response(right, densities):
+        nvec = right[0].shape[0]
+        work_bytes = aux_batch * nao * (nao + 6 * nvec * rank) * cderi.itemsize
+        if work_bytes > room or with_df._cderi is not cderi:
+            return None
+
+        # For D = L R^T, K[D] is the auxiliary sum of (B L) (B R)^T.
+        groups = (0, 0, 1, 1)
+        rhs = np.concatenate([r.transpose(1, 0, 2).reshape(nao, -1) for r in right], axis=1)
+        split = (0, *np.cumsum([nvec * r.shape[2] for r in right]))
+        vk = [np.zeros_like(dm) for dm in densities]
+        for i, (start, stop) in enumerate(lib.prange(0, len(cderi), aux_batch)):
+            b = lib.unpack_tril(cderi[start:stop])
+            if i == len(factors):
+                factors.append([np.ascontiguousarray((b @ c).transpose(0, 2, 1))
+                                .reshape(-1, nao) for c in left])
+            br = b.reshape(-1, nao) @ rhs
+            for j, group in enumerate(groups):
+                nocc = left[group].shape[1]
+                block = br[:, split[j]:split[j + 1]].reshape(len(b), nao, nvec, nocc)
+                block = block.transpose(2, 0, 3, 1).reshape(nvec, -1, nao)
+                vk[j] += factors[i][group].T @ block
+
+        j_co, j_ov = _get_j(mf, np.concatenate(densities[1:3]), hermi=0).reshape(2, nvec, nao, nao)
+        return ((None, vk[0]), (j_co, vk[1]), (j_ov, vk[2]), (None, vk[3]))
+
+    return response
+
 
 class XSF_TDA_down(XTDDFT_base): # just for ROKS
     def __init__(self, mf, method, davidson=True, SA = None, davidson_backend="cpu",
@@ -294,6 +344,8 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                     ni, mf, _system(mf), mf.grids, mf.xc,
                     ctx.mo_coeff, ctx.mo_occ, deriv=2, spin=1,
                     max_memory=max_memory,
+                    parallel=(isinstance(self.mf, roks.ROKS) and not _is_pbc_mf(mf)
+                              and not _is_gpu_mf(self.mf)),
                 )[2]
                 p0, p1 = 0, 0
                 if self.xctype == 'LDA':
@@ -1068,6 +1120,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             vresp = gen_response_sf_mc(
                 self.mf, hermi=0, collinear_samples=self.collinear_samples,
                 ctx=self.ctx,
+                parallel=isinstance(self.mf, roks.ROKS) and not _is_pbc_mf(self.mf),
             )
         else:
             vresp = gen_response_sf(
@@ -1118,6 +1171,13 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         fb_vo = fockB[nc + no:, nc:nc + no]
         fb_vv = fockB[nc + no:, nc + no:]
 
+        df_delta = None
+        if (use_delta_a and self.SA == 3 and self.delta_a_jk_batch_size is None
+                and self.omega == 0 and nc and mo_coeff.dtype == np.double
+                and isinstance(self.mf, roks.ROKS) and not _is_gpu_mf(self.mf)
+                and not _is_pbc_mf(self.mf)):
+            df_delta = _df_delta_a_response(self.mf, orbca, orboa_open)
+
         def project_response_blocks(v1ao):
             return (
                 contract("xpq,pi,qa->xia", v1ao, orbca.conj(), orbvv),
@@ -1131,12 +1191,20 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             cv, co, ov, oo = self._split_block_vectors(zs0, self.re)
 
             # 试探向量从 MO 激发空间变换到 AO transition density。
-            dmov = (
-                contract("xia,qa,pi->xpq", cv, orbvv.conj(), orbca)
-                + contract("xiu,qu,pi->xpq", co, orbbo.conj(), orbca)
-                + contract("xua,qa,pu->xpq", ov, orbvv.conj(), orboa_open)
-                + contract("xuv,qv,pu->xpq", oo, orbbo.conj(), orboa_open)
-            )
+            use_df_delta = df_delta is not None and zs0.dtype == np.double
+            if not use_df_delta:
+                dmov = (
+                    contract("xia,qa,pi->xpq", cv, orbvv.conj(), orbca)
+                    + contract("xiu,qu,pi->xpq", co, orbbo.conj(), orbca)
+                    + contract("xua,qa,pu->xpq", ov, orbvv.conj(), orboa_open)
+                    + contract("xuv,qv,pu->xpq", oo, orbbo.conj(), orboa_open)
+                )
+            else:
+                right = (orbvv @ cv.swapaxes(1, 2), orbbo @ co.swapaxes(1, 2),
+                         orbvv @ ov.swapaxes(1, 2), orbbo @ oo.swapaxes(1, 2))
+                densities = (orbca @ right[0].swapaxes(1, 2), orbca @ right[1].swapaxes(1, 2),
+                             orboa_open @ right[2].swapaxes(1, 2), orboa_open @ right[3].swapaxes(1, 2))
+                dmov = densities[0] + densities[1] + densities[2] + densities[3]
             # 应用 Hartree-Fock/XC 响应势，并投影回四个 MO 激发块。
             v1ao = vresp(dmov)
             vs_cv, vs_co, vs_ov, vs_oo = project_response_blocks(v1ao)
@@ -1173,19 +1241,24 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                 dov = xp.zeros_like(ov)
                 doo = xp.zeros_like(oo)
 
-                cv1_mo = contract("xia,qa,pi->xpq", cv, orbvv.conj(), orbca)    # 投影到ao基上
-                co1_mo = contract("xiu,qu,pi->xpq", co, orbbo.conj(), orbca)
-                ov1_mo = contract("xua,qa,pu->xpq", ov, orbvv.conj(), orboa_open)
-                oo1_mo = contract("xuv,qv,pu->xpq", oo, orbbo.conj(), orboa_open)
-
+                if use_df_delta:
+                    jk = df_delta(right, densities)
+                else:
+                    densities = (
+                        contract("xia,qa,pi->xpq", cv, orbvv.conj(), orbca),
+                        contract("xiu,qu,pi->xpq", co, orbbo.conj(), orbca),
+                        contract("xua,qa,pu->xpq", ov, orbvv.conj(), orboa_open),
+                        contract("xuv,qv,pu->xpq", oo, orbbo.conj(), orboa_open),
+                    )
+                    jk = None
+                if jk is None:
+                    jk = self._apply_delta_a_jk_response_blocks(vresp_hf, densities)
                 (
                     (_v1_cv_j, v1_cv_k),
                     (v1_co_j, v1_co_k),
                     (v1_ov_j, v1_ov_k),
                     (_v1_oo_j, v1_oo_k),
-                ) = self._apply_delta_a_jk_response_blocks(
-                    vresp_hf, (cv1_mo, co1_mo, ov1_mo, oo1_mo)
-                )
+                ) = jk
 
                 cv_co_j, co_co_j, ov_co_j, oo_co_j = project_response_blocks(v1_co_j)
                 cv_ov_j, co_ov_j, ov_ov_j, oo_ov_j = project_response_blocks(v1_ov_j)

@@ -282,6 +282,167 @@ def _run_case(
     return meci, mol_opt, log_text
 
 
+def test_rejected_meci_trial_skips_derivatives():
+    from unittest.mock import patch
+    import XTDDFT.XTDDFT.nac.MECI as mod
+
+    solver = MECI.__new__(MECI)
+    solver.track_states = False
+    solver.approach_alpha = 0.02
+    solver.approach_sigma = 3.5
+    solver.conv_gap = 1e-4
+    solver.conv_grms = 1e-3
+    td = SimpleNamespace(mf=SimpleNamespace(e_tot=-1.), e=np.array([0.1, 0.12]))
+    solver._solve_at_coords = lambda *args: td
+    prev = SimpleNamespace(e_mean=-0.9, gap=0.01, g_seam_rms=1e-4)
+    expected = [(0.5 * (-0.9 - 0.88), -0.88 - (-0.9))]
+    for rule in (
+        lambda e_mean, gap: solver._accept_gp_trial(prev, e_mean, gap),
+        lambda e_mean, gap: solver._approach_value(e_mean, gap, 3.5) <= -0.89 + 1e-7,
+    ):
+        evaluated = []
+        def accept(e_mean, gap):
+            evaluated.append((e_mean, gap))
+            return rule(e_mean, gap)
+        with patch.object(mod, "_state_gradient_pair", side_effect=AssertionError("unexpected gradients")):
+            got = solver._evaluate_geometry(
+                1, np.zeros(6), None, None, (1, 2), None, None, accept_trial=accept,
+            )
+        assert got is None
+        np.testing.assert_allclose(evaluated, expected, atol=1e-15, rtol=0)
+    assert solver._accept_gp_trial(prev, -0.901, 0.005)
+    val, _ = solver._approach_value_grad(-0.9, 0.02, np.zeros(3), np.zeros(3))
+    assert val == solver._approach_value(-0.9, 0.02, solver.approach_sigma)
+
+
+def test_sfd_gradient_fused_integrals_match_separate_jk():
+    from pyscf.grad import rhf as rhf_grad
+    from XTDDFT.XTDDFT.grad.gradient_roks_sfd import _cpu_full_range_jk_derivatives
+
+    mol = gto.M(atom="H 0 0 0; H 0 0 1.4", basis="6-31g", unit="Bohr", verbose=0)
+    dms = np.random.default_rng(31).normal(size=(20, mol.nao, mol.nao))
+    with lib.with_omp_threads(2):
+        j, k, kt, jc, kc = _cpu_full_range_jk_derivatives(
+            mol, dms[:4], (dms[4], dms[4].T), dms[5:],
+        )
+        j0, k0 = rhf_grad.get_jk(mol, dms[:4])
+        kt0 = rhf_grad.get_k(mol, (dms[4], dms[4].T))
+        jc0, kc0 = rhf_grad.get_jk(mol, dms[5:])
+    j_used = [2, 3, 5, 6, 10]
+    k_used = [i for i in range(15) if i != 10]
+    for actual, expected in ((j, j0), (k, k0), (kt, kt0),
+                             (jc[j_used], jc0[j_used]), (kc[k_used], kc0[k_used])):
+        np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=0)
+
+
+def test_nac_eri_batch_matches_separate_contractions():
+    from unittest.mock import patch
+    from pyscf import scf
+    from XTDDFT.utils import nac_tools
+    from XTDDFT.utils.nac_tools import _contract_eri, _contract_eri_terms
+
+    mol = gto.M(atom="H 0 0 0; H 0 0 1.4", basis="6-31g", unit="Bohr", verbose=0)
+    rows = [slice(p0, p1) for p0, p1 in mol.aoslice_by_atom()[:, 2:]]
+    rng = np.random.default_rng(7)
+    a, b, c = rng.normal(size=(3, mol.nao, mol.nao))
+    terms = [
+        (np.stack((a, b)), np.stack((b, c)), None, np.array([2., -1.])),
+        (a[None], b[None], None, -1.),
+        (np.stack((a, b)), np.stack((b, a)), (0., 0.25, 0.25), 1.),
+        (a[None], c[None], (0., 1., 1.), -2.),
+        (b[None], c[None], (0.3, 0.6, 0.2), 1.5),
+        (a[None], b[None], (0.3, 0.4, 0.), -0.4),
+    ]
+    with lib.with_omp_threads(2):
+        for mf in (scf.RHF(mol), scf.RHF(mol).density_fit(auxbasis="weigend")):
+            grad = mf.nuc_grad_method()
+            expected = sum(_contract_eri(
+                grad, rows, l * np.broadcast_to(s, (len(l),))[:, None, None], r, x,
+            ) for l, r, x, s in terms)
+            np.testing.assert_allclose(
+                _contract_eri_terms(grad, rows, terms), expected, atol=2e-10, rtol=0,
+            )
+        mf = scf.RHF(mol)
+        grad = mf.nuc_grad_method()
+        full_range = terms[:4]
+        expected = sum(_contract_eri(
+            grad, rows, l * np.broadcast_to(s, (len(l),))[:, None, None], r, x,
+        ) for l, r, x, s in full_range)
+        with patch.object(nac_tools, "cpu_full_range_jk_derivatives",
+                          wraps=nac_tools.cpu_full_range_jk_derivatives) as build:
+            np.testing.assert_allclose(
+                _contract_eri_terms(grad, rows, full_range), expected, atol=2e-10, rtol=0,
+            )
+        if nac_tools.supports_cpu_full_range_jk_derivatives():
+            build.assert_called_once()
+        original = _contract_eri_terms(grad, rows, terms)
+        mf.max_memory = 0
+        np.testing.assert_allclose(
+            _contract_eri_terms(grad, rows, terms), original, atol=2e-10, rtol=0,
+        )
+
+
+def test_mcol_gradient_pair_reuses_reference_kernel():
+    try:
+        import mcfun  # noqa: F401
+    except ImportError:
+        import pytest
+        pytest.skip("mcfun is required for the mcol gradient")
+    from unittest.mock import patch
+    from XTDDFT.XTDDFT.nac.MECI import _state_gradient_pair
+
+    mol = gto.M(
+        atom=[("H", (0, 0, 0)), ("H", (0, 0, 1.1)),
+              ("H", (0.1, 0.2, 3.2)), ("H", (-0.1, 0.7, 5.7))],
+        unit="Bohr", basis="sto-3g", spin=2, verbose=0,
+    )
+    mf = dft.ROKS(mol, xc="PBE0")
+    mf.grids.level = 1
+    mf.run(conv_tol=1e-12)
+    assert mf.converged
+    td = XSF_TDA_down(mf, method=1, SA=3, davidson=False, collinear_samples=6)
+    td.kernel(nstates=3)
+    stats = {}
+    with lib.with_omp_threads(2):
+        workers = min(lib.num_threads(), 2)
+        with patch.dict(os.environ, {"XTDDFT_MCOL_WORKERS": "1"}):
+            baseline = _state_gradient_pair(td, (1, 2), reuse_xc=False)
+        with (patch.dict(os.environ, {"XTDDFT_MCOL_WORKERS": "2"}),
+              patch.object(mcfun, "eval_xc_eff_sf", wraps=mcfun.eval_xc_eff_sf) as evaluate):
+            actual = _state_gradient_pair(td, (1, 2), xc_stats=stats)
+        assert len(evaluate.call_args_list) == stats["misses"]
+        assert any(call.kwargs["workers"] == workers for call in evaluate.call_args_list)
+        assert lib.num_threads() == workers
+        from XTDDFT.XTDDFT.nac.nac_roks_xsf import AnalyticNAC
+
+        def tda_nac(davidson):
+            solver = XSF_TDA_down(mf, method=1, SA=3, davidson=davidson, collinear_samples=6)
+            solver.kernel(nstates=3)
+            if davidson:
+                assert np.all(solver.converged) and solver.A is None
+            gap = solver.e[1] - solver.e[0]
+            return solver.e.copy(), solver.v[:, :2].copy(), gap * AnalyticNAC(
+                solver, pairs=(1, 2)
+            ).kernel()[(1, 2)]
+
+        for davidson in (False, True):
+            with patch.dict(os.environ, {"XTDDFT_MCOL_WORKERS": "1"}):
+                e1, v1, h1 = tda_nac(davidson)
+            with (patch.dict(os.environ, {"XTDDFT_MCOL_WORKERS": "2"}),
+                  patch.object(mcfun, "eval_xc_eff_sf", wraps=mcfun.eval_xc_eff_sf) as evaluate):
+                e2, v2, h2 = tda_nac(davidson)
+            for deriv in (2, 3):
+                assert any(call.args[2] == deriv and call.kwargs["workers"] == workers
+                           for call in evaluate.call_args_list)
+            overlap = np.sum(v1 * v2, axis=0)
+            np.testing.assert_allclose(abs(overlap), 1, atol=1e-9, rtol=0)
+            np.testing.assert_allclose(e1, e2, atol=1e-11, rtol=0)
+            np.testing.assert_allclose(h1, h2 * np.prod(np.sign(overlap)), atol=1e-10, rtol=0)
+    np.testing.assert_allclose(actual, baseline, atol=1e-10, rtol=0)
+    assert stats["hits"] == stats["misses"] > 0
+    assert not hasattr(td, "_meci_xc_blocks")
+
+
 def test_carbene_all_four_methods():
     set_backend("cpu")
     theta = np.deg2rad(67.5)

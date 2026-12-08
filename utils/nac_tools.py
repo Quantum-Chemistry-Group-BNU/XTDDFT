@@ -13,15 +13,17 @@ from types import SimpleNamespace
 import numpy as np
 from pyscf import lib
 from pyscf.dft import numint2c
-from pyscf.grad import tdrks as tdrks_grad
+from pyscf.grad import rhf as rhf_grad, tdrks as tdrks_grad
 from scipy.sparse.linalg import LinearOperator, gmres
 
 from ..XTDDFT.base import _get_j, _get_jk, _get_k, _is_ks_mf
-from ..XTDDFT.grad._backend import cpu_df_get_jk
+from ..XTDDFT.grad._backend import (
+    cpu_df_get_jk, cpu_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
+)
 from ..XTDDFT.grad.gradient_roks_sc import SC_gradient, _RO2U, _contract_xc_kernel
 from .hxc_part import (
     _alda0_rho_and_denom, _use_short_range_k, _xc_response_params,
-    alda0_kernel_and_density_derivative, gen_response_tda, mcfun_eval_xc_adapter_sf,
+    alda0_kernel_and_density_derivative, cpu_tda_gga_eval_mat, gen_response_tda, mcfun_eval_xc_adapter_sf,
 )
 
 
@@ -81,7 +83,7 @@ def _nac_xc_kernel(tdro, mf, density, xc_cache, *, with_vxc=True):
         return fxc, vxc
     fxc, _, vxc, _ = _contract_xc_kernel(
         tdro, mf.xc, density, with_vxc=with_vxc, with_kxc=False, max_memory=mf.max_memory,
-        xc_cache=xc_cache,
+        xc_cache=xc_cache, with_value=False,
     )
     return fxc, vxc
 
@@ -97,14 +99,14 @@ def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xc
     对 Y = D_L、D_R、T_AO，二阶核的收缩权重为
     u_Y[τ,y,g] = w_g Σ_{σ,z} ρ_Y[σ,z,g] f[σ,z,τ,y,g]。
     势使用 w_g v，混合三阶核使用 w_g Σ ρ_L f' ρ_R，f' 对参考密度求偏导。
-    五个输出的形状均为 (2, 4, nao, nao)，第 0 层收缩 AO 积 B，
-    第 1–3 层固定权重，只对 B 的第一个 AO 中心求导。
+    fl、fr、vxc 使用四个 AO 槽。只返回 T 和混合核之和的三个导数槽，
+    以及混合核的 AO 矩阵值供轨道响应使用。
     见 utda_analytic_nac.pdf 式 (14)、(21)、(40)。
     """
     nao = spin_coeff.shape[1]
-    result = tuple(np.zeros((2, 4, nao, nao)) for _ in range(5))
+    fl, fr, fock_xc, vxc_ao, mixed = (np.zeros((2, 4, nao, nao)) for _ in range(5))
     if xctype == "HF":
-        return result
+        return fl, fr, fock_xc[:, 1:], vxc_ao, mixed[:, 0]
 
     mol, ni = mf.mol, mf._numint
 
@@ -128,17 +130,26 @@ def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xc
             for rho_dm in (rho_left, rho_right, rho_fock)
         ]
         fields.append(vxc * weight)
-        # field[kappa,z,g] = w_g sum_{sigma,x,tau,y} B_L[sigma,x] * kxc * B_R[tau,y]。
+        # 对 T 和混合核的单侧中心导数使用相同的 AO 算符。
         fields.append(np.einsum("axg,byg,axbyczg,g->czg", rho_left, rho_right, kxc, weight))
-        # 三阶核对应的 AO 矩阵值 K_xc[kappa,mu,nu] = sum_{g,z} B[mu,nu,z] field[kappa,z,g]。
-        for matrices, field in zip(result, fields):
+        if xctype == "GGA":
+            fields[2] += fields[4]
             for spin in range(2):
-                integrate(matrices[spin], field[spin])
+                integrate(fock_xc[spin], fields[2][spin], with_value=False)
+                integrate(mixed[spin], fields[4][spin], with_derivative=False)
+        else:
+            for spin in range(2):
+                integrate(fock_xc[spin], fields[2][spin])
+                integrate(mixed[spin], fields[4][spin])
+        for matrix, field in zip((fl, fr, vxc_ao), (fields[0], fields[1], fields[3])):
+            for spin in range(2):
+                integrate(matrix[spin], field[spin])
 
-    # AO 空间导数乘负号后得到基函数中心的导数。
-    for matrices in result:
-        matrices[:, 1:] *= -1
-    return result
+    if xctype != "GGA":
+        fock_xc[:, 1:] += mixed[:, 1:]
+    for matrix in (fl, fr, fock_xc, vxc_ao):
+        matrix[:, 1:] *= -1
+    return fl, fr, fock_xc[:, 1:], vxc_ao, mixed[:, 0]
 
 
 def _nac_exchange_params(omega, alpha, hyb, *, davidson, dense_omega_tol=0.0):
@@ -163,7 +174,7 @@ def _nac_exchange_params(omega, alpha, hyb, *, davidson, dense_omega_tol=0.0):
     return reference_exchange, transition_exchange
 
 
-def _contract_eri(mf_grad, rows_by_atom, left, right, exchange=None):
+def _contract_eri(mf_grad, rows_by_atom, left, right, exchange=None, *, pair_weights=None):
     """展开式 (46)–(47) 中两组固定 AO 矩阵的积分导数收缩。
 
     left[n] = U、right[n] = V 是第 n 对 AO 矩阵。两输入均为
@@ -197,40 +208,122 @@ def _contract_eri(mf_grad, rows_by_atom, left, right, exchange=None):
         mf_grad.auxbasis_response = True
     count = len(left)
     indices = np.arange(count)
+    dm, weights = _eri_density_pairs(left, right, exchange is None)
+    inputs, inverse = _unique_eri_densities(dm) if fitted or pair_weights is not None else (dm, slice(None))
     if exchange is None:
-        left, right = _sym(left), _sym(right)
-        derivative = mf_grad.get_j(dm=np.concatenate((left, right)), hermi=0)
-        weights = np.concatenate((right, left)) * 2
+        derivative = mf_grad.get_j(dm=inputs, hermi=0)
         aux_left = indices
     else:
-        left_t, right_t = left.swapaxes(-1, -2), right.swapaxes(-1, -2)
-        # 四组 K 输入对应 E_K^ξ 的四个 AO 导数位置，weights 取各自的另一侧。
-        dm = np.concatenate((left, right, left_t, right_t))
         omega, alpha, hyb = exchange
         if omega and alpha and hyb == 0:
             # 单一程分离算符只计算对应的导数，并用同一系数缩放辅助基响应。
-            vk = mf_grad.get_k(dm=dm, hermi=0, omega=omega)
+            vk = mf_grad.get_k(dm=inputs, hermi=0, omega=omega)
             derivative = alpha * np.asarray(vk)
             if fitted:
                 derivative = lib.tag_array(derivative, aux=alpha * vk.aux)
         elif fitted:
-            derivative = cpu_df_get_jk(mf_grad, dm, hyb, alpha, omega, with_j=False)[1]
+            derivative = cpu_df_get_jk(mf_grad, inputs, hyb, alpha, omega, with_j=False)[1]
         else:
-            derivative = hyb * mf_grad.get_k(dm=dm, hermi=0)
+            derivative = hyb * mf_grad.get_k(dm=inputs, hermi=0)
             if omega != 0 and alpha != hyb:
-                derivative += (alpha - hyb) * mf_grad.get_k(dm=dm, hermi=0, omega=omega)
-        weights = np.concatenate((right, left, right_t, left_t))
+                derivative += (alpha - hyb) * mf_grad.get_k(dm=inputs, hermi=0, omega=omega)
         # DF 的 .aux 按迹收缩。⟨U,K[V]⟩ = Tr(U^T K[V])，取 (U^T,V) 的批次索引。
         aux_left = indices + 2 * count
 
-    result = np.asarray([
+    if pair_weights is not None:
+        scales = np.asarray(pair_weights)
+        weights *= np.tile(scales, len(weights) // count)[:, None, None]
+    result = _contract_eri_rows(rows_by_atom, derivative[inverse], weights)
+    if fitted:
+        aux_right = indices + count
+        if not isinstance(inverse, slice):
+            # The auxiliary tensor is indexed by pairs of unique input densities.
+            indices = np.asarray(inverse)
+            aux_left, aux_right = indices[aux_left], indices[aux_right]
+        result += (derivative.aux[aux_left, aux_right]
+                   + derivative.aux[aux_right, aux_left]).sum(axis=0)
+    return result
+
+
+def _eri_density_pairs(left, right, coulomb):
+    if coulomb:
+        left, right = _sym(left), _sym(right)
+        return np.concatenate((left, right)), 2 * np.concatenate((right, left))
+    left_t, right_t = left.swapaxes(-1, -2), right.swapaxes(-1, -2)
+    return np.concatenate((left, right, left_t, right_t)), np.concatenate((right, left, right_t, left_t))
+
+
+def _contract_eri_rows(rows_by_atom, derivative, weights):
+    return np.asarray([
         np.einsum("sxpq,spq->x", derivative[:, :, rows], weights[:, rows])
         for rows in rows_by_atom
     ])
-    if fitted:
-        aux_right = indices + count
-        result += (derivative.aux[aux_left, aux_right]
-                   + derivative.aux[aux_right, aux_left]).sum(axis=0)
+
+
+def _full_range_eri_terms(mol, rows_by_atom, j_parts, k_parts):
+    def pack(parts, coulomb):
+        left, right, scale = map(np.concatenate, zip(*parts))
+        dm, weights = _eri_density_pairs(left, right, coulomb)
+        unique, inverse = _unique_eri_densities(dm)
+        weights *= np.tile(scale, 2 if coulomb else 4)[:, None, None]
+        return unique, inverse, weights
+
+    j_dm, j_index, j_weights = pack(j_parts, True)
+    k_dm, k_index, k_weights = pack(k_parts, False)
+    j, k = cpu_full_range_jk_derivatives(mol, j_dm, k_dm)
+    return (_contract_eri_rows(rows_by_atom, j[j_index], j_weights)
+            + _contract_eri_rows(rows_by_atom, k[k_index], k_weights))
+
+
+def _unique_eri_densities(dm):
+    if dm.nbytes > 16 * 1024**2:
+        return dm, slice(None)
+    keys, keep, inverse = {}, [], []
+    for i, density in enumerate(dm):
+        key = density.tobytes()
+        if key not in keys:
+            keys[key] = len(keep)
+            keep.append(i)
+        inverse.append(keys[key])
+    return (dm[keep], inverse) if len(keep) < len(dm) else (dm, slice(None))
+
+
+def _contract_eri_terms(mf_grad, rows_by_atom, terms):
+    # Batch weighted AO pairs by integral operator on the conventional path.
+    mf = mf_grad.base
+    # Keep DF aux response and large conventional batches on the original path.
+    available = max(0, (mf.max_memory - lib.current_memory()[0]) * 1e6)
+    budget = min(128 * 1024**2, available / 4)
+    required = 8 * sum((2 if exchange is None else 4) * left.nbytes
+                       for left, _, exchange, _ in terms)
+    if getattr(mf, "with_df", None) is not None or required > budget:
+        def term(left, right, exchange, scale):
+            if np.ndim(scale) == 0:
+                return scale * _contract_eri(mf_grad, rows_by_atom, left, right, exchange)
+            return _contract_eri(mf_grad, rows_by_atom, left * scale[:, None, None], right, exchange)
+        return sum(term(*args) for args in terms)
+
+    groups = {}
+    for left, right, exchange, scale in terms:
+        scale = np.broadcast_to(scale, (len(left),))
+        if exchange is not None and exchange[0] == 0:
+            scale = scale * exchange[2]
+            exchange = (0., 1., 1.)
+        groups.setdefault(exchange, []).append((left, right, scale))
+    full_exchange = (0., 1., 1.)
+    if (groups.keys() == {None, full_exchange}
+            and supports_cpu_full_range_jk_derivatives()
+            and getattr(mf_grad.get_j, "__func__", None) is rhf_grad.GradientsBase.get_j
+            and getattr(mf_grad.get_k, "__func__", None) is rhf_grad.GradientsBase.get_k):
+        return _full_range_eri_terms(mf_grad.mol, rows_by_atom, groups[None], groups[full_exchange])
+
+    result = np.zeros((len(rows_by_atom), 3))
+    for exchange, parts in groups.items():
+        left, right, scale = zip(*parts)
+        result += _contract_eri(
+            mf_grad, rows_by_atom, np.concatenate(left), np.concatenate(right), exchange,
+            pair_weights=np.concatenate(scale),
+        )
     return result
 
 
@@ -346,7 +439,7 @@ def _solve_z_vector(matvec, rhs, diagonal):
     return z
 
 
-def _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, channel, evaluate):
+def _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, channel, evaluate, *, density_only=False):
     """按式 (15) 在固定格点上生成参考 XC 导数及 AO 积分器。
 
     D^σ_{μν} = Σ_p C_{μp} n_p^σ C_{νp}，rho 存 ρ_z^σ(g) = Σ_{μν} D^σ_{μν} B^z_{μν}(g)。
@@ -365,10 +458,10 @@ def _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, channel, evaluate):
     此处 k 是原子位移方向，j 是密度梯度分量。原子 A 的选择在最终收缩时做。
     """
     mol, ni = mf.mol, mf._numint
-    xctype = ni._xc_type(mf.xc)
+    xctype = "LDA" if density_only else ni._xc_type(mf.xc)
     eval_mat = {
         "LDA": tdrks_grad._lda_eval_mat_,
-        "GGA": tdrks_grad._gga_eval_mat_,
+        "GGA": cpu_tda_gga_eval_mat,
         "MGGA": tdrks_grad._mgga_eval_mat_,
     }.get(xctype)
     if eval_mat is None or mf.do_nlc():
@@ -390,8 +483,8 @@ def _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, channel, evaluate):
 
         xc = xc_cache.get((channel, block), reference_xc)
 
-        def integrate(matrix, field):
-            eval_mat(mol, matrix, ao, field, mask, shls_slice, ao_loc)
+        def integrate(matrix, field, **kwargs):
+            eval_mat(mol, matrix, ao, field, mask, shls_slice, ao_loc, **kwargs)
 
         yield ao_value, mask, weight, xc, integrate
 
@@ -440,7 +533,7 @@ def _contract_one_electron(hcore_deriv, s1, rows_by_atom, metric, reference, rel
     return result
 
 
-def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache):
+def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *, parallel=False):
     """把式 (18) 的横向 XC 项 𝓜_⊥ 对左右跃迁及参考密度求偏导。
 
     left、right 是两个 (nao, nao) 的有向跃迁矩阵。式 (17) 的
@@ -475,17 +568,23 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache):
         return fl, fr, kxc
 
     ni, mol = mf._numint, mf.mol
+    density_only = td.method == 0 and xctype == "GGA"
     if td.method == 0:
         def evaluate(rho):
             # ALDA0 在梯度和动能密度分量置零后求值。
-            rho_alda, magnetization = _alda0_rho_and_denom(np, *rho, xctype)
+            if density_only:
+                rho_alda = np.zeros((2, 4, rho.shape[-1]), dtype=rho.dtype)
+                rho_alda[:, 0] = rho
+                magnetization = rho[0] - rho[1]
+            else:
+                rho_alda, magnetization = _alda0_rho_and_denom(np, *rho, xctype)
             vxc, fxc = ni.eval_xc_eff(mf.xc, rho_alda, deriv=2, xctype=xctype, spin=1)[1:3]
             return alda0_kernel_and_density_derivative(vxc, fxc, magnetization)
     else:
         ni_mc = numint2c.NumInt2C()
         ni_mc.collinear = "mcol"
         ni_mc.collinear_samples = td.collinear_samples
-        eval_mc = mcfun_eval_xc_adapter_sf(ni_mc, mf.xc)
+        eval_mc = mcfun_eval_xc_adapter_sf(ni_mc, mf.xc, parallel=parallel)
 
         def evaluate(rho):
             # MCOL 沿用能量路径在总密度和磁化上的 10^(-11) 位移。
@@ -493,11 +592,14 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache):
             return eval_mc(mf.xc, rho_tmz, deriv=3, xctype=xctype)[2:4]
 
     left, right = _sym(left), _sym(right)
-    blocks = _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, "spin_flip", evaluate)
+    transition_xctype = "LDA" if density_only else xctype
+    blocks = _xc_grid_blocks(
+        mf, spin_coeff, occ, xc_cache, "spin_flip", evaluate, density_only=density_only,
+    )
     for ao_value, mask, weight, xc, integrate in blocks:
         # tl[z,g] 和 tr[z,g] 分别是式 (17) 的 ρ_{L,z}(g)、ρ_{R,z}(g)。
         tl, tr = (
-            ni.eval_rho(mol, ao_value, dm, mask, xctype, hermi=1, with_lapl=False)
+            ni.eval_rho(mol, ao_value, dm, mask, transition_xctype, hermi=1, with_lapl=False)
             .reshape(-1, weight.size)
             for dm in (left, right)
         )

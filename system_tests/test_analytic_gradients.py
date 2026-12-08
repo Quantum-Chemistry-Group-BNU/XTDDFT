@@ -41,6 +41,33 @@ CASES = (
 )
 
 
+@pytest.mark.parametrize("nblock", [2, 4])
+def test_cpu_tda_derivative_batch_keeps_exchange_direction(nblock):
+    from pyscf import lib
+    from pyscf.grad import rhf as grad
+    from XTDDFT.XTDDFT.grad._backend import (
+        cpu_td_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
+    )
+
+    if not supports_cpu_full_range_jk_derivatives():
+        pytest.skip("PySCF does not expose the combined screened derivative operator")
+    mol = gto.M(atom="H 0 0 0; H 0 0 1.4", basis="6-31g", verbose=0)
+    rng = np.random.default_rng(82)
+    densities = rng.normal(size=(2, nblock, mol.nao, mol.nao))
+    if nblock == 4:
+        densities[:, 3] = densities[:, 2].swapaxes(-1, -2)
+    dm = densities.reshape(-1, mol.nao, mol.nao)
+    extra = rng.normal(size=(2, mol.nao, mol.nao))
+    with lib.with_omp_threads(2):
+        j, k, k_extra = cpu_td_full_range_jk_derivatives(mol, dm, extra)
+        ref_j, ref_k = grad.get_jk(mol, dm)
+        ref_extra = grad.get_k(mol, extra)
+    np.testing.assert_allclose(j, ref_j.reshape(2, nblock, 3, mol.nao, mol.nao).sum(axis=0),
+                               atol=1e-12, rtol=0)
+    np.testing.assert_allclose(k, ref_k, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(k_extra, ref_extra, atol=1e-12, rtol=0)
+
+
 def build_mf(reference, atom=ATOM):
     mol = gto.M(
         atom=atom,
@@ -64,7 +91,7 @@ def solve_td():
     # The six channels share two references at each of three geometries.
     cached_mf = lru_cache(maxsize=6)(build_mf)
 
-    def solve(reference, channel, method, atom=ATOM):
+    def solve(reference, channel, method, atom=ATOM, nstates=1):
         geometry = tuple((symbol, tuple(coord)) for symbol, coord in atom)
         # Solvers may mutate their reference: never expose the cached object.
         mf = deepcopy(cached_mf(reference, geometry))
@@ -74,11 +101,30 @@ def solve_td():
             td = SF_TDA_up(mf, method=method, davidson=True, collinear_samples=20)
         else:
             td = XSF_TDA_down(mf, method=method, davidson=True, collinear_samples=20)
-        td.kernel(nstates=1)
+        td.kernel(nstates=nstates)
         return td
 
     yield solve
     cached_mf.cache_clear()
+
+
+@pytest.mark.parametrize("reference,channel,method", (
+    ("roks", "sc", 0), ("uks", "sc", 0),
+    ("roks", "sfu", 1), ("uks", "sfu", 1), ("uks", "sfd", 1),
+))
+def test_gradient_pair_reuses_reference_xc(reference, channel, method, solve_td):
+    from XTDDFT.XTDDFT.nac.MECI import _state_gradient_pair
+
+    if method == 1:
+        pytest.importorskip("mcfun")
+    td = solve_td(reference, channel, method, nstates=2)
+    assert np.all(td.converged)
+    expected = _state_gradient_pair(td, (1, 2), reuse_xc=False)
+    stats = {}
+    actual = _state_gradient_pair(td, (1, 2), xc_stats=stats)
+    np.testing.assert_allclose(actual, expected, atol=1e-10, rtol=0)
+    assert 0 < stats["hits"] <= stats["misses"]
+    assert not hasattr(td, "_meci_xc_blocks")
 
 
 @pytest.mark.parametrize("reference,channel,method", CASES)

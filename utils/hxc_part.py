@@ -1,8 +1,12 @@
 import numpy as np
 import functools
+import os
+import sys
+import threading
 from pyscf.dft import numint, xc_deriv
 from pyscf import lib
-from pyscf.dft import numint,numint2c
+from pyscf.dft import numint2c, roks
+from pyscf.grad import rks as rks_grad
 from pyscf.dft.gen_grid import NBINS
 from pyscf.dft.numint import _dot_ao_ao_sparse,_scale_ao_sparse,_tau_dot_sparse
 from pyscf.pbc.dft import numint as pbc_numint
@@ -42,6 +46,20 @@ def _xc_ao_deriv(xctype, with_lapl=False):
     if xctype == "MGGA":
         return 2 if with_lapl else 1
     return 0
+
+
+def cpu_tda_gga_eval_mat(mol, matrix, ao, field, mask, shls_slice, ao_loc, *,
+                         with_value=True, with_derivative=True):
+    """Accumulate GGA AO values and one-sided electronic derivatives."""
+    field[0] *= 0.5
+    weighted_ao = numint._scale_ao(ao[:4], field[:4])
+    if with_value:
+        value = numint._dot_ao_ao(mol, ao[0], weighted_ao, mask, shls_slice, ao_loc)
+        matrix[0] += value + value.T
+    if with_derivative:
+        rks_grad._d1_dot_(matrix[1:], mol, ao[1:4], weighted_ao, mask, ao_loc, True)
+        weighted_derivative = rks_grad._make_dR_dao_w(ao, field[:4])
+        rks_grad._d1_dot_(matrix[1:], mol, weighted_derivative, ao[0], mask, ao_loc, True)
 
 def _alda0_rho_and_denom(array_api, rho_a, rho_b, xctype):
     if xctype == "LDA":
@@ -104,7 +122,7 @@ def _alda0_potential_components(array_api, values, weight, xctype):
 
 
 def alda0_weighted_potentials(ni, xc_code, rho, rho1, weight, xctype,
-                              with_kxc, array_api):
+                              with_kxc, array_api, *, density_only=False):
     """ALDA0 potentials for one XC grid block.
 
     Returns the weighted transition potential ``f n_t`` and, when requested,
@@ -119,18 +137,19 @@ def alda0_weighted_potentials(ni, xc_code, rho, rho1, weight, xctype,
         evfk[1], evfk[2] if with_kxc else None, denom,
     )
     kernel = array_api.asarray(kernel)
-    transition = rho1 if xctype == "LDA" else rho1[0]
-    wv = _alda0_potential_components(array_api, kernel * transition, weight, xctype)
+    transition = rho1 if density_only or xctype == "LDA" else rho1[0]
+    ao_xctype = "LDA" if density_only else xctype
+    wv = _alda0_potential_components(array_api, kernel * transition, weight, ao_xctype)
     if not with_kxc:
         return wv, None
     df_alpha = array_api.asarray(df_alpha)
     df_beta = array_api.asarray(df_beta)
     density = transition * transition
     wv_alpha = _alda0_potential_components(
-        array_api, density * df_alpha, weight, xctype,
+        array_api, density * df_alpha, weight, ao_xctype,
     )
     wv_beta = _alda0_potential_components(
-        array_api, density * df_beta, weight, xctype,
+        array_api, density * df_beta, weight, ao_xctype,
     )
     return wv, array_api.stack((wv_alpha, wv_beta))
 
@@ -141,7 +160,21 @@ def __mcfun_fn_eval_xc(ni, xc_code, xctype, rho, deriv):
             evfk[order] = xc_deriv.ud2ts(evfk[order])
     return evfk
 
-def mcfun_eval_xc_adapter_sf(ni, xc_code):
+def _mcol_xc_workers():
+    available = max(1, lib.num_threads())
+    requested = os.environ.get("XTDDFT_MCOL_WORKERS")
+    if requested is not None:
+        if not requested.isdecimal() or int(requested) < 1:
+            raise ValueError("XTDDFT_MCOL_WORKERS must be a positive integer")
+        return min(available, int(requested))
+    # Auto-enable only for launchers that explicitly keep BLAS single-threaded.
+    blas = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS")
+    if sys.platform == "darwin":
+        blas += ("VECLIB_MAXIMUM_THREADS",)
+    return min(available, 8) if all(os.environ.get(v) == "1" for v in blas) else 1
+
+
+def mcfun_eval_xc_adapter_sf(ni, xc_code, *, parallel=False):
     try:
         import mcfun
     except ImportError:
@@ -152,16 +185,23 @@ def mcfun_eval_xc_adapter_sf(ni, xc_code):
 
     xctype = ni._xc_type(xc_code)
     fn_eval_xc = functools.partial(__mcfun_fn_eval_xc, ni, xc_code, xctype)
-    # 20260913 whb: set nporc > 1 will create square of setting threads
-    # nproc = lib.num_threads()
-    nproc = 1
+    workers = _mcol_xc_workers() if parallel else 1
+    worker_state = threading.local() if workers > 1 else None
+
+    def evaluate_in_worker(rho, deriv):
+        # Set the OpenMP limit on the worker, not on the caller's thread.
+        if not getattr(worker_state, "configured", False):
+            lib.num_threads(1)
+            worker_state.configured = True
+        return fn_eval_xc(rho, deriv)
 
     def eval_xc_eff(xc_code, rho, deriv=1, omega=None, xctype=None, verbose=None):
         del xc_code, omega, xctype, verbose
+        nworkers = workers if deriv in (2, 3) and rho.shape[-1] >= 4096 else 1
         return mcfun.eval_xc_eff_sf(
-            fn_eval_xc, rho, deriv,
+            evaluate_in_worker if nworkers > 1 else fn_eval_xc, rho, deriv,
             collinear_samples=ni.collinear_samples,
-            workers=nproc,
+            workers=nworkers,
         )
     return eval_xc_eff
 
@@ -299,7 +339,8 @@ def cache_xc_kernel_sf(mf, mo_coeff, mo_occ, spin=1,max_memory=2000): # for ALDA
     fxc_abs = np.asarray(fxc_abs)
     return fxc_abs
 
-def cache_xc_kernel_sf_mc(self, mf, mol, grids, xc_code, mo_coeff, mo_occ, deriv=2,spin=1,max_memory=2000):
+def cache_xc_kernel_sf_mc(self, mf, mol, grids, xc_code, mo_coeff, mo_occ, deriv=2,
+                           spin=1, max_memory=2000, *, parallel=False):
     '''Compute the fxc_sf, which can be used in SF-TDDFT/TDA
     '''
     MGGA_DENSITY_LAPL = False
@@ -326,7 +367,7 @@ def cache_xc_kernel_sf_mc(self, mf, mol, grids, xc_code, mo_coeff, mo_occ, deriv
     rho_tmz = np.zeros_like(rho_ab)+1e-11
     rho_tmz[0] += rho_ab[0]+rho_ab[1]
     rho_tmz[1] += rho_ab[0]-rho_ab[1]
-    eval_xc = mcfun_eval_xc_adapter_sf(self,xc_code)
+    eval_xc = mcfun_eval_xc_adapter_sf(self, xc_code, parallel=parallel)
     fxc_sf = eval_xc(xc_code, rho_tmz, deriv=2, xctype=xctype)
     return fxc_sf
 
@@ -503,6 +544,10 @@ def _nr_uks_fxc_sf_tda_cpu_common(ni, mf, grids, xc_code, dms, hermi=0,
         raise NotImplementedError('complex density matrix')
 
     xctype = ni._xc_type(xc_code)
+    if (method == "alda0" and xctype == "GGA" and dtype == np.double
+            and isinstance(mf, roks.ROKS) and not _is_pbc_mf(mf)):
+        # ALDA0 depends only on the density component of a GGA transition.
+        xctype = "LDA"
 
     nao = dms.shape[-1]
     make_rhosf, nset = _make_rho_evaluator(ni, mf, dms, hermi, grids)
@@ -991,7 +1036,7 @@ def _gen_response_sf_gpu(mf, mo_coeff, mo_occ, hermi=0, max_memory=None,
 
 # code from pyscf-forge to construct multicollinear functional
 def gen_response_sf_mc(mf, mo_coeff=None, mo_occ=None, hermi=0,
-                       collinear_samples=60, max_memory=None,ctx=None):
+                       collinear_samples=60, max_memory=None, ctx=None, *, parallel=False):
     '''Generate a function to compute the product of Spin Flip UKS response function
     and UKS density matrices.
     '''
@@ -1027,7 +1072,9 @@ def gen_response_sf_mc(mf, mo_coeff=None, mo_occ=None, hermi=0,
         'MultiGridFFTDF' == getattr(mf, 'with_df', None).__class__.__name__):
         raise NotImplementedError("Spin Flip TDDFT doesn't support pbc calculations.")
 
-    fxc = cache_xc_kernel_sf_mc(ni, mf, _system(mf), mf.grids, mf.xc, mo_coeff, mo_occ, 1)[2]
+    fxc = cache_xc_kernel_sf_mc(
+        ni, mf, _system(mf), mf.grids, mf.xc, mo_coeff, mo_occ, spin=1, parallel=parallel,
+    )[2]
     #print('fxs')
     #print(fxc)
     dm0 = None

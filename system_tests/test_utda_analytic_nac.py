@@ -8,6 +8,23 @@ from XTDDFT.XTDDFT.nac.nac_uks_sc import AnalyticNAC
 from XTDDFT.XTDDFT.xtda import XTDA
 
 
+def test_df_eri_dedup_preserves_auxiliary_side_indices(monkeypatch):
+    from XTDDFT.utils import nac_tools
+
+    mol = gto.M(atom="H 0 0 0; H 0 0 1.4", basis="6-31g", verbose=0)
+    grad = scf.RHF(mol).density_fit(auxbasis="weigend").nuc_grad_method()
+    rows = [slice(p, q) for p, q in mol.aoslice_by_atom()[:, 2:]]
+    density, transition = np.random.default_rng(71).normal(size=(2, mol.nao, mol.nao))
+    density = density + density.T
+    left = np.stack((density, density))
+    right = np.stack((transition, transition.T))
+    with monkeypatch.context() as patch:
+        patch.setattr(nac_tools, "_unique_eri_densities", lambda dm: (dm, slice(None)))
+        reference = nac_tools._contract_eri(grad, rows, left, right, (0.0, 0.25, 0.25))
+    actual = nac_tools._contract_eri(grad, rows, left, right, (0.0, 0.25, 0.25))
+    np.testing.assert_allclose(actual, reference, atol=1e-11, rtol=0)
+
+
 def _determinants(td):
     ctx = td.ctx
     occupied = tuple(tuple(indices) for indices in (ctx.occidx_a, ctx.occidx_b))

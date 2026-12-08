@@ -226,6 +226,27 @@ def test_analytic_nac_rejects_ri_j():
         AnalyticNAC(td, [(1, 2)])
 
 
+def test_forge_nac_reuses_directional_exchange_derivatives(monkeypatch):
+    forge = pytest.importorskip("pyscf.nac.tduks_sf")
+    td = _solve(SF_TDA_up, "PBE0", method=1, davidson=True, fitted=False)
+    compute = forge.NonAdiabaticCouplings.get_k
+    sizes = []
+
+    def record(self, mol, dm, **kwargs):
+        sizes.append(len(dm))
+        return compute(self, mol, dm, **kwargs)
+
+    monkeypatch.setattr(forge.NonAdiabaticCouplings, "get_k", record)
+    pairs = [(1, 2), (1, 3), (2, 3)]
+    batch = AnalyticNAC(td, pairs).kernel()
+    batch_sizes = sizes.copy()
+    sizes.clear()
+    for pair in pairs:
+        single = AnalyticNAC(td, pair).kernel()[pair]
+        np.testing.assert_allclose(batch[pair], single, atol=1e-9, rtol=0)
+    assert sum(batch_sizes) < sum(sizes)
+
+
 @pytest.mark.parametrize("solver, xc, method", [
     (SF_TDA_up, "lda,vwn", 1),
     (XSF_TDA_down, "lda,vwn", 1),

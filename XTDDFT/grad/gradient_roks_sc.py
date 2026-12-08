@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 import sys
 import types
+from functools import partial
+
 from pyscf import lib, __config__
 from pyscf.lib import logger
 from pyscf.grad import uhf as uhf_grad
@@ -9,9 +11,12 @@ from pyscf.grad import tdrks as tdrks_grad
 
 from ..xtda import _st2so
 from ...utils.backend import asnumpy
+from ...utils.hxc_part import cpu_tda_gga_eval_mat
 from ._backend import (
     array_module, is_gpu_mf, nuclear_gradient, ucphf_module,
     cpu_df_get_jk, cpu_df_td_aux, validate_gradient_backend, df_jk_energies_per_atom,
+    cpu_td_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
+    reference_xc_derivatives,
 )
 
 
@@ -73,7 +78,7 @@ def jk_energies_per_atom(
 
 
 def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
-                        with_kxc=True, max_memory=2000, *, xc_cache=None):
+                        with_kxc=True, max_memory=2000, *, xc_cache=None, with_value=True, combine_fock=False):
     """在固定格点上收缩参考态的纵向半局域 XC 势和核。
 
     参考密度 ρ_z^σ(g) 由 td_grad.base._scf 的轨道和占据数给出。
@@ -112,6 +117,8 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
     LDA、GGA、MGGA 沿用 mf.grids 的坐标和权重。HF 的已启用数组为零，
     含非局域相关项的半局域路径会抛出 NotImplementedError。
     xc_cache 供解析 NAC 在固定参考态和格点分块下复用 v、f、k。
+    CPU GGA 的 combine_fock 把 f(T)+k(X,X) 一起存入 f1oo。此时 k1ao 为零。
+    with_value=False 时只累加 CPU GGA 的三个导数槽。
     """
     mol = td_grad.mol
     mf = td_grad.base._scf
@@ -175,9 +182,10 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
             (gpu_tdrks_grad._lda_eval_mat_ if gpu else tdrks_grad._lda_eval_mat_), 1
         )
     elif xctype == 'GGA':
-        fmat_, ao_deriv = (
-            (gpu_tdrks_grad._gga_eval_mat_ if gpu else tdrks_grad._gga_eval_mat_), 2
+        fmat_ = gpu_tdrks_grad._gga_eval_mat_ if gpu else partial(
+            cpu_tda_gga_eval_mat, with_value=with_value,
         )
+        ao_deriv = 2
     elif xctype == 'MGGA':
         fmat_, ao_deriv = (
             (gpu_tdrks_grad._mgga_eval_mat_ if gpu else tdrks_grad._mgga_eval_mat_), 2
@@ -196,6 +204,8 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
     else:
         block_loop = ni.block_loop(mol, grids, nao, ao_deriv, max_memory)
 
+    combine_fock = combine_fock and not gpu and xctype == 'GGA' and dmoo is not None and with_kxc
+    gradient_cache = None if gpu else getattr(td_grad.base, "_meci_xc_blocks", None)
     for block, (ao, mask, weight, coords) in enumerate(block_loop):
         if xctype == 'LDA':
             ao0 = ao[0]
@@ -215,7 +225,10 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                 ni.eval_rho2(eval_mol, ao0, coeff_a, mo_occ[0], mask, xctype, with_lapl=False),
                 ni.eval_rho2(eval_mol, ao0, coeff_b, mo_occ[1], mask, xctype, with_lapl=False),
             ))
-            return ni.eval_xc_eff(xc_code, rho, deriv, xctype=xctype)[1:]
+            key = ("longitudinal", block, xc_code, xctype, deriv)
+            return reference_xc_derivatives(
+                gradient_cache, key, rho, lambda: ni.eval_xc_eff(xc_code, rho, deriv, xctype=xctype)[1:],
+            )
 
         if xc_cache is None:
             vxc, fxc, kxc = reference_xc()
@@ -253,8 +266,11 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                 wv = gpu_contract('byg,g->byg', tmp, weight)
             else:
                 wv = xp.einsum('axg,axbyg,g->byg', rho2, fxc, weight)
-            fmat_(eval_mol, f1oo[0], ao, wv[0], mask, shls_slice, ao_loc)
-            fmat_(eval_mol, f1oo[1], ao, wv[1], mask, shls_slice, ao_loc)
+            if combine_fock:
+                fock_field = wv
+            else:
+                fmat_(eval_mol, f1oo[0], ao, wv[0], mask, shls_slice, ao_loc)
+                fmat_(eval_mol, f1oo[1], ao, wv[1], mask, shls_slice, ao_loc)
         if with_vxc:
             wv = vxc * weight
             fmat_(eval_mol, v1ao[0], ao, wv[0], mask, shls_slice, ao_loc)
@@ -268,8 +284,13 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                 wv = xp.einsum(
                     'axg,byg,axbyczg,g->czg', rho1, rho1, kxc, weight
                 )
-            fmat_(eval_mol, k1ao[0], ao, wv[0], mask, shls_slice, ao_loc)
-            fmat_(eval_mol, k1ao[1], ao, wv[1], mask, shls_slice, ao_loc)
+            if combine_fock:
+                wv += fock_field
+                fmat_(eval_mol, f1oo[0], ao, wv[0], mask, shls_slice, ao_loc)
+                fmat_(eval_mol, f1oo[1], ao, wv[1], mask, shls_slice, ao_loc)
+            else:
+                fmat_(eval_mol, k1ao[0], ao, wv[0], mask, shls_slice, ao_loc)
+                fmat_(eval_mol, k1ao[1], ao, wv[1], mask, shls_slice, ao_loc)
 
     f1vo[:,1:] *= -1
     if gpu:
@@ -396,7 +417,7 @@ def grad_elec(td, atmlst=None, max_memory=2000,
     # f1vo: f^{xc}[X], f1oo: f^{xc}[T], vxc1: v^{xc}[\rho], k1ao: g^{xc}[X,X] 
     # and their derivative
     f1vo, f1oo, vxc1, k1ao = _contract_xc_kernel(
-        tdro, mf.xc, (dmxa, dmxb), (dmza, dmzb), True, True, max_memory
+        tdro, mf.xc, (dmxa, dmxb), (dmza, dmzb), True, True, max_memory, combine_fock=True
     )
     time1 = log.timer("construct xc kernel", *time1)
 
@@ -648,7 +669,7 @@ def grad_elec(td, atmlst=None, max_memory=2000,
     as_dm1 = oo0a + oo0b + dmz1dvva + dmz1doob  # follow CPU version naming convention
     as_dm1 = (as_dm1 + as_dm1.T) * 0.5
     fxcz1 = _contract_xc_kernel(
-        tdro, mf.xc, z1ao, None, False, False, max_memory
+        tdro, mf.xc, z1ao, None, False, False, max_memory, with_value=False
     )[0]
 
     if gpu:
@@ -738,6 +759,7 @@ def grad_elec(td, atmlst=None, max_memory=2000,
         dm = xp.stack((oo0a, dmz1dvva+dmz1dvva.T, dmxa, dmxa.T,
                        oo0b, dmz1doob+dmz1doob.T, dmxb, dmxb.T))
         fitted = getattr(mf, "with_df", None) is not None
+        fused = not fitted and with_k and omega == 0 and supports_cpu_full_range_jk_derivatives()
         if fitted:
             vj, vk = cpu_df_get_jk(mf_grad, dm, hyb, alpha, omega)
             de_aux = cpu_df_td_aux(vj, vk, response_scale=0.5)
@@ -745,6 +767,10 @@ def grad_elec(td, atmlst=None, max_memory=2000,
             veff1 = xp.stack((vj[0] + vj[1], vj[0] + vj[1]))
             if with_k:
                 veff1 = veff1 - vk.reshape(2, 4, 3, nao, nao)
+        elif fused:
+            extra_k = (scorrao, dmcorrao) if uda else ()
+            j, k, vkc = cpu_td_full_range_jk_derivatives(mol, dm, extra_k)
+            veff1 = j - k.reshape(2, 4, 3, nao, nao) * hyb
         elif with_k:
             vj, vk = td.get_jk(mol, dm)
             vj = vj.reshape(2,4,3,nao,nao)
@@ -761,7 +787,7 @@ def grad_elec(td, atmlst=None, max_memory=2000,
                 _, vkc = cpu_df_get_jk(mf_grad, xp.stack((scorrao, dmcorrao)),
                                        1., 1., 0., with_j=False)
                 de_aux += vkc.aux[0, 1] + vkc.aux[1, 0]
-            else:
+            elif not fused:
                 vkc = td.get_k(mol, xp.stack((scorrao, dmcorrao)), hermi=0)
         veff1[:,0] += vxc1[:,1:]
         veff1[:,1] +=(f1oo[:,1:] + fxcz1[:,1:] + k1ao[:,1:]) * 2 # *2 for dmz1doo+dmz1oo.T
@@ -830,7 +856,9 @@ class _RO2U:
         restricted_energy = xp.asarray(mf.mo_energy)
         scf_view.mo_energy = xp.stack((restricted_energy, restricted_energy))
         # The spin-conserving kernel reads the UKS SCF from td_grad.base._scf.
-        self.base = types.SimpleNamespace(_scf=scf_view)
+        self.base = types.SimpleNamespace(
+            _scf=scf_view, _meci_xc_blocks=getattr(getattr(td_grad, "base", None), "_meci_xc_blocks", None),
+        )
 
 
 class SC_gradient(rohf_grad.Gradients):

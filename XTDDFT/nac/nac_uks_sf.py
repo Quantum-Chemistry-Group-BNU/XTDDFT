@@ -13,7 +13,7 @@ from ..sf_tda_up import SF_TDA_up
 from ..xsf_tda_down import XSF_TDA_down
 from ...utils.backend import _asnumpy
 from ...utils.nac_tools import (
-    _NACXCCache, _contract_eri, _contract_mixed_sf_xc, _contract_one_electron,
+    _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
     _contract_xc_derivative, _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
     _uks_multipliers, _sym, _transition_potential,
 )
@@ -21,7 +21,7 @@ from .nac import _check_solution, _state_pairs
 
 
 @contextmanager
-def _forge_nac(td, energies):
+def _forge_nac(td, energies, *, reuse_transition_k=False):
     """Adapt the solved TDA states to Forge and share XC data across pairs."""
     from pyscf.nac.gradient_nac_cache import GradientNACCacheManager
     from pyscf.nac.tduks_sf import NonAdiabaticCouplings
@@ -49,10 +49,29 @@ def _forge_nac(td, energies):
     upstream.xy = [(amplitude(state), 0) for state in range(len(energies))]
     nac = NonAdiabaticCouplings(upstream)
 
+    # Full-range K derivatives depend on an individual transition density.
+    transition_k = {}
+    available = max(0, (reference.max_memory - lib.current_memory()[0]) * 1e6)
+    transition_k_budget = min(16 * 1024**2, available / 4) if reuse_transition_k else 0
+
     class ReferenceXCCache(GradientNACCacheManager):
         def cached_jk_call(self, target, method_name, dm, kwargs, compute_fn):
-            # Avoid accumulating density-dependent AO matrices over the batch.
-            return compute_fn()
+            if not transition_k_budget or target is not nac or method_name != "get_k" or kwargs:
+                return compute_fn()
+            dms = np.asarray(dm)
+            if dms.ndim != 3 or dms.dtype != np.double or 4 * dms.nbytes > transition_k_budget:
+                return compute_fn()
+
+            keys = [density.tobytes() for density in dms]
+            missing = {key: density for key, density in zip(keys, dms) if key not in transition_k}
+            result = {}
+            if missing:
+                values = target.get_k(target.mol, np.stack(tuple(missing.values())))
+                for key, value in zip(missing, values):
+                    result[key] = value
+                    if len(transition_k) < transition_k_budget // (len(key) + value.nbytes):
+                        transition_k[key] = value.copy()
+            return np.stack([transition_k[key] if key in transition_k else result[key] for key in keys])
 
     with ReferenceXCCache(nac):
         yield nac
@@ -92,7 +111,8 @@ def _spin_amplitudes(td, state, occidx, viridx, hole_spin, part_spin, nmo):
 def _forge_couplings(td, pairs, energies):
     """Return Forge couplings for the requested active state pairs."""
     results = {}
-    with _forge_nac(td, energies) as nac:
+    distinct = {(min(i, j), max(i, j)) for i, j in pairs if i > 0 and j > 0 and i != j}
+    with _forge_nac(td, energies, reuse_transition_k=len(distinct) > 1) as nac:
         for pair_i, pair_j in pairs:
             i, j = sorted((int(pair_i), int(pair_j)))
             if (i, j) in results:
@@ -187,7 +207,7 @@ def _native_couplings(driver, td, pairs, energies):
         # 式 (17)–(18) 的横向 XC 权重。fl、fr 由左右跃迁密度生成，
         # kxc[:, 0] 为 𝒥_⊥^σ，[:, 1:] 为核导数所需的单侧 AO 中心导数。
         fl, fr, kxc = _contract_mixed_sf_xc(
-            td, coeff, occ, left_ao, right_ao, xctype, xc_cache,
+            td, coeff, occ, left_ao, right_ao, xctype, xc_cache, parallel=True,
         )
         # 式 (36) 的 V_X = C^T (𝒜_X - K_hyb[D_X]) C，按空穴/粒子自旋投影。
         vl, vr = (
@@ -223,20 +243,21 @@ def _native_couplings(driver, td, pairs, energies):
         j_left, j_right = reference_charge[None], relaxed_charge[None]
         k_left, k_right = reference_spin_density, relaxed
         # 式 (46) 的 J 项使用总电荷。翻转自旋的跃迁电荷迹为零。
-        de = _contract_eri(mf_grad, rows_by_atom, j_left, j_right)
+        eri_terms = [(j_left, j_right, None, 1.0)]
         if hybrid:
             # 式 (47) 扣除参考交换及跃迁交换，两组对使用各自的积分度量。
             transition_left, transition_right = left_ao[None] / gap, right_ao[None]
             if same_exchange:
                 k_left = np.concatenate((k_left, transition_left))
                 k_right = np.concatenate((k_right, transition_right))
-            de -= _contract_eri(mf_grad, rows_by_atom, k_left, k_right, reference_exchange)
+            eri_terms.append((k_left, k_right, reference_exchange, -1.0))
             if not same_exchange:
-                de -= _contract_eri(
-                    mf_grad, rows_by_atom, transition_left, transition_right, transition_exchange,
+                eri_terms.append(
+                    (transition_left, transition_right, transition_exchange, -1.0),
                 )
 
         # 式 (55) 加入 d_h、d_S 及参考 XC 势和参考密度的格点收缩。
+        de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
         de += _contract_one_electron(
             hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
             relaxed, vxc, density_xc,

@@ -11,7 +11,7 @@ from ..grad._backend import validate_gradient_backend
 from ..xtda import XTDA
 from ...utils.backend import _asnumpy
 from ...utils.nac_tools import (
-    _NACXCCache, _contract_eri, _contract_mixed_xc_kernel, _contract_one_electron,
+    _NACXCCache, _contract_eri_terms, _contract_mixed_xc_kernel, _contract_one_electron,
     _contract_xc_derivative,
     _nac_exchange_params, _nac_reference_response, _nac_xc_kernel, _uks_multipliers,
     _sym, _transition_potential,
@@ -114,10 +114,10 @@ class AnalyticNAC(lib.StreamObject):
                 t = _sym(left @ right_t - left_t @ right)
                 t_ao = coeff @ t @ coeff_t
 
-                # 式 (14)、(21)、(40)。fl、fr、ft 是二阶 XC 核对 D_L、D_R、T_ao 的收缩。
-                # vxc 来自参考态 XC 势，kxc 是三阶 XC 核与 D_L、D_R 的混合收缩。
-                # 各 AO 数组的 [:, 0] 存矩阵值，[:, 1:] 存三个方向的单侧 AO 中心导数。
-                fl, fr, ft, vxc, kxc = _contract_mixed_xc_kernel(
+                # 式 (14)、(21)、(40)。fl、fr 是二阶 XC 核对 D_L、D_R 的收缩。
+                # vxc 来自参考态 XC 势，mixed_xc 是三阶 XC 核的矩阵值。
+                # fock_xc 合并 T_ao 和混合核的三个单侧 AO 中心导数。
+                fl, fr, fock_xc, vxc, mixed_xc = _contract_mixed_xc_kernel(
                     mf, coeff, occ, left_ao, right_ao, t_ao, xctype, xc_cache,
                 )
                 # 式 (22)。对 S = L、R，给 f_xc[D_S] 加总电荷 J，减同自旋 K_hyb。
@@ -132,7 +132,7 @@ class AnalyticNAC(lib.StreamObject):
                 # 式 (24)。固定核、格点及振幅，对 C^σ 的列 p 沿同自旋列 q 求导。
                 # Fock 给出 T F 和 n C^T G[T_ao] C，XC 核随参考密度变化给出 n C^T K_xc C。
                 matrix_q = t @ fock + occ[:, :, None] * (
-                    coeff_t @ (response(t_ao) + kxc[:, 0]) @ coeff
+                    coeff_t @ (response(t_ao) + mixed_xc) @ coeff
                 )
                 matrix_q *= 2
                 # 对 D_L = C L C^T 的两个 C 求偏导，得到 (L V_R^T + L^T V_R)[p,q]。
@@ -147,10 +147,10 @@ class AnalyticNAC(lib.StreamObject):
             # 式 (27)。激发态对的弛豫密度还包含 Fock 权重 T_ao / gap。
             relaxed = z_ao if i == 0 else z_ao + t_ao / gap
             # 式 (14)、(40)。u_Z[τ,y,g] = w_g Σ_{σ,z} ρ_Z[σ,z,g] f[σ,z,τ,y,g]。
-            # fz[:,0] 用 u_Z 收缩 B，fz[:,1:] 只对 B 的第一个 AO 中心求导。
+            # fz[:,1:] 只对 B 的第一个 AO 中心求导。
             fz, ground_xc = _nac_xc_kernel(tdro, mf, z_ao, xc_cache, with_vxc=not i)
             if i:
-                density_xc = fz[:, 1:] + (ft[:, 1:] + kxc[:, 1:]) / gap
+                density_xc = fz[:, 1:] + fock_xc / gap
             else:
                 density_xc, vxc = fz[:, 1:], ground_xc
 
@@ -166,7 +166,7 @@ class AnalyticNAC(lib.StreamObject):
 
             # 式 (32)–(35)。固定各密度对的 AO 矩阵元，只对两电子积分求核导数。
             # d_J = J^xi(P_ch, P_rel_ch) + J^xi(D_L_ch / gap, D_R_ch)，后项只在 i > 0 时加入。
-            de = _contract_eri(mf_grad, rows_by_atom, j_left, j_right)
+            eri_terms = [(j_left, j_right, None, 1.0)]
             if hybrid:
                 # SC 的跃迁交换对两个同自旋块分别收缩，基态态对只含参考态项。
                 if i:
@@ -174,13 +174,14 @@ class AnalyticNAC(lib.StreamObject):
                     if same_exchange:
                         k_left = np.concatenate((k_left, transition_left))
                         k_right = np.concatenate((k_right, transition_right))
-                de -= _contract_eri(mf_grad, rows_by_atom, k_left, k_right, reference_exchange)
+                eri_terms.append((k_left, k_right, reference_exchange, -1.0))
                 if i and not same_exchange:
-                    de -= _contract_eri(
-                        mf_grad, rows_by_atom, transition_left, transition_right, transition_exchange,
+                    eri_terms.append(
+                        (transition_left, transition_right, transition_exchange, -1.0),
                     )
 
             # 式 (30)、(31)、(41)。收缩重叠、核芯及参考 XC 势和参考密度的核偏导。
+            de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
             de += _contract_one_electron(
                 hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
                 relaxed, vxc, density_xc,

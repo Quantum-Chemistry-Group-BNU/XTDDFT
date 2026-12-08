@@ -10,7 +10,7 @@ from ..base import _get_hf_mo_fock, _get_jk, _get_mo_fock, _is_gpu_mf, mf_info
 from ..grad._backend import validate_gradient_backend
 from ..xsf_tda_down import XSF_TDA_down
 from ...utils.nac_tools import (
-    _NACXCCache, _contract_eri, _contract_mixed_sf_xc, _contract_one_electron,
+    _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
     _contract_xc_derivative, _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
     _roks_multipliers, _sym, _transition_potential,
 )
@@ -218,7 +218,7 @@ class AnalyticNAC(lib.StreamObject):
             # kxc[σ,0] = 𝒥_⊥^σ = Σ_g,z,z′,y w_g ρ_L,z ρ_R,z′ 𝒦′_zz′,σy B^y。
             # 𝒦′_zz′,σy = ∂𝒦_zz′/∂ρ_y^σ。式 (56) 的 1:4 槽用单侧 AO 中心导数 b 替换 B。
             fl, fr, kxc = _contract_mixed_sf_xc(
-                td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache,
+                td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache, parallel=True,
             )
             # 式 (36) 的 V_X = C^T (𝒜_X - K_hyb[D_X]) C。源码的跃迁矩阵按空穴行存放，
             # 所以 vl、vr 存 V_L^T、V_R^T。对 D_L 求导乘 V_R，对 D_R 求导乘 V_L。
@@ -271,22 +271,20 @@ class AnalyticNAC(lib.StreamObject):
             k_left, k_right = reference_spin_density, relaxed
             # 式 (59) 的 d_J 和 d_K 对 AO 积分求 ∂_ξ，固定参考、弛豫和跃迁密度。
             # J 用总电荷，参考交换分自旋，跃迁交换乘 1/Δ_IJ。主基的四侧见式 (49)。
-            de = _contract_eri(mf_grad, rows_by_atom, j_left, j_right)
+            eri_terms = [(j_left, j_right, None, 1.0)]
             if hybrid:
                 transition_left, transition_right = left_ao[None] / gap, right_ao[None]
                 if same_exchange:
                     k_left = np.concatenate((k_left, transition_left))
                     k_right = np.concatenate((k_right, transition_right))
-                de -= _contract_eri(mf_grad, rows_by_atom, k_left, k_right, reference_exchange)
+                eri_terms.append((k_left, k_right, reference_exchange, -1.0))
                 if not same_exchange:
-                    de -= _contract_eri(
-                        mf_grad, rows_by_atom, transition_left, transition_right, transition_exchange,
-                    )
+                    eri_terms.append((transition_left, transition_right, transition_exchange, -1.0))
 
             # 式 (60) 加入 d_h、d_S 及两个格点收缩。
             # 2Σ_{σ,μ∈A,ν} [P_rel^σ[μ,ν] vxc[σ,k,μ,ν] + D^σ[μ,ν] 𝓕_den^L[σ,k,μ,ν]]。
             # 式 (50)–(51) 中 B 是未求导的 AO 积，b 只微分左 AO 中心，2 合并左右两侧。
-            de += _contract_one_electron(
+            de = _contract_one_electron(
                 hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
                 relaxed, vxc, density_xc,
             )
@@ -304,17 +302,15 @@ class AnalyticNAC(lib.StreamObject):
                 hf_charge = hf_ao.sum(axis=0)
                 de += np.asarray([np.einsum("xpq,pq->x", hcore_deriv(a), hf_charge)
                                   for a in range(mol.natm)]) / gap
-                de += _contract_eri(mf_grad, rows_by_atom, reference_charge[None], hf_charge[None] / gap)
-                de -= _contract_eri(mf_grad, rows_by_atom, reference_spin_density, hf_ao / gap, _FULL_EXCHANGE)
+                eri_terms.append((reference_charge[None], hf_charge[None] / gap, None, 1.0))
+                eri_terms.append((reference_spin_density, hf_ao / gap, _FULL_EXCHANGE, -1.0))
                 # 式 (48) 的独立 ERI 项以 j_BD、k_BD 的非零分块系数乘全程积分导数。
                 for weights, exchange in ((j_weights, None), (k_weights, _FULL_EXCHANGE)):
                     x, y = np.nonzero(weights)
                     if x.size:
-                        de += _contract_eri(
-                            mf_grad, rows_by_atom,
-                            left_ao_by_block[x] * (weights[x, y] / gap)[:, None, None],
-                            right_ao_by_block[y], exchange,
-                        )
+                        eri_terms.append((left_ao_by_block[x], right_ao_by_block[y],
+                                          exchange, weights[x, y] / gap))
+            de += _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
             # 式 (60) 的完整 NAC，形状为 (natm, 3)，单位为 bohr^-1。
             results[i, j] = de
 

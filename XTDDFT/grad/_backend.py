@@ -1,7 +1,9 @@
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
+from pyscf.grad import rhf as rhf_grad
 from pyscf.grad.rhf import grad_nuc
+from pyscf.scf import _vhf, jk as scf_jk
 
 from ...utils.backend import require_cupy
 from ..base import _is_pbc_mf
@@ -145,3 +147,48 @@ def cpu_df_td_aux(vj, vk, response_scale):
         if vk is not None:
             aux -= (ka[x, xt] + ka[xt, x]).sum(axis=0)
     return aux
+
+
+def supports_cpu_full_range_jk_derivatives():
+    return hasattr(_vhf, "_VHFOpt") and hasattr(rhf_grad, "_calc_q_cond")
+
+
+def cpu_full_range_jk_derivatives(mol, j_dms, k_dms):
+    # Same screened int2e_ip1 and AO symmetry as PySCF's RHF gradient.
+    opt = _vhf._VHFOpt(mol, "int2e_ip1", "CVHFgrad_jk_prescreen",
+                       dmcondname="CVHFnr_dm_cond1")
+    opt.q_cond = rhf_grad._calc_q_cond(mol, opt)
+    scripts = ("ijkl,lk->s1ij",) * len(j_dms) + ("ijkl,jk->s1il",) * len(k_dms)
+    result = -np.asarray(scf_jk.get_jk(
+        mol, (*j_dms, *k_dms), scripts, intor="int2e_ip1", aosym="s2kl", comp=3, vhfopt=opt,
+    ))
+    return result[:len(j_dms)], result[len(j_dms):]
+
+
+def cpu_td_full_range_jk_derivatives(mol, dm, extra_k=()):
+    """Build the spin-summed J and directional K for a CPU TDA gradient."""
+    spin_dm = dm.reshape(2, -1, *dm.shape[-2:])
+    charge = spin_dm[0] + spin_dm[1]
+    # Both SC transition directions give the same J.
+    j_inputs = charge[:3] if len(charge) == 4 else charge
+    j, k = cpu_full_range_jk_derivatives(mol, j_inputs, (*dm, *extra_k))
+    if len(charge) == 4:
+        j = j[[0, 1, 2, 2]]
+    return j, k[:len(dm)], k[len(dm):]
+
+
+def reference_xc_derivatives(cache, key, rho, evaluate):
+    if cache is None:
+        return evaluate()
+    entry = cache["blocks"].get(key)
+    if entry is not None and np.array_equal(rho, entry[0]):
+        cache["hits"] += 1
+        return entry[1:]
+
+    values = evaluate()
+    cache["misses"] += 1
+    size = rho.nbytes + sum(value.nbytes for value in values if value is not None)
+    if entry is None and cache["bytes"] + size <= 128 * 1024**2:
+        cache["blocks"][key] = (rho.copy(), *values)
+        cache["bytes"] += size
+    return values

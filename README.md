@@ -145,6 +145,37 @@ routes are XTDA `method=0` and SF-TDA / XSF-TDA `method=0` (ALDA0), `1`
 (multicollinear), or `2` (collinear). Periodic and GPU references are not
 supported by the analytic gradient driver.
 
+Molecular CPU MECI shares reference XC derivatives between the two
+excited-state gradients at one geometry for XTDA, UTDA, and MCOL
+spin-flip gradients. The cache uses exact reference densities and is
+limited to 128 MiB. Grid parallelism also covers the XSF-TDA kernel in
+Davidson and dense mode and its analytic NAC. The molecular CPU ROKS
+ALDA0 response for GGA evaluates
+only the transition density component in each Davidson matvec. Set
+`XTDDFT_MCOL_WORKERS=8` to parallelize large XC grid blocks across up to
+eight workers, each using one PySCF OpenMP thread. Set the BLAS thread
+limits before launching Python (`OPENBLAS_NUM_THREADS=1`,
+`MKL_NUM_THREADS=1`, `BLIS_NUM_THREADS=1`, and on macOS
+`VECLIB_MAXIMUM_THREADS=1`). If those limits are already set,
+up to eight workers are selected automatically within PySCF's
+thread budget. `XTDDFT_MCOL_WORKERS=1` restores single-worker mode.
+
+For molecular CPU ROKS with `SA=3` and in-memory RI-JK, Davidson can apply
+the full-range Delta-A exchange using occupied-orbital factors. It reuses
+the half-transformed integrals within each solve. It uses the native J/K
+calls if the factors and work buffers exceed the memory budget, or when
+`delta_a_jk_batch_size` is set explicitly.
+
+Molecular CPU XSF-TDA-down, SF-TDA-up (including USF-TDA), and XTDA
+(including UTDA) share the screened full-range J/K derivative traversal
+on conventional hybrid paths. Native analytic NACs use this traversal
+when the batch fits the memory budget. CPU DF NACs reuse identical
+density inputs and preserve both auxiliary derivative indices. Native
+MCOL spin-flip gradients and NACs use the XC grid workers described
+above. For an ALDA0 GGA functional, their transverse AO contractions
+use only the density component while retaining the GGA functional in
+the XC evaluation.
+
 ## Non-adiabatic couplings
 
 The finite-difference NAC driver supports molecular CPU ROKS with XTDA

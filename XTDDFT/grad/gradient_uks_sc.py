@@ -1,13 +1,18 @@
 #!/usr/bin/env python
+from functools import partial
+
 from pyscf import __config__
 from pyscf.lib import logger
 from pyscf.grad import uhf as uhf_grad
 from pyscf.grad import tdrks as tdrks_grad
 
 from ...utils.backend import asnumpy
+from ...utils.hxc_part import cpu_tda_gga_eval_mat
 from ._backend import (
     array_module, is_gpu_mf, nuclear_gradient, ucphf_module,
     cpu_df_get_jk, cpu_df_td_aux, validate_gradient_backend,
+    cpu_td_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
+    reference_xc_derivatives,
 )
 
 
@@ -62,7 +67,8 @@ def jk_energies_per_atom(
 # Note spin-trace is applied for fxc, kxc
 #TODO: to include the response of grids
 def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
-                        with_kxc=True, max_memory=2000):
+                        with_kxc=True, max_memory=2000, *,
+                        with_value=True, combine_fock=False):
     mol = td_grad.mol
     mf = td_grad.base._scf
     grids = mf.grids
@@ -125,9 +131,10 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
             (gpu_tdrks_grad._lda_eval_mat_ if gpu else tdrks_grad._lda_eval_mat_), 1
         )
     elif xctype == 'GGA':
-        fmat_, ao_deriv = (
-            (gpu_tdrks_grad._gga_eval_mat_ if gpu else tdrks_grad._gga_eval_mat_), 2
+        fmat_ = gpu_tdrks_grad._gga_eval_mat_ if gpu else partial(
+            cpu_tda_gga_eval_mat, with_value=with_value,
         )
+        ao_deriv = 2
     elif xctype == 'MGGA':
         fmat_, ao_deriv = (
             (gpu_tdrks_grad._mgga_eval_mat_ if gpu else tdrks_grad._mgga_eval_mat_), 2
@@ -146,7 +153,9 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
     else:
         block_loop = ni.block_loop(mol, grids, nao, ao_deriv, max_memory)
 
-    for ao, mask, weight, coords in block_loop:
+    combine_fock = combine_fock and not gpu and xctype == 'GGA' and dmoo is not None and with_kxc
+    cache = None if gpu else getattr(td_grad.base, "_meci_xc_blocks", None)
+    for block, (ao, mask, weight, coords) in enumerate(block_loop):
         if xctype == 'LDA':
             ao0 = ao[0]
         else:
@@ -165,9 +174,10 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
             ni.eval_rho2(eval_mol, ao0, coeff_b, mo_occ[1], mask, xctype, with_lapl=False),
         ))
         #TODO(WHB): libxc gpu version used in gpu4pyscf may have problem
-        vxc, fxc, kxc = ni.eval_xc_eff(
-            xc_code, rho, deriv, xctype=xctype
-        )[1:]
+        key = ("longitudinal", block, xc_code, xctype, deriv)
+        vxc, fxc, kxc = reference_xc_derivatives(
+            cache, key, rho, lambda: ni.eval_xc_eff(xc_code, rho, deriv, xctype=xctype)[1:],
+        )
 
         rho1 = xp.asarray((
             ni.eval_rho(eval_mol, ao0, dmvo_a, mask, xctype, hermi=1, with_lapl=False),
@@ -200,8 +210,11 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                 wv = gpu_contract('byg,g->byg', tmp, weight)
             else:
                 wv = xp.einsum('axg,axbyg,g->byg', rho2, fxc, weight)
-            fmat_(eval_mol, f1oo[0], ao, wv[0], mask, shls_slice, ao_loc)
-            fmat_(eval_mol, f1oo[1], ao, wv[1], mask, shls_slice, ao_loc)
+            if combine_fock:
+                fock_field = wv
+            else:
+                fmat_(eval_mol, f1oo[0], ao, wv[0], mask, shls_slice, ao_loc)
+                fmat_(eval_mol, f1oo[1], ao, wv[1], mask, shls_slice, ao_loc)
         if with_vxc:
             wv = vxc * weight
             fmat_(eval_mol, v1ao[0], ao, wv[0], mask, shls_slice, ao_loc)
@@ -215,8 +228,13 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                 wv = xp.einsum(
                     'axg,byg,axbyczg,g->czg', rho1, rho1, kxc, weight
                 )
-            fmat_(eval_mol, k1ao[0], ao, wv[0], mask, shls_slice, ao_loc)
-            fmat_(eval_mol, k1ao[1], ao, wv[1], mask, shls_slice, ao_loc)
+            if combine_fock:
+                wv += fock_field
+                fmat_(eval_mol, f1oo[0], ao, wv[0], mask, shls_slice, ao_loc)
+                fmat_(eval_mol, f1oo[1], ao, wv[1], mask, shls_slice, ao_loc)
+            else:
+                fmat_(eval_mol, k1ao[0], ao, wv[0], mask, shls_slice, ao_loc)
+                fmat_(eval_mol, k1ao[1], ao, wv[1], mask, shls_slice, ao_loc)
 
     f1vo[:,1:] *= -1
     if gpu:
@@ -306,7 +324,7 @@ def grad_elec(td, atmlst=None, max_memory=2000, verbose=logger.INFO):
     # f1vo: f^{xc}[X], f1oo: f^{xc}[T], vxc1: v^{xc}[\rho], k1ao: g^{xc}[X,X] 
     # and their derivative
     f1vo, f1oo, vxc1, k1ao = _contract_xc_kernel(
-        td, mf.xc, (dmxa, dmxb), (dmza, dmzb), True, True, max_memory
+        td, mf.xc, (dmxa, dmxb), (dmza, dmzb), True, True, max_memory, combine_fock=True
     )
     time1 = log.timer("construct xc kernel", *time1)
 
@@ -418,7 +436,7 @@ def grad_elec(td, atmlst=None, max_memory=2000, verbose=logger.INFO):
     mf_grad = mf.nuc_grad_method()
 
     fxcz1 = _contract_xc_kernel(
-        td, mf.xc, z1ao, None, False, False, max_memory
+        td, mf.xc, z1ao, None, False, False, max_memory, with_value=False
     )[0]
 
     if gpu:
@@ -509,6 +527,9 @@ def grad_elec(td, atmlst=None, max_memory=2000, verbose=logger.INFO):
             veff1 = xp.stack((vj[0] + vj[1], vj[0] + vj[1]))
             if with_k:
                 veff1 = veff1 - vk.reshape(2, 4, 3, nao, nao)
+        elif with_k and omega == 0 and supports_cpu_full_range_jk_derivatives():
+            j, k, _ = cpu_td_full_range_jk_derivatives(mol, dm)
+            veff1 = j - k.reshape(2, 4, 3, nao, nao) * hyb
         elif with_k:
             vj, vk = td.get_jk(mol, dm)
             vj = vj.reshape(2,4,3,nao,nao)

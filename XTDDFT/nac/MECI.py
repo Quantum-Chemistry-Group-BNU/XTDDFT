@@ -118,6 +118,25 @@ def _state_gradient(td, state):
     return np.asarray(_asnumpy(td.nuc_grad_method(state=state).kernel()), dtype=float)
 
 
+def _state_gradient_pair(td, states, *, xc_stats=None, reuse_xc=True):
+    # Share reference-only XC blocks within a single pair of gradients.
+    spin_conserving = isinstance(td, XTDA) and td.method == 0
+    mcol = (isinstance(td, (SF_TDA_up, XSF_TDA_down))
+            and td.method == 1 and td.collinear_samples > 0)
+    if (not reuse_xc or not (spin_conserving or mcol)
+            or min(states) <= 0 or _is_gpu_mf(td.mf) or _is_pbc_mf(td.mf)):
+        return tuple(_state_gradient(td, s) for s in states)
+
+    cache = dict(blocks={}, hits=0, misses=0, bytes=0)
+    td._meci_xc_blocks = cache
+    try:
+        return tuple(_state_gradient(td, s) for s in states)
+    finally:
+        del td._meci_xc_blocks
+        if xc_stats is not None:
+            xc_stats.update((k, cache[k]) for k in ("hits", "misses", "bytes"))
+
+
 def _state_ds2(td, state):
     if state == 0:
         return float(td.mf.spin_square()[0])
@@ -591,6 +610,7 @@ class MECI(lib.StreamObject):
         last_step_vec=None,
         *,
         force_gp=False,
+        accept_trial=None,
     ):
         natm = coords_bohr.size // 3
         step_rms, step_max = _step_norms(last_step_vec, natm)
@@ -615,8 +635,10 @@ class MECI(lib.StreamObject):
 
         gap = e_high - e_low
         e_mean = 0.5 * (e_low + e_high)
-        g_low = _state_gradient(td, s_low).ravel()
-        g_high = _state_gradient(td, s_high).ravel()
+        # Trial acceptance only needs the energies; save derivatives for accepted geometries.
+        if accept_trial is not None and not accept_trial(e_mean, gap):
+            return None
+        g_low, g_high = (g.ravel() for g in _state_gradient_pair(td, (s_low, s_high)))
         g_diff = g_high - g_low
         g_mean = 0.5 * (g_low + g_high)
 
@@ -700,11 +722,14 @@ class MECI(lib.StreamObject):
         )
         return td, rec, x_hat, y_hat, P_int, P_IS
 
+    def _approach_value(self, e_mean, gap, sigma):
+        return e_mean + sigma * (gap ** 2) / (gap + self.approach_alpha)
+
     def _approach_value_grad(self, e_mean, gap, g_mean_int, g_diff_int, sigma=None):
         alpha = self.approach_alpha
         sigma = self.approach_sigma if sigma is None else sigma
         denom = gap + alpha
-        val = e_mean + sigma * (gap ** 2) / denom
+        val = self._approach_value(e_mean, gap, sigma)
         factor = sigma * (gap ** 2 + 2.0 * alpha * gap) / (denom ** 2)
         return val, g_mean_int + factor * g_diff_int
 
@@ -797,15 +822,15 @@ class MECI(lib.StreamObject):
         )
         self.stdout.flush()
 
-    def _accept_gp_trial(self, prev_rec, cand_rec):
-        if cand_rec.gap <= 0.85 * prev_rec.gap and cand_rec.e_mean <= prev_rec.e_mean + 0.025:
+    def _accept_gp_trial(self, prev_rec, trial_energy, trial_gap):
+        if trial_gap <= 0.85 * prev_rec.gap and trial_energy <= prev_rec.e_mean + 0.025:
             return True
-        if prev_rec.g_seam_rms <= 2.0 * self.conv_grms and cand_rec.gap > max(self.conv_gap, 0.85 * prev_rec.gap):
+        if prev_rec.g_seam_rms <= 2.0 * self.conv_grms and trial_gap > max(self.conv_gap, 0.85 * prev_rec.gap):
             return False
-        if cand_rec.e_mean < prev_rec.e_mean and cand_rec.gap <= max(15.0 * self.conv_gap, 1.5 * prev_rec.gap):
+        if trial_energy < prev_rec.e_mean and trial_gap <= max(15.0 * self.conv_gap, 1.5 * prev_rec.gap):
             return True
         merit_prev = prev_rec.e_mean + 2.0 * prev_rec.gap
-        merit_cand = cand_rec.e_mean + 2.0 * cand_rec.gap
+        merit_cand = trial_energy + 2.0 * trial_gap
         return merit_cand <= merit_prev + 1e-6
 
     def kernel(self):
@@ -859,6 +884,11 @@ class MECI(lib.StreamObject):
                 )
                 trial_step = _cap_step(_subspace_newton_step(P_int, B, g_prev), trust_radius)
 
+            def accept_trial(e_mean, gap):
+                if in_gp:
+                    return self._accept_gp_trial(prev_rec, e_mean, gap)
+                return self._approach_value(e_mean, gap, sigma) <= f_prev + 1e-7
+
             accepted = False
             step_trust = trust_radius
             accepted_bundle = None
@@ -866,18 +896,17 @@ class MECI(lib.StreamObject):
             for bt in range(6):
                 cand_coords = coords + trial_step
                 try:
-                    cand_td, cand_rec, cand_x, cand_y, cand_P_int, cand_P_IS = (
-                        self._evaluate_geometry(
-                            step,
-                            cand_coords,
-                            prev_td,
-                            prev_dm,
-                            prev_rec.states,
-                            prev_x,
-                            prev_y,
-                            trial_step,
-                            force_gp=force_gp,
-                        )
+                    candidate = self._evaluate_geometry(
+                        step,
+                        cand_coords,
+                        prev_td,
+                        prev_dm,
+                        prev_rec.states,
+                        prev_x,
+                        prev_y,
+                        trial_step,
+                        force_gp=force_gp,
+                        accept_trial=accept_trial,
                     )
                 except RuntimeError as err:
                     logger.debug(self, "MECI trial %d at step %d failed (%s); halving step", bt, step, err)
@@ -885,15 +914,8 @@ class MECI(lib.StreamObject):
                     trial_step = 0.5 * trial_step
                     continue
 
-                if in_gp:
-                    ok = self._accept_gp_trial(prev_rec, cand_rec)
-                else:
-                    merit_cand, _ = self._approach_value_grad(
-                        cand_rec.e_mean, cand_rec.gap, cand_rec.g_mean, cand_rec.g_diff, sigma=sigma,
-                    )
-                    ok = merit_cand <= f_prev + 1e-7
-
-                if ok:
+                if candidate is not None:
+                    cand_td, cand_rec, cand_x, cand_y, cand_P_int, cand_P_IS = candidate
                     accepted = True
                     accepted_bundle = (
                         cand_coords,
@@ -912,6 +934,7 @@ class MECI(lib.StreamObject):
                     )
                     break
 
+                logger.debug(self, "MECI rejected trial %d at step %d before gradients/NAC", bt, step)
                 step_trust *= 0.5
                 trial_step = 0.5 * trial_step
 

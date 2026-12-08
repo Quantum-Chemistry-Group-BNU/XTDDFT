@@ -8,7 +8,7 @@ from ..grad._backend import validate_gradient_backend
 from ..sf_tda_up import SF_TDA_up
 from ...utils.backend import _asnumpy
 from ...utils.nac_tools import (
-    _NACXCCache, _contract_eri, _contract_mixed_sf_xc, _contract_one_electron,
+    _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
     _contract_xc_derivative, _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
     _roks_multipliers, _sym, _transition_potential,
 )
@@ -129,7 +129,7 @@ class AnalyticNAC(lib.StreamObject):
             # 按式 (48) 用单侧 AO 中心导数 b 替换 B，1:4 槽供式 (52)–(54) 收缩。
             # fl 由左跃迁密度生成，乘右侧导数。fr 由右跃迁密度生成，乘左侧导数。
             fl, fr, kxc = _contract_mixed_sf_xc(
-                td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache,
+                td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache, parallel=True,
             )
             # PDF 式 (36) 对 X = L, R 先在 AO 基中组合横向 XC 和交换。
             # (𝒱_X)_{μν} = Σ_{g,z,z'} w_g B^z_{μν} 𝒦_{zz'} ρ_{X,z'} - K_hyb[D_X]_{μν}
@@ -192,7 +192,7 @@ class AnalyticNAC(lib.StreamObject):
 
             # 式 (46) 的 d_J^ξ = Σ_{μν} (P_rel^ch)_{μν} J^ξ[D^ch]_{μν}，用式 (47a) 计算。
             # 固定 AO 密度矩阵，对两电子积分求核导数。翻转自旋的跃迁电荷迹为零。
-            de = _contract_eri(mf_grad, rows_by_atom, j_left, j_right)
+            eri_terms = [(j_left, j_right, None, 1.0)]
             if hybrid:
                 # 式 (47) 依次扣除参考交换 (D^σ, P_rel^σ) 和跃迁交换 (D_L/Δ_IJ, D_R)。
                 # 式 (47b) 用 U、V 及其转置归并四个 AO 导数位置。
@@ -201,15 +201,16 @@ class AnalyticNAC(lib.StreamObject):
                 if same_exchange:
                     k_left = np.concatenate((k_left, transition_left))
                     k_right = np.concatenate((k_right, transition_right))
-                de -= _contract_eri(mf_grad, rows_by_atom, k_left, k_right, reference_exchange)
+                eri_terms.append((k_left, k_right, reference_exchange, -1.0))
                 if not same_exchange:
-                    de -= _contract_eri(
-                        mf_grad, rows_by_atom, transition_left, transition_right, transition_exchange,
+                    eri_terms.append(
+                        (transition_left, transition_right, transition_exchange, -1.0),
                     )
 
             # 按式 (55) 加入 d_h^ξ、d_S^ξ 及两个格点收缩。
             # 格点项为 2Σ_{σ,μ∈A,ν} [(P_rel^σ)_{μν} vxc[σ,k,μ,ν]
             #                         + D^σ_{μν} density_xc[σ,k-1,μ,ν]]，k=1,2,3。
+            de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
             de += _contract_one_electron(
                 hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
                 relaxed, vxc, density_xc,

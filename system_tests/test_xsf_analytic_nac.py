@@ -65,3 +65,47 @@ def test_xsf_sa0_skips_finite_spin_correction(mol, monkeypatch):
     coupling = AnalyticNAC(td, (2, 3)).kernel()[2, 3]
     assert coupling.shape == (mol.natm, 3)
     assert np.isfinite(coupling).all()
+
+
+@pytest.mark.parametrize("fitted", [False, True])
+def test_xsf_davidson_alda0_density_only_matches_gga_response(mol, monkeypatch, fitted):
+    from XTDDFT.utils import hxc_part
+
+    mf = dft.ROKS(mol, xc="PBE0")
+    if fitted:
+        mf = mf.density_fit()
+    mf.grids.level = 1
+    mf.run(conv_tol=1e-12)
+    assert mf.converged
+    td = XSF_TDA_down(mf, method=0, SA=3, davidson=True, davidson_verbose=False)
+    vind, hdiag = td.gen_tda_operation_sf()
+    trials = np.random.default_rng(73).normal(size=(3, hdiag.size))
+    actual = vind(trials)
+    monkeypatch.setattr(hxc_part.roks, "ROKS", type("UnusedROKS", (), {}))
+    reference = vind(trials)
+    np.testing.assert_allclose(actual, reference, atol=1e-10, rtol=0)
+    assert td.A is None
+
+
+def test_xsf_davidson_df_low_rank_delta_a_matches_native_jk(mol, monkeypatch):
+    mf = dft.ROKS(mol, xc="PBE0").density_fit()
+    mf.grids.level = 1
+    mf.run(conv_tol=1e-12)
+    assert mf.converged
+    td = XSF_TDA_down(mf, method=0, SA=3, davidson=True, davidson_verbose=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(xsf_tda_down, "_df_delta_a_response", lambda *args: None)
+        native, hdiag = td.gen_tda_operation_sf()
+        trials = np.random.default_rng(82).normal(size=(4, hdiag.size))
+        reference = native(trials)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(td, "_apply_delta_a_jk_response_blocks",
+                      lambda *args: pytest.fail("DF Delta-A should use the occupied factors"))
+        optimized, _ = td.gen_tda_operation_sf()
+        np.testing.assert_allclose(optimized(trials), reference, atol=1e-10, rtol=0)
+
+    td.delta_a_jk_batch_size = 2
+    fallback, _ = td.gen_tda_operation_sf()
+    np.testing.assert_allclose(fallback(trials), reference, atol=1e-10, rtol=0)
+    assert td.A is None
