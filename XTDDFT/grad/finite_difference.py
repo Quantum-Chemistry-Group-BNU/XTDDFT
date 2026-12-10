@@ -34,7 +34,7 @@ def excited_energy(atom, spec, state, mk, xc='b3lyp', method=1, cs=20, *,
     if with_df:
         mf = mf.density_fit(auxbasis=auxbasis, only_dfj=False)
     mf.xc = xc
-    mf.conv_tol = 1e-12
+    mf.conv_tol = 1e-10
     mf.max_cycle = 200
     mf.grids.level = 5
     if use_gpu:
@@ -63,7 +63,7 @@ def excited_energy(atom, spec, state, mk, xc='b3lyp', method=1, cs=20, *,
 
 
 def fd_gradient(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
-                 basis='6-31g', h=1e-5, method=1, cs=20, *, davidson_verbose=True,
+                 basis='6-31g', h=5e-4, method=1, cs=20, *, davidson_verbose=True,
                  mcol_grad_shift=0.0, fock_grad_shift=0.0):
     """Second-order central finite-difference gradient ``(E(+h) - E(-h)) / (2h)`` with ``h`` in Angstrom."""
     assert isinstance(atoms, List) and (len(atoms[0]) == 2)
@@ -90,7 +90,7 @@ def fd_gradient(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
 
 
 def fd_gradient_forth(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
-                       basis='6-31g', h=1e-5, method=1, cs=20, *, davidson_verbose=True,
+                       basis='6-31g', h=5e-4, method=1, cs=20, *, davidson_verbose=True,
                        mcol_grad_shift=0.0, fock_grad_shift=0.0):
     """Fourth-order central finite-difference gradient ``(E(-2h) - 8E(-h) + 8E(+h) - E(+2h)) / (12h)`` with ``h`` in Angstrom."""
     assert isinstance(atoms, List) and (len(atoms[0]) == 2)
@@ -123,7 +123,7 @@ def fd_gradient_forth(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
 
 
 def forward_difference(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
-                        basis='6-31g', h=1e-5, method=1, cs=20, *, davidson_verbose=True,
+                        basis='6-31g', h=5e-4, method=1, cs=20, *, davidson_verbose=True,
                         mcol_grad_shift=0.0, fock_grad_shift=0.0):
     """Second-order forward finite-difference gradient ``(-3E(0) + 4E(+h) - E(+2h)) / (2h)`` with ``h`` in Angstrom."""
     assert isinstance(atoms, List) and (len(atoms[0]) == 2)
