@@ -587,8 +587,7 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
         eval_mc = mcfun_eval_xc_adapter_sf(ni_mc, mf.xc, parallel=parallel)
 
         def evaluate(rho):
-            # MCOL 沿用能量路径在总密度和磁化上的 10^(-11) 位移。
-            rho_tmz = np.stack((rho[0] + rho[1], rho[0] - rho[1])) + 1e-11
+            rho_tmz = np.stack((rho[0] + rho[1], rho[0] - rho[1]))
             return eval_mc(mf.xc, rho_tmz, deriv=3, xctype=xctype)[2:4]
 
     left, right = _sym(left), _sym(right)
@@ -604,9 +603,9 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
             for dm in (left, right)
         )
         if td.method == 0:
-            # 式 (35) 仅含 z=z'=y=0。令 m_ε = ρ_0^α - ρ_0^β + 10^(-9)。
-            # 𝒦_00 = (v̄_0^α - v̄_0^β) / m_ε。
-            # da、db 是 (f̄_00^{ασ} - f̄_00^{βσ} - ζ_σ 𝒦_00) / m_ε，
+            # 式 (35) 仅含 z=z'=y=0。令 m = ρ_0^α - ρ_0^β。
+            # 𝒦_00 = (v̄_0^α - v̄_0^β) / m。
+            # da、db 是 (f̄_00^{ασ} - f̄_00^{βσ} - ζ_σ 𝒦_00) / m，
             # 其中 ζ_α=+1、ζ_β=-1，横杠表示把梯度和动能密度分量置零。
             kernel, da, db = xc
             # 四行依次存 A_L、A_R、A^α、A^β，ALDA0 只写入密度分量 0。
@@ -615,7 +614,7 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
                 kernel * tl[0], kernel * tr[0], da * tl[0] * tr[0], db * tl[0] * tr[0],
             ))
         else:
-            # §3.3.3 的 MCOL 用 n=ρ^α+ρ^β、m=ρ^α-ρ^β，并沿用 10^(-11) 位移。
+            # §3.3.3 的 MCOL 用 n=ρ^α+ρ^β、m=ρ^α-ρ^β。
             # kernel[z,z',g] = f_sf^MC，derivative[z,z',s,y,g] = ∂f_sf^MC/∂s_y，
             # s 依次取 n、m。𝒦=2 f_sf^MC，下面把这个 2 乘到格点权重里。
             kernel, derivative = xc

@@ -600,7 +600,7 @@ def test_alda0_density_derivative_matches_finite_difference(xc, xctype):
         potential = ni.eval_xc_eff(
             xc, rho_eff, deriv=1, xctype=xctype, spin=1,
         )[1]
-        return (potential[0, 0] - potential[1, 0]) / (trial_denom + 1e-9)
+        return (potential[0, 0] - potential[1, 0]) / trial_denom
 
     df_alpha_fd = (
         kernel_at(rho_alpha + step, rho_beta) - kernel_at(rho_alpha - step, rho_beta)

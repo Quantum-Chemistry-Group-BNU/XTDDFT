@@ -79,9 +79,13 @@ def AldA0(ni, mf, rho, weight, xctype, omega=None):
         denom = np.asarray(rho[0]) - np.asarray(rho[1])
     else:
         denom = np.asarray(rho[0][0]) - np.asarray(rho[1][0])
-    # Same floor used by the spin-flip response. A vanishing magnetization would
-    # otherwise make the ALDA0 quotient undefined.
-    return (vxc_a - vxc_b) / (denom + 1e-9)
+    # Do not shift the signed spin density: m + eps creates a pole at m = -eps.
+    # TODO: For small m = rho_alpha - rho_beta, evaluate the LDA quotient using
+    # integral_0^1 du(n, t*m)/d(t*m) dt at fixed n = rho_alpha + rho_beta,
+    # with u = vxc_alpha - vxc_beta. Differentiate the same expression for
+    # the density derivatives and use it in the CPU and GPU response paths.
+    # The direct quotient here still has no special handling at m = 0.
+    return (vxc_a - vxc_b) / denom
 
 
 def alda0_kernel_and_density_derivative(vxc, fxc, denom):
@@ -93,18 +97,17 @@ def alda0_kernel_and_density_derivative(vxc, fxc, denom):
     ``None`` when only the kernel value is required.
 
     The excitation contribution is ``∫ n_t^2 f dr`` with
-    ``f = (v_alpha - v_beta) / (rho_alpha - rho_beta + eps)``. Differentiating
+    ``f = (v_alpha - v_beta) / (rho_alpha - rho_beta)``. Differentiating
     that quotient with respect to the spin densities gives ``df_alpha`` and
     ``df_beta``.
     """
-    denom_eps = denom + 1e-9
-    kernel = (vxc[0, 0] - vxc[1, 0]) / denom_eps
+    kernel = (vxc[0, 0] - vxc[1, 0]) / denom
     if fxc is None:
         return kernel, None, None
     du_alpha = fxc[0, 0, 0, 0] - fxc[1, 0, 0, 0]
     du_beta = fxc[0, 0, 1, 0] - fxc[1, 0, 1, 0]
-    df_alpha = du_alpha / denom_eps - kernel / denom_eps
-    df_beta = du_beta / denom_eps + kernel / denom_eps
+    df_alpha = du_alpha / denom - kernel / denom
+    df_beta = du_beta / denom + kernel / denom
     return kernel, df_alpha, df_beta
 
 
@@ -362,11 +365,8 @@ def cache_xc_kernel_sf_mc(self, mf, mol, grids, xc_code, mo_coeff, mo_occ, deriv
     for ao, mask, weight, coords in _iter_block_data(mf, ni_block, ao_deriv, max_memory):
         rhoa.append(ni_eval.eval_rho2(mol, ao, mo_coeff[0], mo_occ[0], mask, xctype, with_lapl))
         rhob.append(ni_eval.eval_rho2(mol, ao, mo_coeff[1], mo_occ[1], mask, xctype, with_lapl))
-    rho_ab = (np.hstack(rhoa), np.hstack(rhob))
-    rho_ab = np.asarray(rho_ab)
-    rho_tmz = np.zeros_like(rho_ab)+1e-11
-    rho_tmz[0] += rho_ab[0]+rho_ab[1]
-    rho_tmz[1] += rho_ab[0]-rho_ab[1]
+    alpha, beta = np.hstack(rhoa), np.hstack(rhob)
+    rho_tmz = np.stack((alpha + beta, alpha - beta))
     eval_xc = mcfun_eval_xc_adapter_sf(self, xc_code, parallel=parallel)
     fxc_sf = eval_xc(xc_code, rho_tmz, deriv=2, xctype=xctype)
     return fxc_sf
@@ -440,7 +440,7 @@ def _cache_xc_kernel_sf_gpu_mol(mf, mo_coeff, mo_occ, max_memory=2000):
     vxc = ni.eval_xc_eff(mf.xc, rho, deriv=1, xctype=xctype, spin=1)[1]
     # Half of the response kernel. The nr_rks_fxc fallback multiplies by 2,
     # which is the same factor gpu4pyscf applies to its multicollinear kernel.
-    fxc_ab = (vxc[0, 0] - vxc[1, 0]) / (2.0 * (denom + 1e-9))
+    fxc_ab = (vxc[0, 0] - vxc[1, 0]) / (2.0 * denom)
     ngrids = int(cp.asarray(mf.grids.weights).size) if mf.grids.weights is not None else None
     return embed_alda0_rks_kernel(fxc_ab, xctype, ngrids)
 
@@ -497,7 +497,7 @@ def _cache_xc_kernel_sf_gpu_pbc(mf, mo_coeff, mo_occ, max_memory=2000):
         rho_b = ni.eval_rho(mf.cell, block.ao_ks, dm[1][None], xctype=xctype, hermi=0)
         rho, denom = _alda0_rho_and_denom(cp, rho_a, rho_b, xctype)
         vxc = ni.eval_xc_eff(mf.xc, rho, deriv=1, xctype=xctype)[1]
-        fxc_abs.append((vxc[0, 0] - vxc[1, 0]) * block.weight / (denom + 1e-9))
+        fxc_abs.append((vxc[0, 0] - vxc[1, 0]) * block.weight / denom)
     return cp.hstack(fxc_abs) if fxc_abs else cp.asarray([])
 
 def _cache_xc_kernel_sf_mc_gpu_pbc(mf, mo_coeff, mo_occ, collinear_samples, max_memory=2000):
@@ -527,10 +527,8 @@ def _cache_xc_kernel_sf_mc_gpu_pbc(mf, mo_coeff, mo_occ, collinear_samples, max_
         rhoa.append(_asnumpy(ni.eval_rho(mf.cell, block.ao_ks, dm[0][None], xctype=xctype, hermi=0)))
         rhob.append(_asnumpy(ni.eval_rho(mf.cell, block.ao_ks, dm[1][None], xctype=xctype, hermi=0)))
 
-    rho_ab = np.asarray((np.hstack(rhoa), np.hstack(rhob)))
-    rho_z = np.zeros_like(rho_ab) + 1e-11
-    rho_z[0] += rho_ab[0] + rho_ab[1]
-    rho_z[1] += rho_ab[0] - rho_ab[1]
+    alpha, beta = np.hstack(rhoa), np.hstack(rhob)
+    rho_z = np.stack((alpha + beta, alpha - beta))
     eval_xc = mcfun_eval_xc_adapter_sf(ni_mc, mf.xc)
     return eval_xc(mf.xc, rho_z, deriv=2, xctype=xctype)[2]
 

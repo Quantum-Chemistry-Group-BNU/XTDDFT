@@ -19,6 +19,37 @@ def mol():
     )
 
 
+def test_mcol_uses_unshifted_density_and_gradients(mol, monkeypatch):
+    mcfun = pytest.importorskip("mcfun")
+    mf = dft.ROKS(mol, xc="pbe")
+    mf.grids.level = 0
+    mf.run(conv_tol=1e-12)
+    assert mf.converged
+    ao = mf._numint.eval_ao(mol, mf.grids.coords, deriv=1)
+    alpha, beta = [mf._numint.eval_rho(mol, ao, dm, xctype="GGA") for dm in mf.make_rdm1()]
+    expected = np.stack((alpha + beta, alpha - beta))
+
+    inputs = []
+    evaluate = mcfun.eval_xc_eff_sf
+
+    def record(fn, rho, *args, **kwargs):
+        inputs.append(rho.copy())
+        return evaluate(fn, rho, *args, **kwargs)
+
+    def check_inputs():
+        np.testing.assert_allclose(np.concatenate(inputs, axis=-1), expected, atol=1e-14, rtol=0)
+        inputs.clear()
+
+    monkeypatch.setattr(mcfun, "eval_xc_eff_sf", record)
+    td = XSF_TDA_down(mf, method=1, SA=3, collinear_samples=4, davidson=False)
+    td.kernel(nstates=3)
+    check_inputs()
+    td.nuc_grad_method().kernel()
+    check_inputs()
+    AnalyticNAC(td, (1, 2)).kernel()
+    check_inputs()
+
+
 @pytest.mark.parametrize("xc, method, expected", [
     ("lda,vwn", 0, (0.0872929643, 3.5014627089, 0.4613161094)),
     (None, 2, (0.1338951429, 0.7144728691, 0.2446569309)),
