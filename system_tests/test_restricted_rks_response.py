@@ -44,21 +44,20 @@ def test_pbe0_rks_closed_shell_response():
     assert all(up_davidson.converged)
     np.testing.assert_allclose(up_davidson.e, up.e, rtol=0, atol=1e-7)
 
-    # Re-enable both ALDA0 checks once the rho_a == rho_b limit is implemented.
-    # up_alda0 = SF_TDA_up(mf, method=0, davidson=False)
-    # up_alda0.kernel(nstates=3)
-    # up_alda0_davidson = SF_TDA_up(mf, method=0, davidson=True)
-    # up_alda0_davidson.kernel(nstates=3)
-    # assert all(up_alda0_davidson.converged)
-    # np.testing.assert_allclose(up_alda0_davidson.e, up_alda0.e, rtol=0, atol=1e-7)
+    up_alda0 = SF_TDA_up(mf, method=0, davidson=False)
+    up_alda0.kernel(nstates=3)
+    up_alda0_davidson = SF_TDA_up(mf, method=0, davidson=True)
+    up_alda0_davidson.kernel(nstates=3)
+    assert all(up_alda0_davidson.converged)
+    np.testing.assert_allclose(up_alda0_davidson.e, up_alda0.e, rtol=0, atol=1e-7)
 
     down = XSF_TDA_down(mf, method=1, SA=0, collinear_samples=20, davidson=False)
     down.kernel(nstates=3, fglobal=0)
     np.testing.assert_allclose(down.e, up.e, rtol=0, atol=1e-7)
 
-    # down_alda0 = XSF_TDA_down(mf, method=0, SA=0, davidson=False)
-    # down_alda0.kernel(nstates=3, fglobal=0)
-    # np.testing.assert_allclose(down_alda0.e, up_alda0.e, rtol=0, atol=1e-7)
+    down_alda0 = XSF_TDA_down(mf, method=0, SA=0, davidson=False)
+    down_alda0.kernel(nstates=3, fglobal=0)
+    np.testing.assert_allclose(down_alda0.e, up_alda0.e, rtol=0, atol=1e-7)
 
     xtda = XTDA(mf, davidson=False)
     xtda.kernel(nstates=3)

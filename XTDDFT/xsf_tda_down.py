@@ -7,6 +7,7 @@ from pyscf import ao2mo, df, lib
 from pyscf.dft import numint2c, roks
 from pyscf.pbc.dft import numint2c as pbc_numint2c
 from ..utils.hxc_part import (
+    normalize_mcol_grad_shift,
     cache_xc_kernel_sf_mc,
     gen_response_sf,
     gen_response_sf_mc,
@@ -176,7 +177,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                  delta_a_diag_j_batch_size=None, df_cache=None,
                  delta_a_diag_method="response", delta_a_diag_df_aux_batch_size=256,
                  delta_a_diag_df_backend="auto", davidson_matvec_batch_size=None,
-                 *, davidson_verbose=True):
+                 *, davidson_verbose=True, mcol_grad_shift=0.0):
         """SA=0: SF-TDA
            SA=1: only add diagonal block for dA
            SA=2: add all dA except for OO block
@@ -188,6 +189,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         if davidson_backend not in ("cpu", "gpu", "auto"):
             raise ValueError("davidson_backend must be 'cpu', 'gpu', or 'auto'")
         davidson_method = _normalize_davidson_method(davidson_method)
+        mcol_grad_shift = normalize_mcol_grad_shift(mcol_grad_shift)
         super().__init__(mf, method, davidson=davidson, df_cache=df_cache,
                          davidson_verbose=davidson_verbose)
         logger.info("XSF_TDA_down method=0 ALDA0, method=1 multicollinear, method=2 collinear")
@@ -199,6 +201,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         self.davidson_backend = "cpu" if davidson_backend == "auto" else davidson_backend
         self.davidson_method = davidson_method
         self.collinear_samples = collinear_samples
+        self.mcol_grad_shift = mcol_grad_shift
         if delta_a_jk_batch_size is not None and delta_a_jk_batch_size < 1:
             # construct the jk matrix according to the batch sizes
             raise ValueError("delta_a_jk_batch_size must be a positive integer or None")
@@ -346,6 +349,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                     max_memory=max_memory,
                     parallel=(isinstance(self.mf, roks.ROKS) and not _is_pbc_mf(mf)
                               and not _is_gpu_mf(self.mf)),
+                    mcol_grad_shift=getattr(self, "mcol_grad_shift", 0.0),
                 )[2]
                 p0, p1 = 0, 0
                 if self.xctype == 'LDA':
@@ -1121,6 +1125,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                 self.mf, hermi=0, collinear_samples=self.collinear_samples,
                 ctx=self.ctx,
                 parallel=isinstance(self.mf, roks.ROKS) and not _is_pbc_mf(self.mf),
+                mcol_grad_shift=getattr(self, "mcol_grad_shift", 0.0),
             )
         else:
             vresp = gen_response_sf(

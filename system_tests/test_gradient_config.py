@@ -224,3 +224,205 @@ def test_sf_df_derivative_dispatch_preserves_nonsymmetric_pairs(monkeypatch, mod
 def test_cpu_df_gradient_is_accepted(reference):
     from XTDDFT.XTDDFT.grad._backend import validate_gradient_backend
     validate_gradient_backend(_gradient_reference(gpu=False, reference=reference))
+
+
+def test_normalize_mcol_grad_shift_validates_and_normalizes():
+    from XTDDFT.utils.hxc_part import normalize_mcol_grad_shift
+
+    assert normalize_mcol_grad_shift() == 0.0
+    assert normalize_mcol_grad_shift(0) == 0.0
+    assert normalize_mcol_grad_shift(1) == 1.0
+    assert normalize_mcol_grad_shift(np.float64(1e-9)) == 1e-9
+    for value in (-1.0, float("nan"), float("inf"), float("-inf"), True, False, "1", None):
+        with pytest.raises(ValueError, match="finite non-negative float"):
+            normalize_mcol_grad_shift(value)
+
+
+
+
+@pytest.mark.parametrize("module_name", ["sf_tda_up", "xsf_tda_down"])
+def test_solver_propagates_mcol_grad_shift(monkeypatch, module_name):
+    from types import SimpleNamespace
+
+    module = __import__(f"XTDDFT.XTDDFT.{module_name}", fromlist=["module"])
+    seen = {"response": []}
+
+    def fake_response(*args, **kwargs):
+        seen["response"].append(kwargs.get("mcol_grad_shift"))
+        return lambda dm: np.zeros_like(dm)
+
+    monkeypatch.setattr(module, "gen_response_sf_mc", fake_response)
+    if module_name == "sf_tda_up":
+        td = module.SF_TDA_up.__new__(module.SF_TDA_up)
+        td.method = 1
+        td.collinear_samples = 24
+        td.mcol_grad_shift = 1e-9
+        td.mf = object()
+        td.ctx = object()
+        td.isf = 1
+        td._get_fock_mo = lambda: (np.zeros((2, 2)), np.zeros((2, 2)))
+        monkeypatch.setattr(
+            module, "_make_spinflip_problem", lambda *_args: SimpleNamespace(hdiag=np.zeros(1)),
+        )
+        monkeypatch.setattr(module, "_make_spinflip_vind", lambda *_args: object())
+        td.gen_tda_operation_sf()
+    else:
+        td = module.XSF_TDA_down.__new__(module.XSF_TDA_down)
+        td.method = 1
+        td.collinear_samples = 24
+        td.mcol_grad_shift = 1e-9
+        td.mf = SimpleNamespace(mo_coeff=np.zeros((2, 2, 2)), nlc=None)
+        td.ctx = object()
+        td.nc, td.no, td.nv = 0, 1, 1
+        td.SA = 0
+        td.re = False
+        td.occidx_a = np.array([0])
+        td.viridx_b = np.array([1])
+        td.mo_coeff = np.zeros((2, 2, 2))
+        td.mo_occ = np.zeros((2, 2))
+        td._get_fock_mo = lambda: (np.zeros((2, 2)), np.zeros((2, 2)))
+        with pytest.raises(Exception):
+            td.gen_tda_operation_sf()
+    assert seen["response"] == [1e-9]
+
+
+def test_solver_dense_mcol_propagates_grad_shift(monkeypatch):
+    from types import SimpleNamespace
+
+    from XTDDFT.XTDDFT import sf_tda_up, xsf_tda_down
+
+    calls = []
+
+    def fake_cache(*args, **kwargs):
+        calls.append(kwargs.get("mcol_grad_shift"))
+        return (None, None, np.zeros((1, 1, 1)))
+
+    # SF_TDA_up dense path
+    monkeypatch.setattr(sf_tda_up, "cache_xc_kernel_sf_mc", fake_cache)
+    monkeypatch.setattr(sf_tda_up, "_as_cpu_mf", lambda mf: mf)
+    monkeypatch.setattr(sf_tda_up, "_as_cpu_ctx", lambda mf, ctx: ctx)
+    monkeypatch.setattr(sf_tda_up, "pbc_numint2c", SimpleNamespace(NumInt2C=lambda: SimpleNamespace()))
+    monkeypatch.setattr(sf_tda_up, "numint2c", SimpleNamespace(NumInt2C=lambda: SimpleNamespace()))
+    monkeypatch.setattr(sf_tda_up, "_is_pbc_mf", lambda mf: False)
+    monkeypatch.setattr(sf_tda_up, "_system", lambda mf: None)
+    monkeypatch.setattr(sf_tda_up, "_iter_block_data", lambda *args, **kwargs: [])
+    monkeypatch.setattr(sf_tda_up, "_response_max_memory", lambda *args: 1000)
+    monkeypatch.setattr(sf_tda_up, "_get_mo_fock", lambda *_args, **_kwargs: (np.zeros((2, 2)), np.zeros((2, 2))))
+    monkeypatch.setattr(sf_tda_up, "contract", lambda *args, **kwargs: np.zeros((1, 1, 1, 1)))
+    monkeypatch.setattr(sf_tda_up, "_pair_hessian_block_b2a", lambda *args: np.zeros((1, 1)))
+    td = sf_tda_up.SF_TDA_up.__new__(sf_tda_up.SF_TDA_up)
+    td.method = 1
+    td.collinear_samples = 24
+    td.mcol_grad_shift = 1e-9
+    td.mf = SimpleNamespace(_numint=SimpleNamespace(), grids=None, xc="LDA")
+    td.mfxctype = object()
+    td.hyb = 0.0
+    td.alpha = 0.0
+    td.omega = 0.0
+    td.xctype = "LDA"
+    td.ctx = SimpleNamespace(
+        nc=1, nv=1, nocc_a=1, orbo_b=np.zeros((1, 1)), orbv_a=np.zeros((1, 1)),
+        mo_coeff=np.zeros((2, 1, 1)), mo_occ=np.zeros((2, 1)),
+    )
+    td.get_Amat_MCOL(24)
+    assert calls == [1e-9]
+
+    calls.clear()
+    monkeypatch.setattr(xsf_tda_down, "cache_xc_kernel_sf_mc", fake_cache)
+    monkeypatch.setattr(xsf_tda_down, "_as_cpu_mf", lambda mf: mf)
+    monkeypatch.setattr(xsf_tda_down, "_as_cpu_ctx", lambda mf, ctx: ctx)
+    monkeypatch.setattr(xsf_tda_down, "pbc_numint2c", SimpleNamespace(NumInt2C=lambda: SimpleNamespace()))
+    monkeypatch.setattr(xsf_tda_down, "numint2c", SimpleNamespace(NumInt2C=lambda: SimpleNamespace()))
+    monkeypatch.setattr(xsf_tda_down, "_is_pbc_mf", lambda mf: False)
+    monkeypatch.setattr(xsf_tda_down, "_is_gpu_mf", lambda mf: False)
+    monkeypatch.setattr(xsf_tda_down, "_system", lambda mf: None)
+    monkeypatch.setattr(xsf_tda_down, "_iter_block_data", lambda *args, **kwargs: [])
+    monkeypatch.setattr(xsf_tda_down, "_response_max_memory", lambda *args: 1000)
+    monkeypatch.setattr(xsf_tda_down, "_get_mo_fock", lambda *_args, **_kwargs: (np.zeros((2, 2)), np.zeros((2, 2))))
+    monkeypatch.setattr(xsf_tda_down, "contract", lambda *args, **kwargs: np.zeros((1, 1, 1, 1)))
+    monkeypatch.setattr(xsf_tda_down, "_pair_hessian_block_a2b", lambda *args: np.zeros((2, 2)))
+    monkeypatch.setattr(xsf_tda_down, "_convert_a2b_to_cv_co_ov_oo", lambda *args: np.zeros((2, 2)))
+    td = xsf_tda_down.XSF_TDA_down.__new__(xsf_tda_down.XSF_TDA_down)
+    td.nc, td.no, td.nv = 0, 1, 1
+    td.method = 1
+    td.collinear_samples = 24
+    td.mcol_grad_shift = 1e-9
+    td.mf = SimpleNamespace(_numint=SimpleNamespace(), grids=None, xc="LDA")
+    td.mfxctype = object()
+    td.hyb = 0.0
+    td.alpha = 0.0
+    td.omega = 0.0
+    td.xctype = "LDA"
+    td.ctx = SimpleNamespace(
+        nc=1, no=1, nocc_a=1, nocc_b=1, nvir_b=1,
+        orbo_a=np.zeros((1, 1)), orbv_b=np.zeros((1, 1)),
+        mo_coeff=np.zeros((2, 1, 1)), mo_occ=np.zeros((2, 1)),
+    )
+    td.get_Amat_MCOL(24)
+    assert calls == [1e-9]
+
+
+def test_gpu_molecular_mcol_rejects_grad_shift(monkeypatch):
+    import sys
+    from importlib import import_module
+    from XTDDFT.utils.hxc_part import (
+        _cache_xc_kernel_sf_mc_gpu_mol, _gen_response_sf_mc_gpu_mol,
+    )
+
+    mf = SimpleNamespace(
+        xc="blyp",
+        _numint=SimpleNamespace(_xc_type=lambda _xc: "GGA"),
+    )
+    with pytest.raises(NotImplementedError, match="GPU molecular MCOL"):
+        _cache_xc_kernel_sf_mc_gpu_mol(mf, None, None, 4, 1000, mcol_grad_shift=1e-9)
+    with pytest.raises(NotImplementedError, match="GPU molecular MCOL"):
+        _gen_response_sf_mc_gpu_mol(mf, None, None, 0, 4, 1000, mcol_grad_shift=1e-9)
+
+    dummy_uhf_sf = SimpleNamespace(mcfun_eval_xc_adapter_sf=lambda *args, **kwargs: None)
+    dummy_tdrks = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "gpu4pyscf", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules,
+        "gpu4pyscf.grad",
+        SimpleNamespace(tdrks=dummy_tdrks, tduks_sf=dummy_tdrks),
+    )
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.grad.tdrks", dummy_tdrks)
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.grad.tduks_sf", dummy_tdrks)
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.lib", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.lib.cupy_helper", SimpleNamespace(contract=None))
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.tdscf", SimpleNamespace(_uhf_resp_sf=dummy_uhf_sf))
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.tdscf._uhf_resp_sf", dummy_uhf_sf)
+
+    dummy_opt = SimpleNamespace(
+        _sorted_mol=SimpleNamespace(ao_loc_nr=lambda: np.array([0, 1]), nbas=1),
+        sort_orbitals=lambda arr, axis=None: arr,
+    )
+    for module_name in (
+        "gradient_roks_sfd", "gradient_roks_sfu", "gradient_uks_sfd", "gradient_uks_sfu",
+    ):
+        mod = import_module("XTDDFT.XTDDFT.grad." + module_name)
+        monkeypatch.setattr(mod, "is_gpu_mf", lambda _mf: True)
+        monkeypatch.setattr(mod, "array_module", lambda _mf: np)
+        coeffs = np.zeros((2, 1, 1))
+        occs = np.zeros((2, 1))
+        td_grad = SimpleNamespace(
+            mol=dummy_opt._sorted_mol,
+            base=SimpleNamespace(
+                _scf=SimpleNamespace(
+                    grids=None,
+                    mo_coeff=coeffs,
+                    mo_occ=occs,
+                    _numint=SimpleNamespace(
+                        _xc_type=lambda _xc: "GGA",
+                        _init_xcfuns=lambda _xc, spin=1: [],
+                        gdftopt=dummy_opt,
+                    ),
+                ),
+                mo_coeff=coeffs,
+                mo_occ=occs,
+                collinear_samples=4,
+                mcol_grad_shift=1e-9,
+            ),
+        )
+        with pytest.raises(NotImplementedError, match="GPU molecular MCOL"):
+            mod._contract_xc_kernel(td_grad, "blyp", np.zeros((1, 1)), with_vxc=False, with_kxc=False)

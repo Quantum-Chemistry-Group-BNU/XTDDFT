@@ -8,6 +8,7 @@ from ..utils.hxc_part import (
     cache_xc_kernel_sf_mc,
     gen_response_sf,
     gen_response_sf_mc,
+    normalize_mcol_grad_shift,
     AldA0,
 ) 
 from .base import (
@@ -103,7 +104,8 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
     def __init__(self, mf, method, davidson=True, davidson_backend="cpu",
                  davidson_method="davidson",
                  collinear_samples=20, df_cache=None,
-                 davidson_matvec_batch_size=None, *, davidson_verbose=True):
+                 davidson_matvec_batch_size=None, *, davidson_verbose=True,
+                 mcol_grad_shift=0.0):
         if method not in (0, 1, 2):
             raise ValueError("method must be 0 (ALDA0), 1 (multicollinear), or 2 (collinear)")
         davidson_backend = davidson_backend.lower()
@@ -116,6 +118,7 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
             or collinear_samples < 1
         ):
             raise ValueError("collinear_samples must be a positive integer for method=1")
+        mcol_grad_shift = normalize_mcol_grad_shift(mcol_grad_shift)
         super().__init__(mf, method, davidson=davidson, df_cache=df_cache,
                          davidson_verbose=davidson_verbose)
         logger.info("SF_TDA_up method=0 ALDA0, method=1 multicollinear, method=2 collinear")
@@ -127,6 +130,7 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
         self.davidson_matvec_batch_size = davidson_matvec_batch_size
         self.type_u = True
         self.collinear_samples = int(collinear_samples) if method == 1 else collinear_samples
+        self.mcol_grad_shift = mcol_grad_shift
 
     def _result_method_label(self):
         return {0: "ALDA0", 1: "MCOL", 2: "COL"}.get(self.method, f"method{self.method}")
@@ -238,6 +242,7 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
                         ni, mf, _system(mf), mf.grids, mf.xc,
                         ctx.mo_coeff, ctx.mo_occ, deriv=2, spin=1,
                         max_memory=max_memory,
+                        mcol_grad_shift=getattr(self, "mcol_grad_shift", 0.0),
                     )[2]
                     p0, p1 = 0, 0
                     if self.xctype == 'LDA':
@@ -329,7 +334,8 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
         if self.method == 1:
             vresp = gen_response_sf_mc(
                 self.mf,hermi=0,collinear_samples=self.collinear_samples,
-                ctx=self.ctx
+                ctx=self.ctx,
+                mcol_grad_shift=getattr(self, "mcol_grad_shift", 0.0),
             )
         else:
             vresp = gen_response_sf(

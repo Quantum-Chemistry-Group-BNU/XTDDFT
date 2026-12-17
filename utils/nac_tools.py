@@ -23,7 +23,8 @@ from ..XTDDFT.grad._backend import (
 from ..XTDDFT.grad.gradient_roks_sc import SC_gradient, _RO2U, _contract_xc_kernel
 from .hxc_part import (
     _alda0_rho_and_denom, _use_short_range_k, _xc_response_params,
-    alda0_kernel_and_density_derivative, cpu_tda_gga_eval_mat, gen_response_tda, mcfun_eval_xc_adapter_sf,
+    alda0_kernel_values, cpu_tda_gga_eval_mat, gen_response_tda,
+    mcfun_eval_xc_adapter_sf, normalize_mcol_grad_shift,
 )
 
 
@@ -575,16 +576,19 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
             if density_only:
                 rho_alda = np.zeros((2, 4, rho.shape[-1]), dtype=rho.dtype)
                 rho_alda[:, 0] = rho
-                magnetization = rho[0] - rho[1]
             else:
-                rho_alda, magnetization = _alda0_rho_and_denom(np, *rho, xctype)
-            vxc, fxc = ni.eval_xc_eff(mf.xc, rho_alda, deriv=2, xctype=xctype, spin=1)[1:3]
-            return alda0_kernel_and_density_derivative(vxc, fxc, magnetization)
+                rho_alda, _ = _alda0_rho_and_denom(np, *rho, xctype)
+            return alda0_kernel_values(
+                ni, mf.xc, rho_alda, xctype, with_kxc=True, array_api=np,
+            )
     else:
         ni_mc = numint2c.NumInt2C()
         ni_mc.collinear = "mcol"
         ni_mc.collinear_samples = td.collinear_samples
-        eval_mc = mcfun_eval_xc_adapter_sf(ni_mc, mf.xc, parallel=parallel)
+        shift = normalize_mcol_grad_shift(getattr(td, "mcol_grad_shift", 0.0))
+        eval_mc = mcfun_eval_xc_adapter_sf(
+            ni_mc, mf.xc, parallel=parallel, mcol_grad_shift=shift,
+        )
 
         def evaluate(rho):
             rho_tmz = np.stack((rho[0] + rho[1], rho[0] - rho[1]))

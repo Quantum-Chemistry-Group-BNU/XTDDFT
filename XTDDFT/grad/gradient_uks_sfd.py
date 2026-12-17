@@ -8,6 +8,7 @@ from pyscf.grad import tduks as tduks_grad
 # from pyscf.sftda.numint2c_sftd import mcfun_eval_xc_adapter_sf
 from ...utils.hxc_part import (
     alda0_weighted_potentials, cpu_tda_gga_eval_mat, mcfun_eval_xc_adapter_sf,
+    normalize_mcol_grad_shift,
 )
 
 from ...utils.backend import asnumpy
@@ -157,7 +158,12 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
         k1ao = None
 
     if td_grad.base.collinear_samples > 0:
+        shift = normalize_mcol_grad_shift(getattr(td_grad.base, "mcol_grad_shift", 0.0))
         if gpu:
+            if shift > 0.0 and xctype in ("GGA", "MGGA"):
+                raise NotImplementedError(
+                    "mcol_grad_shift is not implemented for GPU molecular MCOL"
+                )
             eval_xc_eff = gpu_mcfun_eval_xc_adapter_sf(
                 ni, xc_code, td_grad.base.collinear_samples
             )
@@ -165,7 +171,9 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
             nimc = numint2c.NumInt2C()
             nimc.collinear = 'mcol'
             nimc.collinear_samples = td_grad.base.collinear_samples
-            eval_xc_eff = mcfun_eval_xc_adapter_sf(nimc, xc_code, parallel=True)
+            eval_xc_eff = mcfun_eval_xc_adapter_sf(
+                nimc, xc_code, parallel=True, mcol_grad_shift=shift,
+            )
 
     if xctype == 'HF':
         return f1vo, f1oo, v1ao, k1ao
@@ -215,7 +223,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
         )
         if td_grad.base.collinear_samples > 0:
             rho_z = xp.asarray([rho[0] + rho[1], rho[0] - rho[1]])
-            key = (block, xc_code, xctype, deriv, td_grad.base.collinear_samples)
+            key = (block, xc_code, xctype, deriv, td_grad.base.collinear_samples, shift)
             fxc_sf, kxc_sf = reference_xc_derivatives(
                 cache, key, rho_z, lambda: eval_xc_eff(xc_code, rho_z, deriv, xctype=xctype)[2:4],
             )
@@ -648,6 +656,9 @@ class SFD_gradient(uhf_grad.Gradients):
             self.base.collinear_samples = -1
         else:
             raise NotImplementedError("Noncollinear kernel is not implemented")
+        self.base.mcol_grad_shift = normalize_mcol_grad_shift(
+            getattr(td, "mcol_grad_shift", 0.0)
+        )
         
     def grad_elec(self, atmlst=None):
         return grad_elec(self, atmlst=atmlst)

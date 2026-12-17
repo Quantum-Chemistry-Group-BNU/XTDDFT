@@ -610,3 +610,53 @@ def test_alda0_density_derivative_matches_finite_difference(xc, xctype):
     ) / (2 * step)
     np.testing.assert_allclose(df_alpha, df_alpha_fd, rtol=1e-6, atol=1e-7)
     np.testing.assert_allclose(df_beta, df_beta_fd, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("xc,xctype", [("lda,vwn", "LDA"), ("blyp", "GGA"), ("tpss", "MGGA")])
+def test_alda0_small_spin_limit_matches_finite_difference(xc, xctype):
+    """ALDA0 small-spin quadrature must stay finite at m = 0 and match FD derivatives."""
+    from types import SimpleNamespace
+    from pyscf.dft import numint
+    from XTDDFT.utils.hxc_part import (
+        AldA0, _alda0_rho_and_denom, alda0_kernel_values,
+    )
+
+    ni = numint.NumInt()
+    total = np.array([0.0, 0.3, 1e-7, 0.25, 1.4])
+    spin = np.array([0.0, 0.0, 1e-11, -1e-6, 1e-3])
+    rho_alpha = 0.5 * (total + spin)
+    rho_beta = 0.5 * (total - spin)
+
+    def pack(alpha, beta):
+        if xctype == "LDA":
+            return np.stack((alpha, beta))
+        ncomp = 4 if xctype == "GGA" else 5
+        arr = np.zeros((2, ncomp, alpha.size))
+        arr[0, 0] = alpha
+        arr[1, 0] = beta
+        return arr
+
+    rho_alda, _ = _alda0_rho_and_denom(np, *pack(rho_alpha, rho_beta), xctype)
+    kernel, df_alpha, df_beta = alda0_kernel_values(
+        ni, xc, rho_alda, xctype, with_kxc=True, array_api=np,
+    )
+    assert np.all(np.isfinite(kernel))
+    assert np.all(np.isfinite(df_alpha))
+    assert np.all(np.isfinite(df_beta))
+
+    bare = AldA0(ni, SimpleNamespace(xc=xc), rho_alda, np.ones_like(total), xctype)
+    np.testing.assert_allclose(kernel, bare, rtol=0, atol=1e-12)
+
+    fxc_zero = ni.eval_xc_eff(xc, rho_alda, deriv=2, xctype=xctype, spin=1)[2]
+    assert kernel[0] == 0.0
+    np.testing.assert_allclose(
+        kernel[1], fxc_zero[0, 0, 0, 0, 1] - fxc_zero[0, 0, 1, 0, 1], rtol=1e-12, atol=1e-12,
+    )
+
+    step = 1e-6 * total[1:]
+    k_ap = alda0_kernel_values(ni, xc, pack(rho_alpha[1:] + step, rho_beta[1:]), xctype)[0]
+    k_am = alda0_kernel_values(ni, xc, pack(rho_alpha[1:] - step, rho_beta[1:]), xctype)[0]
+    k_bp = alda0_kernel_values(ni, xc, pack(rho_alpha[1:], rho_beta[1:] + step), xctype)[0]
+    k_bm = alda0_kernel_values(ni, xc, pack(rho_alpha[1:], rho_beta[1:] - step), xctype)[0]
+    np.testing.assert_allclose(df_alpha[1:], (k_ap - k_am) / (2 * step), rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(df_beta[1:], (k_bp - k_bm) / (2 * step), rtol=1e-6, atol=1e-7)

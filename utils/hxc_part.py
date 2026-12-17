@@ -1,5 +1,6 @@
 import numpy as np
 import functools
+import itertools
 import os
 import sys
 import threading
@@ -71,21 +72,108 @@ def _alda0_rho_and_denom(array_api, rho_a, rho_b, xctype):
     return array_api.stack([rha, rhb]), rho_a[0] - rho_b[0]
 
 
-def AldA0(ni, mf, rho, weight, xctype, omega=None):
-    vxc = ni.eval_xc_eff(mf.xc, rho, deriv=1, omega=omega, xctype=xctype)[1]
-    vxc_a = vxc[0, 0] * weight
-    vxc_b = vxc[1, 0] * weight
+_ALDA0_GL_NODES, _ALDA0_GL_WEIGHTS = (
+    lambda x, w: (
+        tuple(float(v) for v in (0.5 * (x + 1.0))),
+        tuple(float(v) for v in (0.5 * w)),
+    )
+)(*np.polynomial.legendre.leggauss(4))
+
+
+def alda0_kernel_values(ni, xc_code, rho, xctype, *, omega=None, with_kxc=False,
+                        array_api=np):
+    """Evaluate the ALDA0 kernel and optional density derivatives.
+
+    For small spin polarization ``m = rho_alpha - rho_beta``, direct evaluation
+    of ``(vxc_alpha - vxc_beta) / m`` suffers cancellation and divides by zero
+    at ``m = 0``. On that regime we evaluate the exact fundamental-theorem
+    integral ``integral_0^1 du(n, t*m)/d(t*m) dt`` at fixed ``n = rho_alpha +
+    rho_beta`` using 4-point Gauss-Legendre quadrature and differentiate the
+    same quadrature formula for ``df_alpha`` and ``df_beta``.
+    """
+    rho_a = rho[0] if xctype == "LDA" else rho[0, 0]
+    rho_b = rho[1] if xctype == "LDA" else rho[1, 0]
+    total = rho_a + rho_b
+    denom = rho_a - rho_b
+    omega_kw = {"omega": omega} if omega is not None else {}
+
+    small = array_api.abs(denom) <= array_api.maximum(1e-2 * array_api.abs(total), 1e-15)
+    if not bool(array_api.any(small)):
+        deriv = 2 if with_kxc else 1
+        ev = ni.eval_xc_eff(xc_code, rho, deriv=deriv, xctype=xctype, spin=1, **omega_kw)
+        return alda0_kernel_and_density_derivative(ev[1], ev[2] if with_kxc else None, denom)
+
+    kernel = array_api.zeros_like(denom)
+    df_alpha = array_api.zeros_like(denom) if with_kxc else None
+    df_beta = array_api.zeros_like(denom) if with_kxc else None
+
+    polarized = ~small
+    if bool(array_api.any(polarized)):
+        rho_pol = rho[:, polarized] if xctype == "LDA" else rho[:, :, polarized]
+        deriv = 2 if with_kxc else 1
+        ev_pol = ni.eval_xc_eff(
+            xc_code, rho_pol, deriv=deriv, xctype=xctype, spin=1, **omega_kw,
+        )
+        k_pol, dfa_pol, dfb_pol = alda0_kernel_and_density_derivative(
+            ev_pol[1], ev_pol[2] if with_kxc else None, denom[polarized],
+        )
+        kernel[polarized] = array_api.asarray(k_pol)
+        if with_kxc:
+            df_alpha[polarized] = array_api.asarray(dfa_pol)
+            df_beta[polarized] = array_api.asarray(dfb_pol)
+
+    n_small = total[small]
+    m_small = denom[small]
+    ns = int(n_small.shape[0])
+    nq = len(_ALDA0_GL_NODES)
+    ra_q = array_api.concatenate([0.5 * (n_small + t * m_small) for t in _ALDA0_GL_NODES])
+    rb_q = array_api.concatenate([0.5 * (n_small - t * m_small) for t in _ALDA0_GL_NODES])
     if xctype == "LDA":
-        denom = np.asarray(rho[0]) - np.asarray(rho[1])
+        rho_quad = array_api.stack((ra_q, rb_q))
     else:
-        denom = np.asarray(rho[0][0]) - np.asarray(rho[1][0])
-    # Do not shift the signed spin density: m + eps creates a pole at m = -eps.
-    # TODO: For small m = rho_alpha - rho_beta, evaluate the LDA quotient using
-    # integral_0^1 du(n, t*m)/d(t*m) dt at fixed n = rho_alpha + rho_beta,
-    # with u = vxc_alpha - vxc_beta. Differentiate the same expression for
-    # the density derivatives and use it in the CPU and GPU response paths.
-    # The direct quotient here still has no special handling at m = 0.
-    return (vxc_a - vxc_b) / denom
+        rho_quad = array_api.zeros((2, int(rho.shape[1]), nq * ns), dtype=rho.dtype)
+        rho_quad[0, 0] = ra_q
+        rho_quad[1, 0] = rb_q
+
+    ev_q = ni.eval_xc_eff(
+        xc_code, rho_quad, deriv=3 if with_kxc else 2, xctype=xctype, spin=1, **omega_kw,
+    )
+    fxc_q = array_api.asarray(ev_q[2])
+    g_q = 0.5 * (
+        fxc_q[0, 0, 0, 0] - fxc_q[0, 0, 1, 0] - fxc_q[1, 0, 0, 0] + fxc_q[1, 0, 1, 0]
+    ).reshape(nq, ns)
+    weights = array_api.asarray(_ALDA0_GL_WEIGHTS, dtype=g_q.dtype)[:, None]
+    kernel[small] = (weights * g_q).sum(axis=0)
+    if with_kxc:
+        kxc_q = array_api.asarray(ev_q[3])
+        dga_q = 0.5 * (
+            kxc_q[0, 0, 0, 0, 0, 0]
+            - kxc_q[0, 0, 1, 0, 0, 0]
+            - kxc_q[1, 0, 0, 0, 0, 0]
+            + kxc_q[1, 0, 1, 0, 0, 0]
+        ).reshape(nq, ns)
+        dgb_q = 0.5 * (
+            kxc_q[0, 0, 0, 0, 1, 0]
+            - kxc_q[0, 0, 1, 0, 1, 0]
+            - kxc_q[1, 0, 0, 0, 1, 0]
+            + kxc_q[1, 0, 1, 0, 1, 0]
+        ).reshape(nq, ns)
+        nodes = array_api.asarray(_ALDA0_GL_NODES, dtype=g_q.dtype)[:, None]
+        df_alpha[small] = (
+            weights * (0.5 * (1.0 + nodes) * dga_q + 0.5 * (1.0 - nodes) * dgb_q)
+        ).sum(axis=0)
+        df_beta[small] = (
+            weights * (0.5 * (1.0 - nodes) * dga_q + 0.5 * (1.0 + nodes) * dgb_q)
+        ).sum(axis=0)
+    return kernel, df_alpha, df_beta
+
+
+def AldA0(ni, mf, rho, weight, xctype, omega=None):
+    rho_arr = np.stack(rho) if not isinstance(rho, np.ndarray) else np.asarray(rho)
+    kernel = alda0_kernel_values(
+        ni, mf.xc, rho_arr, xctype, omega=omega, with_kxc=False, array_api=np,
+    )[0]
+    return kernel * weight
 
 
 def alda0_kernel_and_density_derivative(vxc, fxc, denom):
@@ -133,11 +221,9 @@ def alda0_weighted_potentials(ni, xc_code, rho, rho1, weight, xctype,
     Gradient and kinetic-energy components stay zero: ALDA0 evaluates the
     functional on the density and contracts only that component.
     """
-    rho_alda, denom = _alda0_rho_and_denom(array_api, rho[0], rho[1], xctype)
-    deriv = 2 if with_kxc else 1
-    evfk = ni.eval_xc_eff(xc_code, rho_alda, deriv=deriv, xctype=xctype, spin=1)
-    kernel, df_alpha, df_beta = alda0_kernel_and_density_derivative(
-        evfk[1], evfk[2] if with_kxc else None, denom,
+    rho_alda, _ = _alda0_rho_and_denom(array_api, rho[0], rho[1], xctype)
+    kernel, df_alpha, df_beta = alda0_kernel_values(
+        ni, xc_code, rho_alda, xctype, with_kxc=with_kxc, array_api=array_api,
     )
     kernel = array_api.asarray(kernel)
     transition = rho1 if density_only or xctype == "LDA" else rho1[0]
@@ -156,8 +242,71 @@ def alda0_weighted_potentials(ni, xc_code, rho, rho1, weight, xctype,
     )
     return wv, array_api.stack((wv_alpha, wv_beta))
 
-def __mcfun_fn_eval_xc(ni, xc_code, xctype, rho, deriv):
-    evfk = ni.eval_xc_eff(xc_code, rho, deriv=deriv, xctype=xctype)
+def normalize_mcol_grad_shift(mcol_grad_shift=0.0):
+    if isinstance(mcol_grad_shift, bool) or not isinstance(mcol_grad_shift, (int, float, np.number)):
+        raise ValueError("mcol_grad_shift must be a finite non-negative float")
+    shift = float(mcol_grad_shift)
+    if not np.isfinite(shift) or shift < 0.0:
+        raise ValueError("mcol_grad_shift must be a finite non-negative float")
+    return shift
+
+
+@functools.lru_cache(maxsize=16)
+def _mcol_pure_indices(xctype, max_order):
+    _, xlen = xc_deriv._XC_NVAR[xctype, 1]
+    non_sigma = {0, 1} if xctype == "GGA" else {0, 1, 5, 6}
+    idx = [0]
+    offset = 1
+    for order in range(1, max_order + 1):
+        combos = list(itertools.combinations_with_replacement(range(xlen), order))
+        for k, comb in enumerate(combos):
+            if set(comb).issubset(non_sigma):
+                idx.append(offset + k)
+        offset += len(combos)
+    return np.asarray(idx, dtype=int)
+
+
+def __mcfun_fn_eval_xc(ni, xc_code, xctype, rho, deriv, mcol_grad_shift=0.0):
+    if mcol_grad_shift == 0.0 or xctype not in ("GGA", "MGGA"):
+        evfk = ni.eval_xc_eff(xc_code, rho, deriv=deriv, xctype=xctype)
+        for order in range(1, deriv + 1):
+            if evfk[order] is not None:
+                evfk[order] = xc_deriv.ud2ts(evfk[order])
+        return evfk
+
+    eta = normalize_mcol_grad_shift(mcol_grad_shift)
+    d = eta * eta
+    n, s = rho
+    r = np.stack(((n + s) * 0.5, (n - s) * 0.5))
+    if xctype == "MGGA" and r.shape[1] == 6:
+        r = np.asarray(r[:, [0, 1, 2, 3, 5], :], order="C")
+    u, v = r[:, 1:4]
+    ua = (u * u).sum(axis=0)
+    ub = (v * v).sum(axis=0)
+    c = (u * v).sum(axis=0)
+    cross = np.cross(u, v, axis=0)
+    cross_sq = (cross * cross).sum(axis=0)
+    x = np.zeros_like(r)
+    x[:, 0] = r[:, 0]
+    if xctype == "MGGA":
+        x[:, 4] = r[:, 4]
+    x[0, 1] = np.sqrt(ua + d)
+    x[1, 1] = c / x[0, 1]
+    x[1, 2] = np.sqrt(np.maximum(0.0, cross_sq + d * (ua + ub + d)) / (ua + d))
+    omega = getattr(ni, "omega", None)
+    out = ni.libxc.eval_xc1(xc_code, x, 1, deriv, omega)
+    idx = _mcol_pure_indices(xctype, deriv)
+    x[:, 1:4] = 0.0
+    zero = ni.libxc.eval_xc1(xc_code, x, 1, deriv, omega)[idx]
+    x[0, 1] = eta
+    x[1, 2] = eta
+    base = ni.libxc.eval_xc1(xc_code, x, 1, deriv, omega)[idx]
+    out[idx] = (out[idx] - base) + zero
+    evfk = [out[0]]
+    for order in range(1, deriv + 1):
+        evfk.append(xc_deriv.transform_xc(r, out, xctype, 1, order))
+    if deriv < 3:
+        evfk.extend([None] * (3 - deriv))
     for order in range(1, deriv + 1):
         if evfk[order] is not None:
             evfk[order] = xc_deriv.ud2ts(evfk[order])
@@ -177,7 +326,8 @@ def _mcol_xc_workers():
     return min(available, 8) if all(os.environ.get(v) == "1" for v in blas) else 1
 
 
-def mcfun_eval_xc_adapter_sf(ni, xc_code, *, parallel=False):
+def mcfun_eval_xc_adapter_sf(ni, xc_code, *, parallel=False, mcol_grad_shift=0.0):
+    shift = normalize_mcol_grad_shift(mcol_grad_shift)
     try:
         import mcfun
     except ImportError:
@@ -187,7 +337,9 @@ def mcfun_eval_xc_adapter_sf(ni, xc_code, *, parallel=False):
         )
 
     xctype = ni._xc_type(xc_code)
-    fn_eval_xc = functools.partial(__mcfun_fn_eval_xc, ni, xc_code, xctype)
+    fn_eval_xc = functools.partial(
+        __mcfun_fn_eval_xc, ni, xc_code, xctype, mcol_grad_shift=shift,
+    )
     workers = _mcol_xc_workers() if parallel else 1
     worker_state = threading.local() if workers > 1 else None
 
@@ -343,9 +495,10 @@ def cache_xc_kernel_sf(mf, mo_coeff, mo_occ, spin=1,max_memory=2000): # for ALDA
     return fxc_abs
 
 def cache_xc_kernel_sf_mc(self, mf, mol, grids, xc_code, mo_coeff, mo_occ, deriv=2,
-                           spin=1, max_memory=2000, *, parallel=False):
+                           spin=1, max_memory=2000, *, parallel=False, mcol_grad_shift=0.0):
     '''Compute the fxc_sf, which can be used in SF-TDDFT/TDA
     '''
+    mcol_grad_shift = normalize_mcol_grad_shift(mcol_grad_shift)
     MGGA_DENSITY_LAPL = False
     xctype = self._xc_type(xc_code)
     ao_deriv = _xc_ao_deriv(xctype, MGGA_DENSITY_LAPL)
@@ -367,7 +520,9 @@ def cache_xc_kernel_sf_mc(self, mf, mol, grids, xc_code, mo_coeff, mo_occ, deriv
         rhob.append(ni_eval.eval_rho2(mol, ao, mo_coeff[1], mo_occ[1], mask, xctype, with_lapl))
     alpha, beta = np.hstack(rhoa), np.hstack(rhob)
     rho_tmz = np.stack((alpha + beta, alpha - beta))
-    eval_xc = mcfun_eval_xc_adapter_sf(self, xc_code, parallel=parallel)
+    eval_xc = mcfun_eval_xc_adapter_sf(
+        self, xc_code, parallel=parallel, mcol_grad_shift=mcol_grad_shift,
+    )
     fxc_sf = eval_xc(xc_code, rho_tmz, deriv=2, xctype=xctype)
     return fxc_sf
 
@@ -436,23 +591,29 @@ def _cache_xc_kernel_sf_gpu_mol(mf, mo_coeff, mo_occ, max_memory=2000):
 
     rho_a = cp.hstack(rhoa)
     rho_b = cp.hstack(rhob)
-    rho, denom = _alda0_rho_and_denom(cp, rho_a, rho_b, xctype)
-    vxc = ni.eval_xc_eff(mf.xc, rho, deriv=1, xctype=xctype, spin=1)[1]
+    rho, _ = _alda0_rho_and_denom(cp, rho_a, rho_b, xctype)
+    kernel = alda0_kernel_values(
+        ni, mf.xc, rho, xctype, with_kxc=False, array_api=cp,
+    )[0]
     # Half of the response kernel. The nr_rks_fxc fallback multiplies by 2,
     # which is the same factor gpu4pyscf applies to its multicollinear kernel.
-    fxc_ab = (vxc[0, 0] - vxc[1, 0]) / (2.0 * denom)
+    fxc_ab = 0.5 * kernel
     ngrids = int(cp.asarray(mf.grids.weights).size) if mf.grids.weights is not None else None
     return embed_alda0_rks_kernel(fxc_ab, xctype, ngrids)
 
-def _cache_xc_kernel_sf_mc_gpu_mol(mf, mo_coeff, mo_occ, collinear_samples, max_memory=2000):
+def _cache_xc_kernel_sf_mc_gpu_mol(mf, mo_coeff, mo_occ, collinear_samples, max_memory=2000,
+                                   mcol_grad_shift=0.0):
+    shift = normalize_mcol_grad_shift(mcol_grad_shift)
+    ni = mf._numint
+    xctype = ni._xc_type(mf.xc) if hasattr(mf, "xc") else "HF"
+    if shift > 0.0 and xctype in ("GGA", "MGGA"):
+        raise NotImplementedError("mcol_grad_shift is not implemented for GPU molecular MCOL")
     del max_memory
     cp = require_cupy()
     from gpu4pyscf.dft.numint import eval_rho2
     from gpu4pyscf.tdscf._uhf_resp_sf import mcfun_eval_xc_adapter_sf
 
-    ni = mf._numint
     mol = mf.mol
-    xctype = ni._xc_type(mf.xc)
     ao_deriv = _xc_ao_deriv(xctype)
 
     mo_coeff = cp.asarray(mo_coeff)
@@ -495,12 +656,16 @@ def _cache_xc_kernel_sf_gpu_pbc(mf, mo_coeff, mo_occ, max_memory=2000):
     for block in _iter_ao_blocks(mf, ni, ao_deriv):
         rho_a = ni.eval_rho(mf.cell, block.ao_ks, dm[0][None], xctype=xctype, hermi=0)
         rho_b = ni.eval_rho(mf.cell, block.ao_ks, dm[1][None], xctype=xctype, hermi=0)
-        rho, denom = _alda0_rho_and_denom(cp, rho_a, rho_b, xctype)
-        vxc = ni.eval_xc_eff(mf.xc, rho, deriv=1, xctype=xctype)[1]
-        fxc_abs.append((vxc[0, 0] - vxc[1, 0]) * block.weight / denom)
+        rho, _ = _alda0_rho_and_denom(cp, rho_a, rho_b, xctype)
+        kernel = alda0_kernel_values(
+            ni, mf.xc, rho, xctype, with_kxc=False, array_api=cp,
+        )[0]
+        fxc_abs.append(kernel * block.weight)
     return cp.hstack(fxc_abs) if fxc_abs else cp.asarray([])
 
-def _cache_xc_kernel_sf_mc_gpu_pbc(mf, mo_coeff, mo_occ, collinear_samples, max_memory=2000):
+def _cache_xc_kernel_sf_mc_gpu_pbc(mf, mo_coeff, mo_occ, collinear_samples, max_memory=2000,
+                                   mcol_grad_shift=0.0):
+    shift = normalize_mcol_grad_shift(mcol_grad_shift)
     del max_memory
     cp = require_cupy()
     _ensure_gamma_df(mf)
@@ -529,7 +694,9 @@ def _cache_xc_kernel_sf_mc_gpu_pbc(mf, mo_coeff, mo_occ, collinear_samples, max_
 
     alpha, beta = np.hstack(rhoa), np.hstack(rhob)
     rho_z = np.stack((alpha + beta, alpha - beta))
-    eval_xc = mcfun_eval_xc_adapter_sf(ni_mc, mf.xc)
+    eval_xc = mcfun_eval_xc_adapter_sf(
+        ni_mc, mf.xc, mcol_grad_shift=shift,
+    )
     return eval_xc(mf.xc, rho_z, deriv=2, xctype=xctype)[2]
 
 def _nr_uks_fxc_sf_tda_cpu_common(ni, mf, grids, xc_code, dms, hermi=0,
@@ -868,14 +1035,20 @@ def gen_response_tda(mf, mo_coeff=None, mo_occ=None, hermi=0,
         return -_get_k(mf, dm1, hermi=hermi)
     return vind
 
-def _gen_response_sf_mc_gpu_mol(mf, mo_coeff, mo_occ, hermi=0, collinear_samples=60, max_memory=None):
+def _gen_response_sf_mc_gpu_mol(mf, mo_coeff, mo_occ, hermi=0, collinear_samples=60, max_memory=None,
+                               mcol_grad_shift=0.0):
+    shift = normalize_mcol_grad_shift(mcol_grad_shift)
+    ni = mf._numint
+    xctype = ni._xc_type(mf.xc) if hasattr(mf, "xc") else "HF"
+    if shift > 0.0 and xctype in ("GGA", "MGGA"):
+        raise NotImplementedError("mcol_grad_shift is not implemented for GPU molecular MCOL")
     from gpu4pyscf.tdscf import _uhf_resp_sf
 
-    ni = mf._numint
     max_memory = _response_max_memory(mf, max_memory)
     xctype, hybrid, omega, alpha, hyb = _xc_response_params(mf, ni)
     fxc = None if xctype == "HF" else _cache_xc_kernel_sf_mc_gpu_mol(
-        mf, mo_coeff, mo_occ, collinear_samples, max_memory
+        mf, mo_coeff, mo_occ, collinear_samples, max_memory,
+        mcol_grad_shift=shift,
     )
 
     # TODO(WHB): Unified version
@@ -958,7 +1131,9 @@ def _nr_uks_fxc_sf_tda_mc_gpu_pbc(ni, mf, dm1, hermi=0, fxc=None):
     )
 
 
-def _gen_response_sf_mc_gpu_pbc(mf, mo_coeff, mo_occ, hermi=0, collinear_samples=60, max_memory=None):
+def _gen_response_sf_mc_gpu_pbc(mf, mo_coeff, mo_occ, hermi=0, collinear_samples=60, max_memory=None,
+                               mcol_grad_shift=0.0):
+    shift = normalize_mcol_grad_shift(mcol_grad_shift)
     _ensure_gamma_df(mf)
 
     ni = mf._numint
@@ -966,7 +1141,8 @@ def _gen_response_sf_mc_gpu_pbc(mf, mo_coeff, mo_occ, hermi=0, collinear_samples
     xctype, hybrid, omega, alpha, hyb = _xc_response_params(mf, ni)
     if xctype != "HF":
         fxc = _cache_xc_kernel_sf_mc_gpu_pbc(
-            mf, mo_coeff, mo_occ, collinear_samples, max_memory
+            mf, mo_coeff, mo_occ, collinear_samples, max_memory,
+            mcol_grad_shift=shift,
         )
     else:
         fxc = None
@@ -1034,7 +1210,8 @@ def _gen_response_sf_gpu(mf, mo_coeff, mo_occ, hermi=0, max_memory=None,
 
 # code from pyscf-forge to construct multicollinear functional
 def gen_response_sf_mc(mf, mo_coeff=None, mo_occ=None, hermi=0,
-                       collinear_samples=60, max_memory=None, ctx=None, *, parallel=False):
+                       collinear_samples=60, max_memory=None, ctx=None, *, parallel=False,
+                       mcol_grad_shift=0.0):
     '''Generate a function to compute the product of Spin Flip UKS response function
     and UKS density matrices.
     '''
@@ -1042,15 +1219,18 @@ def gen_response_sf_mc(mf, mo_coeff=None, mo_occ=None, hermi=0,
         mo_coeff, mo_occ = ctx.mo_coeff, ctx.mo_occ
     elif mo_coeff is None or mo_occ is None:
         _, mo_occ, mo_coeff = mf_info(mf)
+    shift = normalize_mcol_grad_shift(mcol_grad_shift)
     if _is_gpu_mf(mf):
         if _is_pbc_mf(mf):
             return _gen_response_sf_mc_gpu_pbc(
                 mf, mo_coeff, mo_occ, hermi=hermi,
                 collinear_samples=collinear_samples, max_memory=max_memory,
+                mcol_grad_shift=shift,
             )
         return _gen_response_sf_mc_gpu_mol(
             mf, mo_coeff, mo_occ, hermi=hermi,
             collinear_samples=collinear_samples, max_memory=max_memory,
+            mcol_grad_shift=shift,
         )
     #assert isinstance(mf, (uhf.UHF))
     #if mo_coeff is None: mo_coeff = mf.mo_coeff
@@ -1072,6 +1252,7 @@ def gen_response_sf_mc(mf, mo_coeff=None, mo_occ=None, hermi=0,
 
     fxc = cache_xc_kernel_sf_mc(
         ni, mf, _system(mf), mf.grids, mf.xc, mo_coeff, mo_occ, spin=1, parallel=parallel,
+        mcol_grad_shift=shift,
     )[2]
     #print('fxs')
     #print(fxc)
