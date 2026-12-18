@@ -162,15 +162,21 @@ def inv12(s):
     return reduce(np.dot,(v,np.diag(1/np.sqrt(e)),v.T))
 
 def sfx2c1e(t, v, w, s, c):
-    '''
-    Generate hso1e
-    here
-        t: T kinetic energy term
-        v: V Nuclear attraction term
-        w: Wsf p·Vne·p
-        s: S Overlap (Metric)
-        c: speed of light
-    '''
+    """Build spin-free X2C decoupling ``X``, renormalization ``R``, and 1e Hamiltonian ``h1e``.
+
+    Parameters
+    ----------
+    t : numpy.ndarray
+        Kinetic energy integral matrix ``T``.
+    v : numpy.ndarray
+        Nuclear attraction integral matrix ``V``.
+    w : numpy.ndarray
+        Spin-free relativistic ``p . V_ne . p`` integral matrix.
+    s : numpy.ndarray
+        Overlap metric ``S``.
+    c : float
+        Speed of light in atomic units.
+    """
     nao = s.shape[0]
     n2 = nao * 2
     # costruct h and m
@@ -197,29 +203,14 @@ def sfx2c1e(t, v, w, s, c):
     return x,rp,h1e
 
 def get_p(dm,x,rp):
-    '''
-    Generate spin-averaged dm P
-    ref.(50):
-        PLL = R+0@P@(R+0)^dagger
-        PLS = PLL@X0^dagger
-        PSS = X0@PLL@X0^dagger
-    here
-        dm: P
-        x: X0
-        rp: R+0
-    '''
+    """Build picture-change transformed spin-averaged density blocks ``(pLL, pLS, pSS)``."""
     pLL = rp.dot(dm.dot(rp.T))
     pLS = pLL.dot(x.T)
     pSS = x.dot(pLL.dot(x.T))
     return pLL,pLS,pSS
 
 def get_wso(mol):
-    '''
-    Generate Wso
-    ref.(43)
-        Wso = sigma_l w^l
-        w^l = varepslion(lmn) <mu_m|Vne|nu_n>
-    '''
+    """Compute one-electron spin-orbit potential integrals ``Wso`` in the AO basis."""
     nb = mol.nao_nr()
     wso = np.zeros((3,nb,nb))
     for iatom in range(mol.natm):
@@ -231,14 +222,7 @@ def get_wso(mol):
     return wso
 
 def get_kint(mol,debug=0):
-    r'''
-    Generate two-electron integrals K(l)mu,nu;kappa,lambda
-    where mu, nu, kappa, lambda index orbitals
-    ref.(49)
-        K(l)mu,nu;lappa,lambda = varepsilon(lmn)(mu_m,nu|kappa_n,lambda)
-        mu_m = \partial_m mu
-    where (mu_m,nu|kappa_n,lambda) come from `int2e_ip1ip2_sph` libcint
-    '''
+    r"""Build full two-electron spin-orbit integral tensor ``K(l)_{mu,nu;kappa,lambda}`` from ``int2e_ip1ip2_sph``."""
     nb = mol.nao_nr()
     npair = nb*nb # number of excitations
     nq = npair*npair # two single excitation
@@ -254,15 +238,7 @@ def get_kint(mol,debug=0):
     return kint
 
 def get_hso1e(wso,x,rp):
-    '''
-    Generate hso1e
-    ref.(41)
-        hso1e = a4 * (R+0)^dagger @ X0^dagger @ Wso @ X0 @ R+0
-    here
-        wso: Wso = ref.(43)
-        x: X0
-        rp: R+0
-    '''
+    """Transform the one-electron spin-orbit operator ``wso`` into the sf-X2C picture."""
     nb = x.shape[0]
     hso1e = np.zeros((3,nb,nb))
     for ic in range(3):
@@ -270,16 +246,7 @@ def get_hso1e(wso,x,rp):
     return hso1e
 
 def get_fso2e(kint,x,rp,pLL,pLS,pSS):
-    '''
-    Generate fso2e (cost memory step)
-    ref.(42)
-        fso2e = a4*(R+0)^dagger [GsoLL + GsoLS + X0^dagger@GsoSL + X0^dagger@GsoSS@X0] R+0
-    here
-        kint: K(l)mu,nu,kappa,lambda
-        x: X0
-        rp: R+0
-        pLL, pLS, pSS: spin-averaged density matrices
-    '''
+    """Contract full two-electron spin-orbit integrals ``kint`` with spin-averaged density blocks."""
     nb = x.shape[0]
     fso2e = np.zeros((3,nb,nb))
     for ic in range(3):
@@ -739,28 +706,38 @@ def get_soDKH1_somf(myhf,
                     backend="auto",
                     debug=False
     ):
-    '''
-    Generate Hso
-    here
-        myhf: scf
-        mol: mole
-        c: speed of light
-        iop: x2c or bp
-        include_mf2e: include fso2e or not
-        mf2e_impl: implementation of the SOMF 2e contraction
-            auto   : choose full, else block-par, else direct
-            full   : build the full K tensor explicitly (original implementation)
-            direct : direct shell-block contraction with lower peak memory
-            direct-par : parallel exact direct shell-block contraction
-            block-par : parallel exact semi-direct shell-block contraction
-        nproc: number of worker processes for parallel modes
-        use_1c: one-center approximation for the SOMF 2e term
-        backend: 'auto'/'cpu'/'gpu'; GPU uses the serial direct fso2e with
-                 CuPy contractions (multiprocessing impls are CPU-only)
-        debug: print extra matrix info
-    return
-        Vso in ao basis
-    '''
+    """Construct the effective one-electron spin-orbit matrix ``Vso`` (sf-X2C or BP + SOMF) in the AO basis.
+
+    Parameters
+    ----------
+    myhf : pyscf.scf.hf.SCF
+        Converged molecular SCF object (recommended with ``scf.sfx2c``).
+    mol : pyscf.gto.Mole
+        PySCF molecule object.
+    c : float
+        Speed of light in atomic units.
+    iop : {'x2c', 'bp'}, default='x2c'
+        Relativistic spin-orbit flavor (spin-free X2C or Breit-Pauli).
+    include_mf2e : bool, default=True
+        Include two-electron spin-orbit mean-field (SOMF) terms.
+    mf2e_impl : {'auto', 'full', 'direct', 'direct-par', 'block-par'}, default='auto'
+        Two-electron SOMF contraction strategy.
+    nproc : int, default=1
+        Number of worker processes for parallel CPU SOMF modes.
+    use_1c : bool, default=True
+        Use the one-center approximation for two-electron SOMF integrals.
+    backend : {'auto', 'cpu', 'gpu'}, default='auto'
+        Execution backend for contractions. ``'gpu'`` forces the serial direct
+        two-electron contraction using CuPy arrays.
+    debug : bool, default=False
+        Log extra diagnostic norms.
+
+    Returns
+    -------
+    ndarray
+        Effective spin-orbit operator ``Vso`` of shape ``(3, nao, nao)`` in the
+        AO basis (NumPy array on CPU, CuPy array when ``backend='gpu'``).
+    """
     logger.info(f"Begin to generate Vso")
     time0 = time.time()
     mode = resolve_backend(backend)

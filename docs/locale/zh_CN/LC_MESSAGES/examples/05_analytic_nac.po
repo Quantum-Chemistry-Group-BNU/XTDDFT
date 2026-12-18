@@ -1,0 +1,44 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/examples/05_analytic_nac.ipynb:10002
+msgid "Example 05: Native Analytic & Finite-Difference Non-Adiabatic Couplings"
+msgstr "示例 05：原生解析与有限差分非绝热耦合"
+
+#: ../../source/examples/05_analytic_nac.ipynb:10004
+#, python-brace-format
+msgid ""
+"This tutorial computes molecular CPU derivative couplings $\\mathbf{d}_{IJ}$ (in "
+"$\\mathrm{bohr}^{-1}$) on triplet $\\mathrm{CH_2}$ for two routes:"
+msgstr "本教程在三重态 $\\mathrm{CH_2}$ 上通过两种路线计算分子 CPU 导数耦合 $\\mathbf{d}_{IJ}$（单位：$\\mathrm{bohr}^{-1}$）："
+
+#: ../../source/examples/05_analytic_nac.ipynb:10006
+msgid ""
+"**ROKS `XTDA`**: Native fixed-grid analytic NAC (`nac_roks_sc.AnalyticNAC`) compared with central"
+" finite differences (`td.nac_method(...)`, which rebuilds quadrature grids at displaced "
+"geometries) up to an overall wavefunction sign (phase-aligned difference) for both ground-to-"
+"excited `(0, 1)` and excited-to-excited `(2, 3)` pairs."
+msgstr ""
+"**ROKS `XTDA`**：将原生固定格点解析 "
+"NAC（`nac_roks_sc.AnalyticNAC`）与中心有限差分法（`td.nac_method(...)`，其会在位移构型处重新构建数值积分格点）在相差一个整体波函数符号（相位对齐后的差值）的意义下进行对比，涵盖基态-激发态"
+" `(0, 1)` 以及激发态-激发态 `(2, 3)` 态对。"
+
+#: ../../source/examples/05_analytic_nac.ipynb:10007
+msgid ""
+"**UKS `XSF_TDA_down` (`SA=0`, `remove=False`)**: Native analytic UKS spin-flip NAC "
+"(`nac_uks_sf.AnalyticNAC`) with the MCOL kernel."
+msgstr ""
+"**UKS `XSF_TDA_down`（`SA=0`，`remove=False`）**：采用 MCOL 核的原生解析 UKS 自旋翻转 "
+"NAC（`nac_uks_sf.AnalyticNAC`）。"
+
+#: ../../source/examples/05_analytic_nac.ipynb:30002
+msgid "Native Analytic UKS SF-TDA NAC (`nac_uks_sf.AnalyticNAC`)"
+msgstr "原生解析 UKS SF-TDA NAC（`nac_uks_sf.AnalyticNAC`）"

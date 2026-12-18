@@ -1,0 +1,37 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/examples/01_xtda_open_shell.ipynb:10002
+msgid "Example 01: Open-Shell XTDA Excitations"
+msgstr "示例 01：开壳层 XTDA 激发态计算"
+
+#: ../../source/examples/01_xtda_open_shell.ipynb:10004
+#, python-brace-format
+msgid ""
+"This tutorial demonstrates a spin-conserving open-shell **XTDA** ($\\Delta M_S = 0$, target spin "
+"$S_f = S_i$) calculation on triplet formaldehyde ($\\mathrm{CH_2O}$, $S = 1$), comparing the "
+"spin-adapted $\\Delta A$ correction (`use_delta_a=True`) against unadapted spin-conserving TDA "
+"(`use_delta_a=False`) and plotting the absorption stick spectrum. Note that even with $\\Delta A$"
+" enabled, small nonzero $\\Delta\\langle S^2\\rangle$ residuals can still appear in the "
+"diagnostic."
+msgstr ""
+"本教程演示对三重态甲醛（$\\mathrm{CH_2O}$，$S = 1$）进行的自旋守恒开壳层 **XTDA**（$\\Delta M_S = 0$，目标自旋 $S_f = "
+"S_i$）计算，对比启用自旋匹配 $\\Delta A$ 修正（`use_delta_a=True`）与未做自旋匹配的自旋守恒 "
+"TDA（`use_delta_a=False`），并绘制吸收棒状光谱。请注意，即使启用了 $\\Delta A$，诊断输出中仍可能出现较小的非零 $\\Delta\\langle "
+"S^2\\rangle$ 残差。"
+
+#: ../../source/examples/01_xtda_open_shell.ipynb:30002
+msgid "Solve with and without the Spin-Adaptation Correction $\\Delta A$"
+msgstr "对比含与不含自旋匹配校正 $\\Delta A$ 的求解结果"
+
+#: ../../source/examples/01_xtda_open_shell.ipynb:50002
+msgid "Detailed Amplitude Breakdown & Absorption Stick Spectrum"
+msgstr "详细振幅分解与吸收棒状谱"

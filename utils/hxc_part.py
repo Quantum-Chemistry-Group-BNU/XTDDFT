@@ -1,3 +1,5 @@
+"""Exchange-correlation kernels (ALDA0, COL, MCOL) and response contractions."""
+
 import numpy as np
 import functools
 import itertools
@@ -243,6 +245,19 @@ def alda0_weighted_potentials(ni, xc_code, rho, rho1, weight, xctype,
     return wv, array_api.stack((wv_alpha, wv_beta))
 
 def normalize_mcol_grad_shift(mcol_grad_shift=0.0):
+    """Validate and convert the MCOL gradient regularization shift ``mcol_grad_shift``.
+
+    Parameters
+    ----------
+    mcol_grad_shift : float, default=0.0
+        Finite non-negative shift :math:`\\eta` regularizing GGA/MGGA gradient
+        invariants in the multicollinear spin-flip kernel.
+
+    Returns
+    -------
+    float
+        Validated non-negative float value.
+    """
     if isinstance(mcol_grad_shift, bool) or not isinstance(mcol_grad_shift, (int, float, np.number)):
         raise ValueError("mcol_grad_shift must be a finite non-negative float")
     shift = float(mcol_grad_shift)

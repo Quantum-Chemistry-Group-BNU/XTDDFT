@@ -1,0 +1,261 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/guide/installation.md:1
+msgid "Installation & Backends"
+msgstr "安装与后端"
+
+#: ../../source/guide/installation.md:3
+msgid ""
+"XTDDFT declares `requires-python >= 3.9` in `pyproject.toml`, while **Python 3.10 or newer is "
+"required** if you use `XTDDFT.XTDDFT.nac.MECI` (which uses PEP 604 `X | None` type annotations at"
+" import time). XTDDFT builds directly on PySCF (CPU) and optionally CuPy + GPU4PySCF (NVIDIA CUDA"
+" GPUs)."
+msgstr ""
+"XTDDFT 在 `pyproject.toml` 中声明了 `requires-python >= 3.9`，但如果您使用 `XTDDFT.XTDDFT.nac.MECI`（其在导入时使用了 "
+"PEP 604 `X | None` 类型注解），则 **需要 Python 3.10 或更高版本**。XTDDFT 直接构建在 PySCF（CPU）之上，并可选支持 CuPy + "
+"GPU4PySCF（NVIDIA CUDA GPU）。"
+
+#: ../../source/guide/installation.md:5
+msgid "CPU Installation"
+msgstr "CPU 安装"
+
+#: ../../source/guide/installation.md:7
+msgid "Clone the repository and install in editable mode:"
+msgstr "克隆仓库并以可编辑模式安装："
+
+#: ../../source/guide/installation.md:15
+msgid "Optional dependency groups in `pyproject.toml`:"
+msgstr "`pyproject.toml` 中的可选依赖分组："
+
+#: ../../source/guide/installation.md:22
+msgid ""
+"Core Python dependencies installed automatically include `numpy`, `scipy`, `pandas`, `pyscf`, "
+"`pyscf-forge`, `mcfun`, `h5py`, `joblib`, `opt_einsum`, `psutil`, `spglib`, and `sympy`."
+msgstr ""
+"自动安装的核心 Python 依赖包括 `numpy`、`scipy`、`pandas`、`pyscf`、`pyscf-"
+"forge`、`mcfun`、`h5py`、`joblib`、`opt_einsum`、`psutil`、`spglib` 和 `sympy`。"
+
+#: ../../source/guide/installation.md:24
+msgid "GPU Installation (CuPy & GPU4PySCF)"
+msgstr "GPU 安装（CuPy 与 GPU4PySCF）"
+
+#: ../../source/guide/installation.md:26
+msgid "Select the extra matching your installed CUDA runtime:"
+msgstr "选择与已安装 CUDA 运行时相匹配的可选依赖："
+
+#: ../../source/guide/installation.md:35
+msgid ""
+"The `gpu-cuda11x` / `gpu-cuda12x` extras select versioned CuPy wheels together with generic "
+"`gpu4pyscf`; they do **not** automatically pin CUDA-specific GPU4PySCF or cuTENSOR wheels. Follow"
+" the [GPU4PySCF installation guide](https://github.com/pyscf/gpu4pyscf#installation) to ensure "
+"**CuPy**, **GPU4PySCF**, **cuTENSOR**, and the **GPU4PySCF LibXC extension** match your installed"
+" CUDA runtime."
+msgstr ""
+"`gpu-cuda11x` / `gpu-cuda12x` 可选依赖组会选择对应版本的 CuPy wheel 与通用 `gpu4pyscf`，但 **不会** 自动锁定特定 CUDA 版本的 "
+"GPU4PySCF 或 cuTENSOR wheel。请参照 [GPU4PySCF "
+"安装指南](https://github.com/pyscf/gpu4pyscf#installation)，确保 **CuPy**、**GPU4PySCF**、**cuTENSOR** 以及 "
+"**GPU4PySCF LibXC 扩展** 与您安装的 CUDA 运行时版本匹配。"
+
+#: ../../source/guide/installation.md:39
+msgid ""
+"**Running scripts from the repository root**: Because the repository root contains a subfolder "
+"also named `XTDDFT/`, invoking `python` directly from the checkout root can shadow the installed "
+"top-level package `XTDDFT`. Run user scripts from outside the checkout root (or see how "
+"`conftest.py` loads the top-level package for local pytest runs)."
+msgstr ""
+"**在仓库根目录运行脚本**：由于仓库根目录中包含同名的 `XTDDFT/` 子目录，直接在源码检出根目录调用 `python` 可能会遮蔽已安装的顶层 `XTDDFT` "
+"包。请在源码检出根目录之外运行用户脚本（或参考 `conftest.py` 在本地 pytest 运行时加载顶层包的方式）。"
+
+#: ../../source/guide/installation.md:42
+msgid "Platform & Optional Dependency Notes"
+msgstr "平台与可选依赖说明"
+
+#: ../../source/guide/installation.md:44
+msgid ""
+"**Excited-state geometry optimization (`geometric`)**: The optional "
+"`examples/molecule/opt_geometry.py` script uses PySCF's `geometric_solver`, which requires "
+"installing `geometric` separately (`pip install geometric`)."
+msgstr ""
+"**激发态几何优化（`geometric`）**：可选脚本 `examples/molecule/opt_geometry.py` 使用了 PySCF 的 "
+"`geometric_solver`，需要单独安装 `geometric`（`pip install geometric`）。"
+
+#: ../../source/guide/installation.md:46
+msgid ""
+"**Molecular point-group symmetry (`libmsym`)**: `libmsym` is declared only for Linux and Windows "
+"(`platform_system == 'Linux' or platform_system == 'Windows'`). On macOS, core excited-state, "
+"gradient, NAC, MECI, NTO, and SOC calculations run normally, while molecular "
+"`detect_geometry_symmetry` / `analyze_excited_state_symmetry` require `libmsym`. Periodic crystal"
+" symmetry uses `spglib` on all platforms."
+msgstr ""
+"**分子点群对称性（`libmsym`）**：`libmsym` 仅针对 Linux 和 Windows 声明（`platform_system == 'Linux' or "
+"platform_system == 'Windows'`）。在 macOS 上，核心激发态、梯度、NAC、MECI、NTO 和 SOC 计算均可正常运行，而分子级 "
+"`detect_geometry_symmetry` / `analyze_excited_state_symmetry` 需要 `libmsym`。周期性晶体对称性在所有平台上均使用 "
+"`spglib`。"
+
+#: ../../source/guide/installation.md:47
+msgid ""
+"**Krylov eigensolver (`pyscf-forge`)**: Passing `davidson_method=\"krylov\"` uses `pyscf-forge`'s"
+" `pyscf.tdscf._krylov_tools.krylov_solver` (both legacy `restart_iter` and newer "
+"`restart_subspace` APIs are supported automatically)."
+msgstr ""
+"**Krylov 特征求解器（`pyscf-forge`）**：传入 `davidson_method=\"krylov\"` 将调用 `pyscf-forge` 的 "
+"`pyscf.tdscf._krylov_tools.krylov_solver`（自动兼容旧版 `restart_iter` 与新版 `restart_subspace` API）。"
+
+#: ../../source/guide/installation.md:48
+msgid ""
+"**Analytic UKS SF-TDA NACs**: Native analytic derivative couplings for UKS/UHF `SF_TDA_up` and "
+"`XSF_TDA_down` (`SA=0`, `remove=False`) are implemented natively in "
+"`XTDDFT.XTDDFT.nac.nac_uks_sf` and do **not** require custom `pyscf-forge` patches."
+msgstr ""
+"**解析 UKS SF-TDA NAC**：UKS/UHF `SF_TDA_up` 与 `XSF_TDA_down`（`SA=0`，`remove=False`）的原生解析导数耦合已在 "
+"`XTDDFT.XTDDFT.nac.nac_uks_sf` 中原生实现，**无需**自定义 `pyscf-forge` 补丁。"
+
+#: ../../source/guide/installation.md:50
+msgid "Backend Selection"
+msgstr "后端选择"
+
+#: ../../source/guide/installation.md:52
+msgid "Always select the numerical backend **before** constructing reference or response objects:"
+msgstr "请务必在构造参考态或响应对象 **之前** 选择数值后端："
+
+#: ../../source/guide/installation.md:64
+msgid "Response constructors additionally accept:"
+msgstr "响应求解器构造函数还接受以下参数："
+
+#: ../../source/guide/installation.md:66
+msgid ""
+"`davidson_backend=\"cpu\"`, `\"gpu\"`, or `\"auto\"` (note: `\"auto\"` resolves to `\"cpu\"` "
+"independently of global `set_backend`; `\"gpu\"` requires a GPU4PySCF reference object and a "
+"working CUDA runtime)."
+msgstr ""
+"`davidson_backend=\"cpu\"`、`\"gpu\"` 或 `\"auto\"`（注意：`\"auto\"` 始终解析为 `\"cpu\"`，不受全局 "
+"`set_backend` 影响；`\"gpu\"` 需要 GPU4PySCF 参考态对象及可用的 CUDA 运行时）。"
+
+#: ../../source/guide/installation.md:67
+msgid "`davidson_method=\"davidson\"` (default) or `\"krylov\"`."
+msgstr "`davidson_method=\"davidson\"`（默认）或 `\"krylov\"`。"
+
+#: ../../source/guide/installation.md:68
+msgid ""
+"`davidson_verbose=True` (default) or `False` to silence iterative eigensolver logs across `XTDA`,"
+" `SF_TDA_up`, `XSF_TDA_down`, `SOCSI`, and displaced NAC/gradient helpers."
+msgstr ""
+"`davidson_verbose=True`（默认）或 `False`，用于在 `XTDA`、`SF_TDA_up`、`XSF_TDA_down`、`SOCSI` 以及位移 "
+"NAC/梯度辅助工具中静默迭代特征求解器日志。"
+
+#: ../../source/guide/installation.md:70
+msgid "Threading & Grid Worker Environment Variables"
+msgstr "线程与格点工作进程环境变量"
+
+#: ../../source/guide/installation.md:72
+msgid ""
+"For reproducible CPU performance and optimal multicollinear (MCOL) grid parallelism, set BLAS "
+"thread limits **before launching Python**:"
+msgstr "为获得可复现的 CPU 性能与最优的多共线（MCOL）格点并行效率，请在 **启动 Python 之前** 设置 BLAS 线程数上限："
+
+#: ../../source/guide/installation.md:82
+msgid ""
+"When BLAS thread limits are already fixed to `1`, XTDDFT automatically selects up to 8 MCOL grid "
+"workers within PySCF's thread budget; setting `XTDDFT_MCOL_WORKERS=1` explicitly disables multi-"
+"worker grid evaluation."
+msgstr ""
+"当 BLAS 线程数上限已固定为 `1` 时，XTDDFT 会在 PySCF 线程预算内自动选择最多 8 个 MCOL 格点工作进程；显式设置 `XTDDFT_MCOL_WORKERS=1` "
+"可禁用多工作进程格点计算。"
+
+#: ../../source/guide/installation.md:84
+msgid "Backend Capability Matrix"
+msgstr "后端能力矩阵"
+
+#: ../../source/guide/installation.md:86
+msgid "Capability"
+msgstr "能力"
+
+#: ../../source/guide/installation.md:86
+msgid "CPU (PySCF)"
+msgstr "CPU（PySCF）"
+
+#: ../../source/guide/installation.md:86
+msgid "GPU (GPU4PySCF)"
+msgstr "GPU（GPU4PySCF）"
+
+#: ../../source/guide/installation.md:86
+msgid "Molecular"
+msgstr "分子"
+
+#: ../../source/guide/installation.md:86
+msgid "Gamma-Point PBC"
+msgstr "Gamma 点 PBC"
+
+#: ../../source/guide/installation.md:88
+msgid "`XTDA` / `SF_TDA_up` / `XSF_TDA_down`"
+msgstr "`XTDA` / `SF_TDA_up` / `XSF_TDA_down`"
+
+#: ../../source/guide/installation.md:88 ../../source/guide/installation.md:89
+#: ../../source/guide/installation.md:90 ../../source/guide/installation.md:91
+#: ../../source/guide/installation.md:92 ../../source/guide/installation.md:93
+#: ../../source/guide/installation.md:94
+msgid "Yes"
+msgstr "是"
+
+#: ../../source/guide/installation.md:89
+msgid "Transition densities, dipoles, NTOs"
+msgstr "跃迁密度、偶极矩与 NTO"
+
+#: ../../source/guide/installation.md:89
+msgid "Yes (cast to CPU)"
+msgstr "是（转换至 CPU）"
+
+#: ../../source/guide/installation.md:89
+msgid "Partial (NTO cubes yes; length-gauge dipoles molecular only)"
+msgstr "部分支持（支持 NTO cube 文件；长度规范偶极矩仅支持分子）"
+
+#: ../../source/guide/installation.md:90
+msgid "Analytic excited-state gradients"
+msgstr "解析激发态梯度"
+
+#: ../../source/guide/installation.md:90
+msgid "Yes (ROKS `XSF_TDA_down`: `SA=0` or `3`)"
+msgstr "是（ROKS `XSF_TDA_down`：`SA=0` 或 `3`）"
+
+#: ../../source/guide/installation.md:90
+msgid "Yes (no MGGA; no `mcol_grad_shift>0`)"
+msgstr "是（不支持 MGGA；不支持 `mcol_grad_shift>0`）"
+
+#: ../../source/guide/installation.md:90 ../../source/guide/installation.md:91
+#: ../../source/guide/installation.md:92 ../../source/guide/installation.md:93
+#: ../../source/guide/installation.md:94
+msgid "No"
+msgstr "否"
+
+#: ../../source/guide/installation.md:91
+msgid "Finite-difference gradients"
+msgstr "有限差分梯度"
+
+#: ../../source/guide/installation.md:91
+msgid "Partial (`excited_energy`)"
+msgstr "部分支持（`excited_energy`）"
+
+#: ../../source/guide/installation.md:92
+msgid "Analytic & finite-difference NACs"
+msgstr "解析与有限差分 NAC"
+
+#: ../../source/guide/installation.md:93
+msgid "Single-ended `MECI` optimizer"
+msgstr "单端 `MECI` 优化器"
+
+#: ../../source/guide/installation.md:94
+msgid "`SOCSI` & X2C Zeeman (`soc`)"
+msgstr "`SOCSI` 与 X2C Zeeman（`soc`）"
+
+#: ../../source/guide/installation.md:94
+msgid "Yes (`backend=\"gpu\"`)"
+msgstr "是（`backend=\"gpu\"`）"

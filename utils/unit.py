@@ -1,3 +1,5 @@
+"""Physical constants and unit conversion factors used across XTDDFT."""
+
 # refer to pyscf
 # ha2eV = 27.21138602  # pyscf transformation check from 'pyscf/data/nist.py'
 # bohr = 0.52917721092

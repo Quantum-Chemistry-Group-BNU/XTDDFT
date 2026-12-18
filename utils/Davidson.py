@@ -1,3 +1,5 @@
+"""Davidson iterative eigensolver adapted for XTDDFT response matrices."""
+
 import numpy
 import scipy
 from pyscf import __config__

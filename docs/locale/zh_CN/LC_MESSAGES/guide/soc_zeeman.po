@@ -1,0 +1,159 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/guide/soc_zeeman.md:1
+msgid "Spin-Orbit Coupling & Zeeman Operators"
+msgstr "自旋-轨道耦合与 Zeeman 算符"
+
+#: ../../source/guide/soc_zeeman.md:3
+msgid ""
+"XTDDFT implements relativistic spin-orbit coupling state interaction (**SOC-SI**) combining spin-"
+"adapted open-shell TDA manifolds with spin-free exact two-component (**sf-X2C**) and spin-orbit "
+"mean-field (**SOMF**) operators, as well as spin-separated X2C Zeeman operators for magnetic-"
+"property studies."
+msgstr ""
+"XTDDFT 实现了相对论自旋-轨道耦合态相互作用（**SOC-SI**），将自旋匹配开壳层 TDA 流形与无自旋精确二分量（**sf-"
+"X2C**）及自旋-轨道平均场（**SOMF**）算符相结合，同时还提供用于磁性质研究的自旋分离 X2C Zeeman 算符。"
+
+#: ../../source/guide/soc_zeeman.md:5
+msgid "Theory Overview"
+msgstr "理论概述"
+
+#: ../../source/guide/soc_zeeman.md:7
+msgid ""
+"In the state-interaction framework for open-shell TD-DFT ([Li, Suo, Zhang, Xiao & Liu, "
+"2013](../development/citation.md)), spin-free eigenstates are first obtained separately in up to "
+"three spin manifolds built on a common open-shell ROKS/ROHF reference ($S \\ge 1/2$):"
+msgstr ""
+"在开壳层 TD-DFT 的态相互作用框架中（[Li, Suo, Zhang, Xiao & Liu, 2013](../development/citation.md)），首先基于共同的开壳层 "
+"ROKS/ROHF 参考态（$S \\ge 1/2$）在至多三个自旋流形中分别求得无自旋本征态："
+
+#: ../../source/guide/soc_zeeman.md:9
+msgid "$|S - 1\\rangle$ from `XSF_TDA_down` (omitted automatically when $S = 1/2$),"
+msgstr "由 `XSF_TDA_down` 得到的 $|S - 1\\rangle$（当 $S = 1/2$ 时自动省略），"
+
+#: ../../source/guide/soc_zeeman.md:10
+msgid "$|S\\rangle$ from `XTDA` plus optionally the reference ground state $|GS\\rangle$ (`ngs=1`),"
+msgstr "由 `XTDA` 得到的 $|S\\rangle$，并可选择包含参考基态 $|GS\\rangle$（`ngs=1`），"
+
+#: ../../source/guide/soc_zeeman.md:11
+msgid "$|S + 1\\rangle$ from `SF_TDA_up`."
+msgstr "由 `SF_TDA_up` 得到的 $|S + 1\\rangle$。"
+
+#: ../../source/guide/soc_zeeman.md:13
+msgid ""
+"Because the effective one-electron spin-orbit operator $\\hat{H}_{\\mathrm{SO}}$ is a rank-1 "
+"tensor in spin space ($\\Delta S = 0, \\pm 1$; $\\Delta M_S = 0, \\pm 1$), it couples magnetic "
+"sublevels $|S, M_S\\rangle$ obeying $|\\Delta S| \\le 1$ and $|\\Delta M_S| \\le 1$ via Wigner-"
+"Eckart reduced matrix elements (direct coupling between $|S-1\\rangle$ and $|S+1\\rangle$ "
+"vanishes by selection rules). Diagonalizing the Hermitian effective Hamiltonian"
+msgstr ""
+"由于有效单电子自旋-轨道算符 $\\hat{H}_{\\mathrm{SO}}$ 在自旋空间中是 1 阶张量（$\\Delta S = 0, \\pm 1$；$\\Delta M_S = 0, "
+"\\pm 1$），它通过 Wigner-Eckart 约化矩阵元耦合满足 $|\\Delta S| \\le 1$ 且 $|\\Delta M_S| \\le 1$ 的磁子能级 $|S, "
+"M_S\\rangle$（$|S-1\\rangle$ 与 $|S+1\\rangle$ 之间的直接耦合因选择定则而为零）。对厄米有效哈密顿量进行对角化"
+
+#: ../../source/guide/soc_zeeman.md:15
+msgid "\\mathbf{H}_{\\mathrm{eff}} = \\mathbf{H}_0^{\\mathrm{SF}} + \\mathbf{H}_{\\mathrm{SO}}"
+msgstr "\\mathbf{H}_{\\mathrm{eff}} = \\mathbf{H}_0^{\\mathrm{SF}} + \\mathbf{H}_{\\mathrm{SO}}"
+
+#: ../../source/guide/soc_zeeman.md:19
+msgid ""
+"yields spin-orbit split energy levels, spin-mixed eigenvectors, and (when `cal_osc=True`) "
+"transformed spin-orbit coupled transition dipoles stored on `soc.mysi.dmso` (call "
+"`soc.mysi.summary_osc()` or `soc.mysi.print_osc_local(i, j)` to evaluate and print oscillator "
+"strengths)."
+msgstr ""
+"即可得到自旋-轨道分裂能级、自旋混合本征矢量，以及（当 `cal_osc=True` 时）保存在 `soc.mysi.dmso` 中的变换后自旋-轨道耦合跃迁偶极矩（调用 "
+"`soc.mysi.summary_osc()` 或 `soc.mysi.print_osc_local(i, j)` 可计算并打印振子强度）。"
+
+#: ../../source/guide/soc_zeeman.md:21
+msgid ""
+"**Relativistic SOC operator (`get_soDKH1_somf`)**: Supports both `iop=\"x2c\"` (spin-free X2C "
+"picture-change transformed 1e + 2e SOMF) and `iop=\"bp\"` (Breit-Pauli), with optional one-center"
+" 2e SOMF (`use_1c=True`), configurable contraction engines (`mf2e_impl`), and parallel CPU "
+"evaluation (`nproc`). Setting `backend=\"gpu\"` forces the serial direct two-electron contraction"
+" using CuPy arrays and returns a CuPy array. Note that `get_soDKH1_somf` returns `Vso` in the "
+"**AO basis**, whereas `SI_driver` expects `Vso` transformed into the **MO basis** (handled "
+"automatically by `SOCSI`)."
+msgstr ""
+"**相对论 SOC 算符（`get_soDKH1_somf`）**：同时支持 `iop=\"x2c\"`（无自旋 X2C 图像变换后的 1e + 2e SOMF）和 `iop=\"bp"
+"\"`（Breit-Pauli），支持可选的单中心 2e SOMF（`use_1c=True`）、可配置的缩并引擎（`mf2e_impl`）以及并行 CPU 计算（`nproc`）。设置 "
+"`backend=\"gpu\"` 会强制使用 CuPy 数组执行串行直接双电子缩并并返回 CuPy 数组。请注意，`get_soDKH1_somf` 返回的是 **AO 基** 下的 "
+"`Vso`，而 `SI_driver` 需要变换到 **MO 基** 下的 `Vso`（由 `SOCSI` 自动处理）。"
+
+#: ../../source/guide/soc_zeeman.md:22
+msgid ""
+"**Spin-separated X2C Zeeman (`get_zeeman`)**: Constructs the picture-change transformed orbital "
+"(spin-free, antisymmetric `h10`) and spin-dependent (symmetric `h11`) Zeeman matrices relative to"
+" a chosen gauge origin."
+msgstr "**自旋分离 X2C Zeeman（`get_zeeman`）**：相对于所选规范原点构造经图像变换的轨道（无自旋、反对称 `h10`）和自旋相关（对称 `h11`）Zeeman 矩阵。"
+
+#: ../../source/guide/soc_zeeman.md:24
+msgid "High-Level `SOCSI` Workflow"
+msgstr "高层 `SOCSI` 工作流"
+
+#: ../../source/guide/soc_zeeman.md:55
+msgid "Standalone `get_soDKH1_somf` and `get_zeeman`"
+msgstr "独立调用 `get_soDKH1_somf` 与 `get_zeeman`"
+
+#: ../../source/guide/soc_zeeman.md:72
+msgid "Support Matrix"
+msgstr "支持矩阵"
+
+#: ../../source/guide/soc_zeeman.md:74
+msgid "Feature"
+msgstr "功能特性"
+
+#: ../../source/guide/soc_zeeman.md:74
+msgid "Reference"
+msgstr "参考态"
+
+#: ../../source/guide/soc_zeeman.md:74
+msgid "CPU / GPU"
+msgstr "CPU / GPU"
+
+#: ../../source/guide/soc_zeeman.md:74
+msgid "Molecular / PBC"
+msgstr "分子 / PBC"
+
+#: ../../source/guide/soc_zeeman.md:76
+msgid "`SOCSI` / `SI_driver`"
+msgstr "`SOCSI` / `SI_driver`"
+
+#: ../../source/guide/soc_zeeman.md:76
+msgid "Open-shell ROKS/ROHF ($S \\ge 1/2$, `mo_coeff.ndim == 2`)"
+msgstr "开壳层 ROKS/ROHF（$S \\ge 1/2$，`mo_coeff.ndim == 2`）"
+
+#: ../../source/guide/soc_zeeman.md:76 ../../source/guide/soc_zeeman.md:77
+#: ../../source/guide/soc_zeeman.md:78
+msgid "CPU / GPU (`backend=\"gpu\"`)"
+msgstr "CPU / GPU（`backend=\"gpu\"`）"
+
+#: ../../source/guide/soc_zeeman.md:76 ../../source/guide/soc_zeeman.md:77
+#: ../../source/guide/soc_zeeman.md:78
+msgid "Molecular only"
+msgstr "仅分子"
+
+#: ../../source/guide/soc_zeeman.md:77
+msgid "`get_soDKH1_somf`"
+msgstr "`get_soDKH1_somf`"
+
+#: ../../source/guide/soc_zeeman.md:77
+msgid "RHF/ROHF/RKS/ROKS (recommended with `scf.sfx2c`)"
+msgstr "RHF/ROHF/RKS/ROKS（建议配合 `scf.sfx2c` 使用）"
+
+#: ../../source/guide/soc_zeeman.md:78
+msgid "`get_zeeman`"
+msgstr "`get_zeeman`"
+
+#: ../../source/guide/soc_zeeman.md:78
+msgid "RHF/ROHF/RKS/ROKS (`scf.sfx2c`)"
+msgstr "RHF/ROHF/RKS/ROKS（`scf.sfx2c`）"

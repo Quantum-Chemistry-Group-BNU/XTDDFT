@@ -1,0 +1,47 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/examples/03_nto_tdm_analysis.ipynb:10002
+msgid "Example 03: Transition Dipoles, NTOs & Symmetry Analysis"
+msgstr "示例 03：跃迁偶极矩、NTO 与对称性分析"
+
+#: ../../source/examples/03_nto_tdm_analysis.ipynb:10004
+#, python-brace-format
+msgid "This notebook illustrates post-processing tools on triplet $\\mathrm{CH_2O}$:"
+msgstr "本 Notebook 以三重态 $\\mathrm{CH_2O}$ 为例演示以下后处理工具："
+
+#: ../../source/examples/03_nto_tdm_analysis.ipynb:10006
+msgid ""
+"Ground-to-excited and excited-to-excited transition dipole moments (`transition_dipoles_ground`, "
+"`transition_dipole_matrix`, `osc_str`),"
+msgstr "基态到激发态及激发态之间的跃迁偶极矩（`transition_dipoles_ground`、`transition_dipole_matrix`、`osc_str`）；"
+
+#: ../../source/examples/03_nto_tdm_analysis.ipynb:10007
+msgid ""
+"Natural Transition Orbitals (`nto`) using **physical state labels** (`0` = ground, `1, 2, ...` = "
+"excited),"
+msgstr "使用**物理态编号**（`0` = 基态，`1, 2, ...` = 激发态）的自然跃迁轨道（`nto`）；"
+
+#: ../../source/examples/03_nto_tdm_analysis.ipynb:10008
+msgid "Block-resolved NTO decomposition (`block_nto`) using **0-based excited-root indices**,"
+msgstr "使用 **0 基激发根索引**的分块 NTO 分解（`block_nto`）；"
+
+#: ../../source/examples/03_nto_tdm_analysis.ipynb:10009
+msgid "Molecular excited-state symmetry analysis via `XTDDFT.utils.symmetry`."
+msgstr "通过 `XTDDFT.utils.symmetry` 进行分子激发态对称性分析。"
+
+#: ../../source/examples/03_nto_tdm_analysis.ipynb:30002
+msgid "NTO Singular Values & Block-NTO Weights"
+msgstr "NTO 奇异值与分块 NTO 权重"
+
+#: ../../source/examples/03_nto_tdm_analysis.ipynb:50002
+msgid "Exporting NTO Cubes, Saving `.npz` Archives, and Symmetry Analysis"
+msgstr "导出 NTO Cube 文件、保存 `.npz` 归档与对称性分析"

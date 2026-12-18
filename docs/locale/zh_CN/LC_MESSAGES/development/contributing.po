@@ -1,0 +1,91 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/development/contributing.md:1
+msgid "Contributing & Testing"
+msgstr "贡献与测试"
+
+#: ../../source/development/contributing.md:3
+msgid ""
+"Contributions to XTDDFT (bug fixes, new methods, benchmarks, and documentation improvements) are "
+"welcome via pull requests on [GitHub](https://github.com/Quantum-Chemistry-Group-BNU/XTDDFT)."
+msgstr ""
+"欢迎通过 [GitHub](https://github.com/Quantum-Chemistry-Group-BNU/XTDDFT) 提交 Pull Request，为 XTDDFT "
+"贡献代码（包括问题修复、新方法实现、基准测试及文档改进）。"
+
+#: ../../source/development/contributing.md:5
+msgid "Development Environment"
+msgstr "开发环境"
+
+#: ../../source/development/contributing.md:7
+msgid "Install XTDDFT in editable mode together with the test and documentation extras:"
+msgstr "以可编辑模式安装 XTDDFT 及其测试和文档依赖："
+
+#: ../../source/development/contributing.md:13
+msgid "Running the Test Suite"
+msgstr "运行测试套件"
+
+#: ../../source/development/contributing.md:15
+msgid ""
+"The test suite lives in `system_tests/` (configured via `[tool.pytest.ini_options]` in "
+"`pyproject.toml`). By default, `conftest.py` forces the CPU backend for reproducible local and CI"
+" runs."
+msgstr ""
+"测试套件位于 `system_tests/` 目录（通过 `pyproject.toml` 中的 `[tool.pytest.ini_options]` "
+"配置）。默认情况下，`conftest.py` 会强制使用 CPU 后端，以保证本地和 CI 运行结果的可复现性。"
+
+#: ../../source/development/contributing.md:31
+msgid "Registered pytest markers:"
+msgstr "已注册的 pytest 标记："
+
+#: ../../source/development/contributing.md:33
+msgid "`slow`: Numerical finite-difference gradient and NAC verification tests."
+msgstr "`slow`：数值有限差分梯度与 NAC 验证测试。"
+
+#: ../../source/development/contributing.md:34
+msgid "`gpu`: Requires CuPy, GPU4PySCF, and an available CUDA device."
+msgstr "`gpu`：需要 CuPy、GPU4PySCF 及可用的 CUDA 设备。"
+
+#: ../../source/development/contributing.md:36
+msgid "Coding & Docstring Guidelines"
+msgstr "代码与文档字符串规范"
+
+#: ../../source/development/contributing.md:38
+msgid ""
+"**NumPy-style docstrings**: All public classes, functions, and methods in `XTDDFT/` and `utils/` "
+"should include NumPy-style docstrings (`Parameters`, `Returns`) so `sphinx-autoapi` and "
+"`sphinx.ext.napoleon` render complete API reference pages automatically."
+msgstr ""
+"**NumPy 风格文档字符串**：`XTDDFT/` 与 `utils/` 中的所有公开类、函数和方法都应编写 NumPy 风格的文档字符串（包含 "
+"`Parameters`、`Returns`），以便 `sphinx-autoapi` 和 `sphinx.ext.napoleon` 自动渲染完整的 API 参考页面。"
+
+#: ../../source/development/contributing.md:39
+msgid ""
+"**Explicit state-indexing notes**: Whenever adding a method that accepts state indices, document "
+"clearly whether `0` is the reference ground state (physical labeling) or the first excited root "
+"(0-based array indexing), or whether `1` is the first excited root (1-based indexing)."
+msgstr "**明确说明态索引约定**：凡新增接受态索引的方法时，必须清楚说明 `0` 是表示参考基态（物理编号）还是第一个激发根（0 基数组索引），抑或 `1` 表示第一个激发根（1 基索引）。"
+
+#: ../../source/development/contributing.md:40
+msgid ""
+"**Keep backend code clean**: Use helpers from `XTDDFT.utils.backend` (`set_backend`, `asnumpy`, "
+"`asarray`, `contract`) rather than importing `cupy` unconditionally at module import time."
+msgstr ""
+"**保持后端代码整洁**：优先使用 `XTDDFT.utils.backend` "
+"提供的辅助函数（`set_backend`、`asnumpy`、`asarray`、`contract`），避免在模块导入时无条件导入 `cupy`。"
+
+#: ../../source/development/contributing.md:44
+msgid ""
+"**Documentation & translations**: After editing English docs under `docs/source/`, run `make "
+"update-po` and `make all` in `docs/` to verify both English and Chinese builds cleanly."
+msgstr ""
+"**文档与翻译**：编辑 `docs/source/` 下的英文文档后，请在 `docs/` 目录中运行 `make update-po` 和 `make "
+"all`，确认中英文文档均可顺利构建。"

@@ -1,0 +1,39 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/examples/06_soc_si_and_zeeman.ipynb:10002
+msgid "Example 06: Spin-Orbit Coupling (SOC-SI) & X2C Zeeman Operators"
+msgstr "示例 06：自旋-轨道耦合（SOC-SI）与 X2C Zeeman 算符"
+
+#: ../../source/examples/06_soc_si_and_zeeman.ipynb:10004
+msgid "This notebook demonstrates relativistic spin-orbit and magnetic-field calculations:"
+msgstr "本笔记本演示相对论自旋-轨道耦合与磁场计算："
+
+#: ../../source/examples/06_soc_si_and_zeeman.ipynb:10006
+#, python-brace-format
+msgid ""
+"**SOC-SI on quartet nitrogen ($\\mathrm{N}$, $S = 3/2$)**: Couples $|S-1\\rangle$ "
+"(`XSF_TDA_down`), $|S_0\\rangle$ (`XTDA` + ground state), and $|S+1\\rangle$ (`SF_TDA_up`) using "
+"sf-X2C + SOMF (`SOCSI`)."
+msgstr ""
+"**四重态氮原子（$\\mathrm{N}$，$S = 3/2$）上的 SOC-SI**：使用 sf-X2C + SOMF（`SOCSI`）耦合 "
+"$|S-1\\rangle$（`XSF_TDA_down`）、$|S_0\\rangle$（`XTDA` + 基态）与 $|S+1\\rangle$（`SF_TDA_up`）。"
+
+#: ../../source/examples/06_soc_si_and_zeeman.ipynb:10007
+#, python-brace-format
+msgid ""
+"**Spin-separated X2C Zeeman operators on carbon ($\\mathrm{C}$)**: Evaluates the antisymmetric "
+"spin-free (`h10`) and symmetric spin-dependent (`h11`) Zeeman matrices with `get_zeeman`."
+msgstr "**碳原子（$\\mathrm{C}$）上的自旋分离 X2C Zeeman 算符**：使用 `get_zeeman` 计算反对称无自旋（`h10`）与对称自旋相关（`h11`）Zeeman 矩阵。"
+
+#: ../../source/examples/06_soc_si_and_zeeman.ipynb:30002
+msgid "Spin-Separated X2C Zeeman Operators (`get_zeeman`)"
+msgstr "自旋分离 X2C Zeeman 算符（`get_zeeman`）"

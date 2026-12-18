@@ -1,0 +1,56 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/examples/07_gpu_and_pbc_workflows.ipynb:10002
+msgid "Example 07: GPU4PySCF & Gamma-Point PBC Workflows"
+msgstr "示例 07：GPU4PySCF 与 Gamma 点 PBC 工作流"
+
+#: ../../source/examples/07_gpu_and_pbc_workflows.ipynb:10004
+msgid ""
+"**Static Workflow Guide**: The code cells below target CUDA GPUs (`CuPy` + `GPU4PySCF`) and "
+"periodic checkpoint files (`.chk`), matching the production scripts in `examples/molecule/` and "
+"`examples/pbc/`. They are intentionally not executed during CPU documentation builds."
+msgstr ""
+"**静态工作流指南**：以下代码单元面向 CUDA GPU（`CuPy` + `GPU4PySCF`）及周期性检查点文件（`.chk`），对应 `examples/molecule/` 和 "
+"`examples/pbc/` 中的生产脚本。在 CPU 文档构建期间有意不执行这些单元。"
+
+#: ../../source/examples/07_gpu_and_pbc_workflows.ipynb:10006
+msgid "1. GPU Molecular `XSF_TDA_down` & Analytic Excited-State Gradient"
+msgstr "1. GPU 分子 `XSF_TDA_down` 与解析激发态梯度"
+
+#: ../../source/examples/07_gpu_and_pbc_workflows.ipynb:30002
+msgid "2. Gamma-Point Periodic (PBC) Calculation from Checkpoint & Saved Becke Grids"
+msgstr "2. 基于检查点与已保存 Becke 格点的 Gamma 点周期性（PBC）计算"
+
+#: ../../source/examples/07_gpu_and_pbc_workflows.ipynb:30004
+msgid ""
+"Reuses a converged PySCF PBC `.chk` file and pre-built Becke grid `.npz` (see "
+"`examples/pbc/run_xsf_tda_down_pbc_gpu_from_chk.py`) while enforcing `with_df.is_gamma_point = "
+"True` before building three-center integrals."
+msgstr ""
+"复用已收敛的 PySCF PBC `.chk` 文件与预构建的 Becke 格点 `.npz` 文件（参见 "
+"`examples/pbc/run_xsf_tda_down_pbc_gpu_from_chk.py`），并在构建三中心积分前强制设置 `with_df.is_gamma_point = "
+"True`。"
+
+#: ../../source/examples/07_gpu_and_pbc_workflows.ipynb:50002
+msgid "3. Out-of-Core Streaming HDF5 DF-JK for Large Periodic Cells"
+msgstr "3. 面向大周期性晶胞的核外流式 HDF5 DF-JK"
+
+#: ../../source/examples/07_gpu_and_pbc_workflows.ipynb:50004
+msgid ""
+"When Gaussian density-fitting three-center integrals exceed GPU VRAM, install the streaming HDF5 "
+"DF-JK hook (`install_streaming_df_jk`, which patches `mf.with_df.get_jk`) **before** constructing"
+" and running the response solver. Match `tag` and `omegas` to your functional and basis (shown "
+"below for a range-separated UKS HSE06 cell with $\\omega = -0.11$):"
+msgstr ""
+"当高斯密度拟合三中心积分超出 GPU 显存时，请在构造并运行响应求解器 **之前** 安装流式 HDF5 DF-JK 钩子（`install_streaming_df_jk`，该钩子会替换 "
+"`mf.with_df.get_jk`）。请根据所用泛函与基组匹配 `tag` 和 `omegas`（下方展示的是 $\\omega = -0.11$ 的范围分离 UKS HSE06 "
+"晶胞示例）："

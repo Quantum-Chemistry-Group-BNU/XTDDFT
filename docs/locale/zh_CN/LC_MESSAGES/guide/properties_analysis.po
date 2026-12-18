@@ -1,0 +1,349 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/guide/properties_analysis.md:1
+msgid "Excited-State Properties & Analysis"
+msgstr "激发态性质与分析"
+
+#: ../../source/guide/properties_analysis.md:3
+msgid "All three solvers support transition density matrices, natural transition orbitals (NTOs) and result archives. Ground-to-excited transition dipoles and oscillator strengths are available through `XTDA`. The table below gives the state labels for each method."
+msgstr "三种求解器均支持跃迁密度矩阵、自然跃迁轨道（NTO）和结果存档。使用 `XTDA` 可以计算基态到激发态的跃迁偶极矩和振子强度。下表列出各方法的态号约定。"
+
+#: ../../source/guide/properties_analysis.md:6
+msgid "**State Indexing & Matrix Ordering Conventions (Verify Before Calling!)**"
+msgstr "**态索引与矩阵排序约定（调用前请务必核对！）**"
+
+#: ../../source/guide/properties_analysis.md:8
+msgid ""
+"XTDDFT uses **physical state labels** for transition properties (`0` = reference ground state; "
+"`1, 2, ...` = excited roots), while **array-indexed helpers** use **0-based root indices** (`0` ="
+" first excited root):"
+msgstr ""
+"XTDDFT 对跃迁性质采用**物理态编号**（`0` = 参考基态；`1, 2, ...` = 激发态根），而**数组索引辅助接口**则采用**从 0 开始的激发态根索引**（`0` = "
+"第一个激发态根）："
+
+#: ../../source/guide/properties_analysis.md:10
+msgid "Method"
+msgstr "方法"
+
+#: ../../source/guide/properties_analysis.md:10
+msgid "Indexing Convention"
+msgstr "索引约定"
+
+#: ../../source/guide/properties_analysis.md:10
+msgid "Matrix / Orbital Basis Order"
+msgstr "矩阵 / 轨道基顺序"
+
+#: ../../source/guide/properties_analysis.md:12
+msgid "`td.transition_density_matrix(state_f, state_i)`"
+msgstr "`td.transition_density_matrix(state_f, state_i)`"
+
+#: ../../source/guide/properties_analysis.md:12
+msgid ""
+"Physical: `0` = ground (`XTDA` / `SF_TDA_up`), `1, 2, ...` = excited (`XSF_TDA_down` accepts "
+"excited states `>= 1` only)"
+msgstr "物理编号：`0` = 基态（`XTDA` / `SF_TDA_up`），`1, 2, ...` = 激发态（`XSF_TDA_down` 仅接受 `>= 1` 的激发态）"
+
+#: ../../source/guide/properties_analysis.md:12
+msgid ""
+"`XTDA` ROKS & `XSF_TDA_down` ROKS: spatial `C|O|V`; `SF_TDA_up` & UKS solvers: spin-MO "
+"`alpha|beta`"
+msgstr "`XTDA` ROKS 与 `XSF_TDA_down` ROKS：空间轨道 `C|O|V`；`SF_TDA_up` 与 UKS 求解器：自旋 MO `alpha|beta`"
+
+#: ../../source/guide/properties_analysis.md:13
+msgid "`td.nto(state_f, state_i, nroots=...)`"
+msgstr "`td.nto(state_f, state_i, nroots=...)`"
+
+#: ../../source/guide/properties_analysis.md:13
+msgid "Same physical state labels as `transition_density_matrix`"
+msgstr "与 `transition_density_matrix` 相同的物理态编号"
+
+#: ../../source/guide/properties_analysis.md:13
+msgid "Same MO/spin-MO basis as `transition_density_matrix`"
+msgstr "与 `transition_density_matrix` 相同的 MO/自旋 MO 基"
+
+#: ../../source/guide/properties_analysis.md:14
+msgid "`td.block_nto(state=0, nroots=...)`"
+msgstr "`td.block_nto(state=0, nroots=...)`"
+
+#: ../../source/guide/properties_analysis.md:14
+msgid "**0-based excited-root index** (`0` = first excited state)"
+msgstr "**从 0 开始的激发态根索引**（`0` = 第一激发态）"
+
+#: ../../source/guide/properties_analysis.md:14
+msgid "Restricted `C|O|V` (`XTDA` / `XSF_TDA_down`); spin-MO `alpha|beta` (`SF_TDA_up`)"
+msgstr "限制性 `C|O|V`（`XTDA` / `XSF_TDA_down`）；自旋 MO `alpha|beta`（`SF_TDA_up`）"
+
+#: ../../source/guide/properties_analysis.md:15
+msgid "`td.transition_dipoles_ground()` (`XTDA`)"
+msgstr "`td.transition_dipoles_ground()` (`XTDA`)"
+
+#: ../../source/guide/properties_analysis.md:15
+msgid "Array row `0` = first excited state (`1 <- 0`)"
+msgstr "数组第 `0` 行 = 第一激发态（`1 <- 0`）"
+
+#: ../../source/guide/properties_analysis.md:15
+msgid "Shape `(nstates, 3)` in atomic units (length gauge, nuclear charge center)"
+msgstr "形状为 `(nstates, 3)`，原子单位（长度规范，以核电荷中心为原点）"
+
+#: ../../source/guide/properties_analysis.md:16
+msgid "`td.transition_dipole_matrix()`"
+msgstr "`td.transition_dipole_matrix()`"
+
+#: ../../source/guide/properties_analysis.md:16
+msgid "**0-based excited-root array order** (`[i, j]` = excited root `i+1` vs `j+1`)"
+msgstr "**从 0 开始的激发态根数组顺序**（`[i, j]` 对应激发态根 `i+1` 与 `j+1`）"
+
+#: ../../source/guide/properties_analysis.md:16
+msgid "Shape `(nstates, nstates, 3)` in atomic units"
+msgstr "形状为 `(nstates, nstates, 3)`，原子单位"
+
+#: ../../source/guide/properties_analysis.md:17
+msgid "`td.nuc_grad_method(state=1).kernel()`"
+msgstr "`td.nuc_grad_method(state=1).kernel()`"
+
+#: ../../source/guide/properties_analysis.md:17
+msgid "**1-based excited-state index** (`1` = lowest excited root)"
+msgstr "**从 1 开始的激发态索引**（`1` = 最低激发态根）"
+
+#: ../../source/guide/properties_analysis.md:17
+msgid "Driver `.kernel()` returns shape `(natm, 3)` in Hartree/Bohr"
+msgstr "驱动方法 `.kernel()` 返回形状为 `(natm, 3)` 的数组，单位为 Hartree/Bohr"
+
+#: ../../source/guide/properties_analysis.md:20
+msgid "Transition Densities, Dipoles, and Oscillator Strengths"
+msgstr "跃迁密度、跃迁偶极矩与振子强度"
+
+#: ../../source/guide/properties_analysis.md:33
+msgid "Notes for spin-flip solvers:"
+msgstr "自旋翻转求解器注意事项："
+
+#: ../../source/guide/properties_analysis.md:35
+msgid ""
+"**`SF_TDA_up`**: Reference-to-excited transition densities (`state_f=0` or `state_i=0`) vanish "
+"identically by spin selection and return a zero matrix; excited-to-excited pairs (`state_f >= 1`,"
+" `state_i >= 1`) return the spin-MO transition density in `alpha|beta` order."
+msgstr ""
+"**`SF_TDA_up`**：参考态到激发态的跃迁密度（`state_f=0` 或 `state_i=0`）因自旋选择定则恒为零并返回零矩阵；激发态之间的态对（`state_f >= "
+"1`、`state_i >= 1`）返回按 `alpha|beta` 顺序排列的自旋分子轨道跃迁密度。"
+
+#: ../../source/guide/properties_analysis.md:36
+msgid ""
+"**`XSF_TDA_down`**: `transition_density_matrix(state_f, state_i)` and `nto(state_f, state_i)` "
+"accept excited-state labels (`>= 1`) only. For `state_f == state_i`, the matrix represents the "
+"state density difference relative to the reference."
+msgstr ""
+"**`XSF_TDA_down`**：`transition_density_matrix(state_f, state_i)` 与 `nto(state_f, state_i)` "
+"仅接受激发态编号（`>= 1`）。当 `state_f == state_i` 时，该矩阵表示相对于参考态的态密度差。"
+
+#: ../../source/guide/properties_analysis.md:37
+msgid ""
+"Length-gauge transition dipole moments use the nuclear charge center as the common origin and are"
+" implemented for **molecular systems only**."
+msgstr "长度规范跃迁偶极矩以核电荷中心作为公共原点，且**仅针对分子体系**实现。"
+
+#: ../../source/guide/properties_analysis.md:39
+msgid "NTOs, Block-NTOs, and Cube Export"
+msgstr "NTO、分块 NTO 与 Cube 导出"
+
+#: ../../source/guide/properties_analysis.md:56
+msgid ""
+"On `XSF_TDA_down`, `block_nto` is implemented for **restricted** (`ROKS`/`ROHF`) references and "
+"returns four blocks: `\"CV\"`, `\"CO\"`, `\"OV\"`, and `\"OO\"` (with `\"trace_overlap\"` "
+"reported on `\"OO\"`)."
+msgstr ""
+"在 `XSF_TDA_down` 中，`block_nto` 针对**限制性**（`ROKS`/`ROHF`）参考态实现，返回四个分块：`\"CV\"`、`\"CO\"`、`\"OV\"` 和 "
+"`\"OO\"`（其中 `\"OO\"` 分块会报告 `\"trace_overlap\"`）。"
+
+#: ../../source/guide/properties_analysis.md:57
+msgid "On `SF_TDA_up`, `block_nto` returns the single `\"CV\"` block (`beta_occ -> alpha_vir`)."
+msgstr "在 `SF_TDA_up` 中，`block_nto` 返回单个 `\"CV\"` 分块（`beta_occ -> alpha_vir`）。"
+
+#: ../../source/guide/properties_analysis.md:58
+msgid ""
+"For unrestricted references, `write_nto_cubes` writes separate `*_alpha.cube` and `*_beta.cube` "
+"files rather than merging orthogonal spin channels."
+msgstr "对于非限制性参考态，`write_nto_cubes` 会分别输出 `*_alpha.cube` 和 `*_beta.cube` 文件，而不会合并正交的自旋通道。"
+
+#: ../../source/guide/properties_analysis.md:59
+msgid ""
+"Note that `write_nto_cubes` defaults to `(state_f=1, state_i=0)`, which is designed for `XTDA`. "
+"For `XSF_TDA_down` (which rejects `0`), pass excited-state labels (`state_f=2, state_i=1`); for "
+"`SF_TDA_up`, reference-to-excited pairs `(1, 0)` have a zero transition density."
+msgstr ""
+"请注意，`write_nto_cubes` 默认使用 `(state_f=1, state_i=0)`，该默认值面向 `XTDA` 设计。对于 `XSF_TDA_down`（其拒绝 "
+"`0`），请传入激发态标签（如 `state_f=2, state_i=1`）；对于 `SF_TDA_up`，参考态到激发态的态对 `(1, 0)` 对应的跃迁密度为零。"
+
+#: ../../source/guide/properties_analysis.md:61
+msgid "Symmetry Analysis"
+msgstr "对称性分析"
+
+#: ../../source/guide/properties_analysis.md:63
+msgid ""
+"Excited-state irreducible representations can be computed directly inside `td.analyse(...)` or "
+"programmatically via `XTDDFT.utils.symmetry`:"
+msgstr "激发态的不可约表示可直接在 `td.analyse(...)` 中计算，也可通过 `XTDDFT.utils.symmetry` 以编程方式获取："
+
+#: ../../source/guide/properties_analysis.md:78
+msgid ""
+"Molecular geometry symmetry detection (`detect_geometry_symmetry`) requires `libmsym` "
+"(Linux/Windows), even when an explicit `point_group` is supplied; periodic cells use `spglib` via"
+" `detect_pbc_spglib_symmetry`. Symmetry analysis expects CPU NumPy arrays on `td.e` and `td.v` "
+"(transfer GPU arrays to CPU before calling)."
+msgstr ""
+"分子几何对称性检测（`detect_geometry_symmetry`）即便在显式指定 `point_group` 时也依赖 `libmsym`（Linux/Windows）；周期性晶胞则通过"
+" `detect_pbc_spglib_symmetry` 使用 `spglib`。对称性分析要求 `td.e` 和 `td.v` 为 CPU NumPy 数组（调用前请将 GPU 数组传回 "
+"CPU）。"
+
+#: ../../source/guide/properties_analysis.md:80
+msgid "Saving & Reloading Results (`.npz` and Molden)"
+msgstr "结果的保存与重新加载（`.npz` 与 Molden）"
+
+#: ../../source/guide/properties_analysis.md:82
+msgid ""
+"Passing `save=True` to `td.kernel(...)` or calling `td.save_results(\"results.npz\")` writes a "
+"compressed `.npz` archive containing `e_ha`, `e_ev`, `vectors`, `class_name`, `method`, "
+"`method_label`, `nstates`, and (when available) `converged`, `SA`, `raw_vectors`, `fglobal`, and "
+"`remove`."
+msgstr ""
+"向 `td.kernel(...)` 传入 `save=True` 或调用 `td.save_results(\"results.npz\")` 会写入一个压缩的 `.npz` "
+"归档文件，其中包含 "
+"`e_ha`、`e_ev`、`vectors`、`class_name`、`method`、`method_label`、`nstates`，以及（若可用）`converged`、`SA`、`raw_vectors`、`fglobal`"
+" 和 `remove`。"
+
+#: ../../source/guide/properties_analysis.md:84
+msgid "`td.save_results` returns the actual filename and records it in `td.result_file`. It appends `.npz` when needed and rejects metadata that would overwrite result fields. Each new solve clears the previous results, so save them before reusing the solver."
+msgstr "`td.save_results` 返回实际文件名并将其记入 `td.result_file`。保存时会按需补上 `.npz` 后缀，并拒绝覆盖结果字段的元数据。每次重新求解都会清除上一轮结果，请在复用求解器前保存。"
+
+#: ../../source/guide/properties_analysis.md:86
+msgid "To restart an iterative `XTDA` calculation on the same reference, use the raw trial vectors in the original orbital basis. The following example continues the calculation in the minimal example. Dense archives omit `raw_vectors`."
+msgstr "在同一参考态上重启 `XTDA` 迭代时，请使用原轨道基下的原始向量。以下示例接续首页的最小算例。稠密求解的存档不含 `raw_vectors`。"
+
+#: ../../source/guide/properties_analysis.md:101
+msgid "For older archives, compare `nstates` with the number of energies, vector columns and convergence flags (when present). Check that `e_ev` agrees with `e_ha * 27.2113834`. If the fields disagree, regenerate the archive before post-processing."
+msgstr "读取旧存档时，核对 `nstates` 与能量个数、向量列数和收敛标志个数（若有）是否一致。检查 `e_ev` 与 `e_ha * 27.2113834` 是否相符。若字段矛盾，请重新生成存档后再做分析。"
+
+#: ../../source/guide/properties_analysis.md:103
+msgid ""
+"Helper scripts in `examples/molecule/mol_chk_to_molden.py` and "
+"`examples/pbc/pbc_chk_to_molden.py` export PySCF checkpoints to `.molden` files for external "
+"viewers (e.g., Multiwfn, VMD, Avogadro)."
+msgstr ""
+"辅助脚本 `examples/molecule/mol_chk_to_molden.py` 和 `examples/pbc/pbc_chk_to_molden.py` 可将 PySCF "
+"检查点导出为 `.molden` 文件，供外部可视化软件（如 Multiwfn、VMD、Avogadro）使用。"
+
+#: ../../source/guide/properties_analysis.md:105
+msgid "Support Matrix"
+msgstr "支持矩阵"
+
+#: ../../source/guide/properties_analysis.md:107
+msgid "Analysis Feature"
+msgstr "分析功能"
+
+#: ../../source/guide/properties_analysis.md:107
+msgid "`XTDA`"
+msgstr "`XTDA`"
+
+#: ../../source/guide/properties_analysis.md:107
+msgid "`SF_TDA_up`"
+msgstr "`SF_TDA_up`"
+
+#: ../../source/guide/properties_analysis.md:107
+msgid "`XSF_TDA_down`"
+msgstr "`XSF_TDA_down`"
+
+#: ../../source/guide/properties_analysis.md:107
+msgid "Molecular / PBC"
+msgstr "分子 / PBC"
+
+#: ../../source/guide/properties_analysis.md:109
+msgid "`analyse()` & $\\Delta\\langle S^2\\rangle$"
+msgstr "`analyse()` 与 $\\Delta\\langle S^2\\rangle$"
+
+#: ../../source/guide/properties_analysis.md:109 ../../source/guide/properties_analysis.md:111 ../../source/guide/properties_analysis.md:112 ../../source/guide/properties_analysis.md:113 ../../source/guide/properties_analysis.md:115
+msgid "Yes"
+msgstr "是"
+
+#: ../../source/guide/properties_analysis.md:109
+msgid "Amplitudes only (no $\\Delta\\langle S^2\\rangle$)"
+msgstr "仅振幅（无 $\\Delta\\langle S^2\\rangle$）"
+
+#: ../../source/guide/properties_analysis.md:109
+msgid "Yes (`SA=0` / UKS; `NaN` for restricted `SA>0`)"
+msgstr "是（`SA=0` / UKS；限制性 `SA>0` 返回 `NaN`）"
+
+#: ../../source/guide/properties_analysis.md:109 ../../source/guide/properties_analysis.md:110 ../../source/guide/properties_analysis.md:111 ../../source/guide/properties_analysis.md:114
+msgid "Both"
+msgstr "两者均支持"
+
+#: ../../source/guide/properties_analysis.md:110
+msgid "`transition_density_matrix` & `nto`"
+msgstr "`transition_density_matrix` 与 `nto`"
+
+#: ../../source/guide/properties_analysis.md:110
+msgid "`0` & `>=1`"
+msgstr "`0` 与 `>=1`"
+
+#: ../../source/guide/properties_analysis.md:110
+msgid "`0` (zero) & `>=1`"
+msgstr "`0`（零）与 `>=1`"
+
+#: ../../source/guide/properties_analysis.md:110
+msgid "`>=1` only"
+msgstr "仅 `>=1`"
+
+#: ../../source/guide/properties_analysis.md:111
+msgid "`block_nto`"
+msgstr "`block_nto`"
+
+#: ../../source/guide/properties_analysis.md:111
+msgid "Yes (`CV`)"
+msgstr "支持（`CV`）"
+
+#: ../../source/guide/properties_analysis.md:111
+msgid "ROKS only"
+msgstr "仅 ROKS"
+
+#: ../../source/guide/properties_analysis.md:112
+msgid "`transition_dipoles_ground` / `osc_str`"
+msgstr "`transition_dipoles_ground` / `osc_str`"
+
+#: ../../source/guide/properties_analysis.md:112
+msgid "N/A"
+msgstr "不适用"
+
+#: ../../source/guide/properties_analysis.md:112 ../../source/guide/properties_analysis.md:113
+msgid "Molecular only"
+msgstr "仅分子"
+
+#: ../../source/guide/properties_analysis.md:113
+msgid "`transition_dipole_matrix` / `calculate_TDM`"
+msgstr "`transition_dipole_matrix` / `calculate_TDM`"
+
+#: ../../source/guide/properties_analysis.md:114
+msgid "`write_nto_cubes`"
+msgstr "`write_nto_cubes`"
+
+#: ../../source/guide/properties_analysis.md:114
+msgid "Yes (default `1, 0`)"
+msgstr "是（默认 `1, 0`）"
+
+#: ../../source/guide/properties_analysis.md:114
+msgid "Yes (use `>=1, >=1`)"
+msgstr "是（请使用 `>=1, >=1`）"
+
+#: ../../source/guide/properties_analysis.md:115
+msgid "`analyze_excited_state_symmetry`"
+msgstr "`analyze_excited_state_symmetry`"
+
+#: ../../source/guide/properties_analysis.md:115
+msgid "Both (CPU; `libmsym` / `spglib`)"
+msgstr "两者皆支持（CPU；`libmsym` / `spglib`）"

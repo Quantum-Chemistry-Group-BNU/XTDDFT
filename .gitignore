@@ -19,3 +19,8 @@ tests_tmp/
 
 # whb result 
 result/
+
+# Sphinx documentation build outputs
+docs/_build/
+docs/source/autoapi/
+docs/locale/**/*.mo

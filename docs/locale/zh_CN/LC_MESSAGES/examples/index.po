@@ -1,0 +1,101 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/examples/index.md:1
+msgid "Examples Gallery"
+msgstr "示例画廊"
+
+#: ../../source/examples/index.md:3
+msgid ""
+"Interactive Jupyter notebook tutorials covering XTDDFT's core workflows. Notebooks **01–06** are "
+"executed on CPU with real saved outputs and plots; notebook **07** documents GPU4PySCF and Gamma-"
+"point periodic (PBC) workflows."
+msgstr ""
+"涵盖 XTDDFT 核心工作流的交互式 Jupyter 笔记本教程。笔记本 **01–06** 均在 CPU 上执行并保存了真实输出与图表；笔记本 **07** 介绍 GPU4PySCF 与 "
+"Gamma 点周期性（PBC）工作流。"
+
+#: ../../source/examples/index.md:8
+msgid "Example 01: Open-Shell XTDA Excitations"
+msgstr "示例 01：开壳层 XTDA 激发态计算"
+
+#: ../../source/examples/index.md:12
+#, python-brace-format
+msgid ""
+"Triplet formaldehyde ($\\mathrm{CH_2O}$) ROKS `XTDA` calculation, $\\Delta\\langle S^2\\rangle$ "
+"spin-adaptation check (`use_delta_a=True` vs `False`), and stick absorption spectrum."
+msgstr ""
+"三重态甲醛（$\\mathrm{CH_2O}$）的 ROKS `XTDA` 计算、$\\Delta\\langle S^2\\rangle$ 自旋匹配校验（`use_delta_a=True` "
+"对比 `False`）以及棒状吸收光谱。"
+
+#: ../../source/examples/index.md:15
+msgid "Example 02: Spin-Flip-Down XSF-TDA & SA Levels"
+msgstr "示例 02：向下自旋翻转 XSF-TDA 与 SA 级别"
+
+#: ../../source/examples/index.md:19
+#, python-brace-format
+msgid ""
+"Compare ALDA0 / MCOL / COL options and spin-adaptation levels `SA=0, 1, 2, 3` on triplet "
+"$\\mathrm{CH_2O}$ with real CPU excitation spectra."
+msgstr "在三重态 $\\mathrm{CH_2O}$ 上对比 ALDA0 / MCOL / COL 选项以及自旋匹配级别 `SA=0, 1, 2, 3`，并给出真实的 CPU 激发光谱。"
+
+#: ../../source/examples/index.md:22
+msgid "Example 03: Transition Dipoles, NTOs & Symmetry"
+msgstr "示例 03：跃迁偶极矩、NTO 与对称性"
+
+#: ../../source/examples/index.md:26
+msgid ""
+"Compute transition densities, oscillator strengths, NTO singular values, `block_nto` channels, "
+"cube / `.npz` export, and symmetry analysis."
+msgstr "计算跃迁密度、振子强度、NTO 奇异值、`block_nto` 通道、cube / `.npz` 导出以及对称性分析。"
+
+#: ../../source/examples/index.md:29
+msgid "Example 04: Analytic Gradients & MECI Search"
+msgstr "示例 04：解析梯度与 MECI 搜索"
+
+#: ../../source/examples/index.md:33
+#, python-brace-format
+msgid ""
+"Cross-check analytic excited-state gradients against finite differences and run a live single-"
+"ended `MECI` conical-intersection optimization on $\\mathrm{CH_2}$."
+msgstr "将解析激发态梯度与有限差分结果进行交叉验证，并在 $\\mathrm{CH_2}$ 上实时运行单端 `MECI` 锥形交叉优化。"
+
+#: ../../source/examples/index.md:36
+msgid "Example 05: Native Analytic & Finite-Difference NACs"
+msgstr "示例 05：原生解析与有限差分 NAC"
+
+#: ../../source/examples/index.md:40
+#, python-brace-format
+msgid ""
+"Compute ROKS `XTDA` and UKS `SF_TDA` native analytic non-adiabatic couplings in "
+"$\\mathrm{bohr}^{-1}$ and cross-check against central finite differences."
+msgstr "计算 ROKS `XTDA` 与 UKS `SF_TDA` 的原生解析非绝热耦合（单位：$\\mathrm{bohr}^{-1}$），并与中心有限差分结果交叉校验。"
+
+#: ../../source/examples/index.md:43
+msgid "Example 06: Spin-Orbit Coupling (SOC-SI) & Zeeman"
+msgstr "示例 06：自旋-轨道耦合（SOC-SI）与 Zeeman 算符"
+
+#: ../../source/examples/index.md:47
+msgid ""
+"Compute sf-X2C SOMF spin-orbit splitting for the quartet nitrogen atom ($S=3/2$) across "
+"$|S-\\rangle, |S_0\\rangle, |S+\\rangle$ and construct X2C Zeeman operators for carbon."
+msgstr ""
+"跨 $|S-\\rangle, |S_0\\rangle, |S+\\rangle$ 计算四重态氮原子（$S=3/2$）的 sf-X2C SOMF 自旋-轨道分裂，并为碳原子构建 X2C "
+"Zeeman 算符。"
+
+#: ../../source/examples/index.md:50
+msgid "Example 07: GPU4PySCF & Gamma-Point PBC Workflows"
+msgstr "示例 07：GPU4PySCF 与 Gamma 点 PBC 工作流"
+
+#: ../../source/examples/index.md:54
+msgid ""
+"*Static workflow guide*: GPU4PySCF molecular response & analytic gradients, Gamma-point PBC "
+"checkpoint loading with Becke grid reuse, and streaming HDF5 DF-JK."
+msgstr "*静态工作流指南*：GPU4PySCF 分子响应与解析梯度、带 Becke 格点复用的 Gamma 点 PBC 检查点加载，以及流式 HDF5 DF-JK。"

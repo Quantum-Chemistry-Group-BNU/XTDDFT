@@ -1,0 +1,217 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/guide/pbc.md:1
+msgid "Periodic Systems (Gamma-Point PBC)"
+msgstr "周期性体系（Gamma 点 PBC）"
+
+#: ../../source/guide/pbc.md:3
+msgid ""
+"XTDDFT supports **$\\Gamma$-point periodic boundary condition (PBC)** excited-state calculations "
+"for `XTDA`, `SF_TDA_up`, and `XSF_TDA_down` on both CPU (PySCF PBC) and GPU (GPU4PySCF PBC) "
+"references."
+msgstr ""
+"XTDDFT 支持在 CPU（PySCF PBC）和 GPU（GPU4PySCF PBC）参考态下，针对 `XTDA`、`SF_TDA_up` 和 `XSF_TDA_down` 执行 "
+"**$\\Gamma$ 点周期性边界条件（PBC）** 激发态计算。"
+
+#: ../../source/guide/pbc.md:6
+msgid "**Scope & Limitations of Periodic Support**"
+msgstr "**周期性支持的范围与限制**"
+
+#: ../../source/guide/pbc.md:8
+msgid ""
+"Only **$\\Gamma$-point** single-k-point PBC references (`RKS`/`ROKS`/`UKS` on a "
+"`pyscf.pbc.gto.Cell`) are supported. Multi-k-point (`KRKS`/`KROKS`/`KUKS`) methods raise "
+"`NotImplementedError`, and non-hybrid `MultiGridFFTDF` paths are rejected in response evaluation."
+msgstr ""
+"仅支持 **$\\Gamma$ 点** 单 k 点 PBC 参考态（基于 `pyscf.pbc.gto.Cell` 的 `RKS`/`ROKS`/`UKS`）。多 k "
+"点（`KRKS`/`KROKS`/`KUKS`）方法会抛出 `NotImplementedError`，且非杂化 `MultiGridFFTDF` 路径在响应计算中会被拒绝。"
+
+#: ../../source/guide/pbc.md:9
+msgid ""
+"**Analytic excited-state gradients**, **NACs**, **MECI**, **SOC-SI**, and **length-gauge "
+"transition dipole moments** currently support **molecular systems only**."
+msgstr "**解析激发态梯度**、**NAC**、**MECI**、**SOC-SI** 以及**长度规范跃迁偶极矩**目前**仅支持分子体系**。"
+
+#: ../../source/guide/pbc.md:10
+msgid ""
+"NTO cube export (`write_nto_cubes`) and crystal symmetry detection (`detect_pbc_spglib_symmetry` "
+"via `spglib`, using CPU NumPy arrays) are available for periodic cells."
+msgstr ""
+"周期性晶胞支持 NTO cube 导出（`write_nto_cubes`）与晶体对称性检测（通过 `spglib` 调用 `detect_pbc_spglib_symmetry`，使用 CPU"
+" NumPy 数组）。"
+
+#: ../../source/guide/pbc.md:13
+msgid "Recommended Gamma-Point Checkpoint Workflow"
+msgstr "推荐的 Gamma 点检查点工作流"
+
+#: ../../source/guide/pbc.md:15
+msgid "For solid-state defects and supercells, save a PySCF PBC checkpoint (`.chk`) and optionally the Becke grids (`.npz`). The following example uses a Gamma-point ROKS checkpoint."
+msgstr "对于固态缺陷和超胞，保存 PySCF 周期体系检查点（`.chk`），也可以保存 Becke 网格（`.npz`）。以下示例使用 Γ 点 ROKS 检查点。"
+
+#: ../../source/guide/pbc.md:17
+msgid "Match the cell, functional and density-fitting settings to the checkpoint. The response solver requires a finite `e_tot` and a converged reference. If the checkpoint lacks a convergence flag, the example resumes SCF from the saved density. A checkpoint alone does not establish convergence."
+msgstr "请使用与检查点一致的晶胞、泛函和密度拟合设置。响应求解器要求 `e_tot` 为有限值且参考态已收敛。若检查点缺少收敛标志，示例会从已保存轨道构造的密度继续 SCF 计算。仅有检查点文件无法证明 SCF 已收敛。"
+
+#: ../../source/guide/pbc.md:48
+msgid ""
+"For a **CPU** PBC run, use `set_backend(\"cpu\")`, omit `.to_gpu()` and `cp.asarray(...)`, and "
+"pass `davidson_backend=\"cpu\"`."
+msgstr ""
+"对于 **CPU** PBC 运行，请使用 `set_backend(\"cpu\")`，省略 `.to_gpu()` 和 `cp.asarray(...)`，并传入 "
+"`davidson_backend=\"cpu\"`。"
+
+#: ../../source/guide/pbc.md:50
+msgid "Out-of-Core CDERI Caching & Streaming DF-JK"
+msgstr "核外 CDERI 缓存与流式 DF-JK"
+
+#: ../../source/guide/pbc.md:52
+msgid ""
+"Large periodic cells with Gaussian density fitting (GDF) can exceed RAM or GPU VRAM if three-"
+"center integrals are held entirely in memory. XTDDFT provides three utilities in `XTDDFT.utils`:"
+msgstr "采用高斯密度拟合（GDF）的大型周期性晶胞若将三中心积分全部保存在内存中，可能会超出内存或 GPU 显存上限。XTDDFT 在 `XTDDFT.utils` 中提供了三个工具："
+
+#: ../../source/guide/pbc.md:54
+msgid ""
+"**`DFCderiCacheConfig` (`XTDDFT.utils.df_cderi_cache`)**: Configure persistent HDF5 CDERI caches "
+"and pass `df_cache=...` to `XTDA`, `SF_TDA_up`, or `XSF_TDA_down` (automatic periodic cache "
+"preparation in `XTDDFT_base` activates for GPU4PySCF DF objects and is skipped for ordinary CPU "
+"PySCF PBC DF objects)."
+msgstr ""
+"**`DFCderiCacheConfig`（`XTDDFT.utils.df_cderi_cache`）**：用于配置持久化 HDF5 CDERI 缓存，并将 `df_cache=...` "
+"传入 `XTDA`、`SF_TDA_up` 或 `XSF_TDA_down`（`XTDDFT_base` 中的自动周期性缓存准备仅针对 GPU4PySCF DF 对象启用，对普通 CPU "
+"PySCF PBC DF 对象会自动跳过）。"
+
+#: ../../source/guide/pbc.md:55
+msgid ""
+"**`build_pbc_gamma_cderi_cache_outcore` (`XTDDFT.utils.pbc_cderi_outcore`)**: Builds Gamma-point "
+"GDF CDERI HDF5 caches out-of-core block by block using `gpu4pyscf.pbc.df.rsdf_builder` (requires "
+"GPU4PySCF)."
+msgstr ""
+"**`build_pbc_gamma_cderi_cache_outcore`（`XTDDFT.utils.pbc_cderi_outcore`）**：使用 "
+"`gpu4pyscf.pbc.df.rsdf_builder` 逐块核外构建 Gamma 点 GDF CDERI HDF5 缓存（需要 GPU4PySCF）。"
+
+#: ../../source/guide/pbc.md:56
+msgid ""
+"**`install_streaming_df_jk` (`XTDDFT.utils.streaming_pbc_df_jk`)**: Patches `mf.with_df.get_jk` "
+"(before calling `td.kernel(...)`) to stream HDF5 CDERI blocks on GPU or CPU (`aux_block_size`, "
+"`omegas=(0.0, -0.11)` for range-separated hybrids like HSE06). Reading and contracting an "
+"*already-built* HDF5 cache via `streaming_jk_from_h5(..., use_gpu=False)` works on CPU without "
+"GPU4PySCF, whereas building new out-of-core caches (`build_cache=True`) requires GPU4PySCF:"
+msgstr ""
+"**`install_streaming_df_jk`（`XTDDFT.utils.streaming_pbc_df_jk`）**：在调用 `td.kernel(...)` 之前替换 "
+"`mf.with_df.get_jk`，以在 GPU 或 CPU 上流式处理 HDF5 CDERI 数据块（`aux_block_size`，对于 HSE06 等范围分离杂化泛函可设置 "
+"`omegas=(0.0, -0.11)`）。通过 `streaming_jk_from_h5(..., use_gpu=False)` 读取并缩并 *已构建的* HDF5 缓存可在 CPU "
+"上无需 GPU4PySCF 运行，而构建新的核外缓存（`build_cache=True`）则需要 GPU4PySCF："
+
+#: ../../source/guide/pbc.md:72
+msgid "Cache reuse checks the cell geometry, lattice, basis sets, fitting parameters and signed `omega`. Matching filenames or matrix dimensions alone are insufficient. Pass the following configuration as `df_cache=cache` when constructing a GPU response solver."
+msgstr "复用缓存时会核对晶胞几何、晶格、基组、拟合参数以及带符号的 `omega`。文件名或矩阵维数相同并不足以确认兼容性。构造 GPU 响应求解器时，可通过 `df_cache=cache` 传入以下配置。"
+
+#: ../../source/guide/pbc.md:78
+msgid "Use `load` to require an existing compatible cache, `auto` to rebuild missing or incompatible caches, `build` to force a fresh build, or `off` to disable automatic caching. Older files without an identity record need a rebuild."
+msgstr "`load` 要求已存在兼容的缓存，`auto` 在缓存缺失或不兼容时重建，`build` 强制重新构建，`off` 关闭自动缓存。缺少标识记录的旧缓存需要重建。"
+
+#: ../../source/guide/pbc.md:80
+msgid "Custom Gamma-point writers must cover every AO-pair column exactly once. Blocks may arrive out of order but must share one dtype. Overlaps, gaps and mixed dtypes abort the write. Both Gamma-point and molecular CDERI builders validate the new file before replacing the previous cache."
+msgstr "自定义 Γ 点写入程序必须恰好覆盖每个 AO 对列一次。分块可以乱序提交，但数据类型必须一致。列重叠、缺列或数据类型混用都会中止写入。Γ 点和分子 CDERI 构建程序均在新文件通过校验后才替换旧缓存。"
+
+#: ../../source/guide/pbc.md:82
+msgid "Periodic Support Matrix"
+msgstr "周期性功能支持矩阵"
+
+#: ../../source/guide/pbc.md:84
+msgid "PBC Capability"
+msgstr "PBC 功能"
+
+#: ../../source/guide/pbc.md:84
+msgid "CPU (PySCF PBC)"
+msgstr "CPU（PySCF PBC）"
+
+#: ../../source/guide/pbc.md:84
+msgid "GPU (GPU4PySCF PBC)"
+msgstr "GPU（GPU4PySCF PBC）"
+
+#: ../../source/guide/pbc.md:84
+msgid "Notes"
+msgstr "说明"
+
+#: ../../source/guide/pbc.md:86
+msgid "`XTDA` / `SF_TDA_up` / `XSF_TDA_down` ($\\Gamma$-point)"
+msgstr "`XTDA` / `SF_TDA_up` / `XSF_TDA_down`（$\\Gamma$ 点）"
+
+#: ../../source/guide/pbc.md:86 ../../source/guide/pbc.md:88 ../../source/guide/pbc.md:90
+msgid "Yes"
+msgstr "是"
+
+#: ../../source/guide/pbc.md:86
+msgid "`with_df.is_gamma_point = True`"
+msgstr "`with_df.is_gamma_point = True`"
+
+#: ../../source/guide/pbc.md:87
+msgid "Multi-$k$ (`KROKS` / `KUKS`)"
+msgstr "多 $k$ 点（`KROKS` / `KUKS`）"
+
+#: ../../source/guide/pbc.md:87 ../../source/guide/pbc.md:91
+msgid "No"
+msgstr "否"
+
+#: ../../source/guide/pbc.md:87
+msgid "Raises `NotImplementedError`"
+msgstr "抛出 `NotImplementedError`"
+
+#: ../../source/guide/pbc.md:88
+msgid "Out-of-core CDERI cache build (`pbc_cderi_outcore`)"
+msgstr "核外 CDERI 缓存构建（`pbc_cderi_outcore`）"
+
+#: ../../source/guide/pbc.md:88
+msgid "No (requires GPU4PySCF)"
+msgstr "否（需要 GPU4PySCF）"
+
+#: ../../source/guide/pbc.md:88
+msgid "Uses `gpu4pyscf.pbc.df.rsdf_builder`"
+msgstr "使用 `gpu4pyscf.pbc.df.rsdf_builder`"
+
+#: ../../source/guide/pbc.md:89
+msgid "Streaming JK from existing HDF5 cache"
+msgstr "基于已有 HDF5 缓存的流式 JK"
+
+#: ../../source/guide/pbc.md:89
+msgid "Yes (`use_gpu=False`)"
+msgstr "是（`use_gpu=False`）"
+
+#: ../../source/guide/pbc.md:89
+msgid "Yes (`use_gpu=True`)"
+msgstr "是（`use_gpu=True`）"
+
+#: ../../source/guide/pbc.md:89
+msgid "Patches `mf.with_df.get_jk`"
+msgstr "替换 `mf.with_df.get_jk`"
+
+#: ../../source/guide/pbc.md:90
+msgid "Symmetry analysis (`spglib`) & NTO cubes"
+msgstr "对称性分析（`spglib`）与 NTO cube 文件"
+
+#: ../../source/guide/pbc.md:90
+msgid "Partial (cast `td.e`/`td.v` to CPU for symmetry)"
+msgstr "部分支持（对称性分析需将 `td.e`/`td.v` 转为 CPU 数组）"
+
+#: ../../source/guide/pbc.md:90
+msgid "`pbc_chk_to_molden.py` also provided"
+msgstr "同时提供 `pbc_chk_to_molden.py`"
+
+#: ../../source/guide/pbc.md:91
+msgid "Analytic gradients / NAC / MECI / SOC-SI"
+msgstr "解析梯度 / NAC / MECI / SOC-SI"
+
+#: ../../source/guide/pbc.md:91
+msgid "Molecular systems only"
+msgstr "仅限分子体系"

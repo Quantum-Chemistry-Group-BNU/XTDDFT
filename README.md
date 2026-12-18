@@ -1,5 +1,5 @@
 <div align="left">
-  <img src="./docs/logo/logo-xtddft.jpg" height="80px"/>
+  <img src="./docs/source/_static/logo-xtddft.jpg" height="80px"/>
 </div>
 
 # XTDDFT
@@ -9,9 +9,14 @@ The current development code is on the `main` branch. Response classes are
 in `XTDDFT/`, shared numerical helpers are in `utils/`, and runnable
 examples are in `examples/`.
 
+[User guide](docs/source/index.md) · [Examples](docs/source/examples/index.md)
+
 ## Installation
 
-The package requires Python 3.9 or newer. For a CPU installation:
+The package declares Python 3.9 as its minimum version. Use Python 3.10 or
+newer for the MECI optimizer.
+
+Install the CPU version from the repository root.
 
 ```bash
 pip install -e .
@@ -59,9 +64,18 @@ inherit the setting from the reference XTDA solver.
 
 ## Response methods
 
-All three solvers accept a converged PySCF ROKS or UKS reference. Their
-`kernel(nstates=...)` method returns excitation energies in eV and the
-corresponding eigenvectors.
+Start from a converged ROKS/ROHF or UKS/UHF reference with integer
+occupations and a finite SCF energy. Use `td.mf` for orbital indices after
+the solver groups orbitals by occupation.
+
+Pass a positive integer to `kernel(nstates=...)`. The solver returns energies
+in eV and one eigenvector per column. `td.e` stores energies in Hartree.
+Use `td.nstates` for the actual root count and check `td.converged` for
+iterative solves. See [saving and restarting](docs/source/guide/properties_analysis.md).
+
+For Davidson or Krylov, pass extra trial vectors
+as rows of `init_space`. The solver combines them with its default guesses
+and keeps the linearly independent directions.
 
 ### XTDA: spin-conserving response
 
@@ -74,9 +88,11 @@ energies_ev, vectors = td.kernel(nstates=3)
 td.analyse()
 ```
 
-XTDA uses `method=0` and supports Davidson or dense diagonalization for
-spin-conserving excitations ($S_f=S_i$). `save=True` or
-`td.save_results("xtda.npz")` writes compressed excitation results.
+XTDA uses `method=0` and supports Davidson, Krylov, and dense diagonalization
+for spin-conserving excitations ($S_f=S_i$ on restricted references).
+When `nv=0`, XTDA can still solve core-to-open excitations if the CO block
+is nonempty. Use `save=True` or `td.save_results("xtda.npz")` to write
+compressed excitation results.
 
 ### SF_TDA_up: spin-flip-up response
 
@@ -87,8 +103,8 @@ td = SF_TDA_up(mf, method=1, collinear_samples=20)
 energies_ev, vectors = td.kernel(nstates=3)
 ```
 
-`method=0` selects ALDA0 and `method=1` selects the multicollinear
-approximation (MCOL). These are spin-flip-up excitations
+`method=0` selects ALDA0, `method=1` the multicollinear approximation (MCOL),
+and `method=2` the collinear approximation (COL). These are spin-flip-up excitations
 ($S_f=S_i+1$).
 
 ### XSF_TDA_down: spin-flip-down response
@@ -111,8 +127,8 @@ to override this default.
 
 ## Transition densities, dipoles, and NTOs
 
-XTDA uses physical state labels: state 0 is the reference ground state and
-excited states are 1, 2, ...:
+For a completed `XTDA` calculation, state 0 denotes the reference and
+positive state labels select excited roots.
 
 ```python
 gamma_10 = td.transition_density_matrix(state_f=1, state_i=0)
@@ -134,7 +150,8 @@ array index on both spin-flip solvers. Both also provide
 
 ## Excited-state gradients
 
-Analytic nuclear gradients are available for molecular CPU calculations:
+Analytic nuclear gradients support molecular ROKS and UKS references on CPU
+and GPU with conventional integrals or RI-JK density fitting (`only_dfj=False`).
 
 ```python
 gradient = td.nuc_grad_method(state=1).kernel()
@@ -142,8 +159,10 @@ gradient = td.nuc_grad_method(state=1).kernel()
 
 The state number is one-based and refers to an excited state. Implemented
 routes are XTDA `method=0` and SF-TDA / XSF-TDA `method=0` (ALDA0), `1`
-(multicollinear), or `2` (collinear). Periodic and GPU references are not
-supported by the analytic gradient driver.
+(multicollinear), or `2` (collinear). Restricted XSF-TDA-down gradients
+require `SA=0` or `SA=3`. GPU gradients exclude MGGA functionals and
+positive `mcol_grad_shift` values. See the [gradient guide](docs/source/guide/gradients_meci.md)
+for derivative requirements at small spin polarization.
 
 Molecular CPU MECI shares reference XC derivatives between the two
 excited-state gradients at one geometry for XTDA, UTDA, and MCOL
@@ -201,14 +220,10 @@ untruncated excitation space with the traceless OO projection (`remove=True`).
 
 ### Analytic unrestricted SF-TDA
 
-The separate driver supports molecular CPU UKS/UHF with conventional integrals
-for SF-TDA-up and XSF-TDA-down (`SA=0`, `remove=False`). It supports MCOL
-(`method=1`), COL (`method=2`), and pure HF. Install a PySCF-forge revision
-that includes [PR #210](https://github.com/pyscf/pyscf-forge/pull/210).
-
-```bash
-pip install 'pyscf-forge @ git+https://github.com/pyscf/pyscf-forge.git@808ec98dd591e3b10a0959a6d0702efe6bae4d76'
-```
+The native analytic NAC driver supports molecular CPU UKS/UHF references
+with conventional integrals or RI-JK density fitting. It covers SF-TDA-up
+and XSF-TDA-down (`SA=0`, `remove=False`) with ALDA0, MCOL, COL, or pure HF.
+The standard `pyscf-forge` dependency is sufficient.
 
 ```python
 from XTDDFT.XTDDFT.nac.nac_uks_sf import AnalyticNAC

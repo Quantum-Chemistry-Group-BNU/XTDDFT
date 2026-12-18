@@ -1,3 +1,5 @@
+"""Spin-orbit state-interaction matrix builder and diagonalizer across ``|GS>``, ``|So>``, ``|S+>``, and ``|S->``."""
+
 # General SOC state interaction: |GS> |So> |S+> |S-> blocks.
 # Original implementation: Bohan Zhang @BNU 2025.11.07.
 # Refactored for XTDDFT: transition dipole blocks are computed by the
@@ -66,22 +68,31 @@ def symm_matrix(h):
 States_list = ['|GS>', '|S->', '|So>', '|S+>']
 
 class SI_driver():
-    '''
-    Args:
-        mf: RHF/ROHF/RKS/ROKS (class in PySCF)
-        S: spin (=S=Ms) of reference state
-        Vso: electorn intergal (see Mol. Phys. 111 (24), 3741-3755)
-        ngs: consider reference or not
-        states: Input states: dict
-                should be key in '|GS>', '|S->', '|So>', '|S+>'
-                and value is list of tuple (e(in Hartree), X(CI coefficient))
-        cal_osc: calculate oscillator strength or not.
-        tdm_blocks: transition dipole blocks {'gs_so', 'so', 'sm', 'sp'}
-                    computed by the local XTDA/XSF_TDA_down/SF_TDA_up
-                    classes. Required when cal_osc=True.
-        backend: 'auto'/'cpu'/'gpu'; selects the array backend for the
-                 state-interaction einsums (auto follows utils.backend).
-    '''
+    """Spin-orbit state-interaction driver across ``|GS>``, ``|S->``, ``|So>``, and ``|S+>`` blocks.
+
+    Parameters
+    ----------
+    mf : pyscf.scf.hf.SCF
+        Reference RHF/ROHF/RKS/ROKS object from PySCF (required; must provide ``mf.mol``).
+    S : float
+        Reference total spin quantum number (required; must equal ``mol.spin / 2``).
+    Vso : numpy.ndarray
+        One-electron effective spin-orbit integrals transformed into the **MO basis**
+        (shape ``(3, nmo, nmo)``; see Mol. Phys. 111(24), 3741-3755).
+    ngs : {0, 1}, default=1
+        Include (``1``) or exclude (``0``) the reference ground state ``|GS>``.
+    states : dict, optional
+        Mapping from block keys (``'|GS>'``, ``'|S->'``, ``'|So>'``, ``'|S+>'``)
+        to lists of ``(energy_ha, ci_vector)`` tuples.
+    cal_osc : bool, default=False
+        Whether to build and transform the spin-orbit coupled transition dipole
+        tensor (``self.dmso``) for oscillator-strength summaries.
+    tdm_blocks : dict, optional
+        Precomputed transition dipole blocks (``{'gs_so', 'so', 'sm', 'sp'}``)
+        from ``XTDA``, ``XSF_TDA_down``, and ``SF_TDA_up``. Required when ``cal_osc=True``.
+    backend : {'auto', 'cpu', 'gpu'}, default='auto'
+        Array backend used for state-interaction contractions.
+    """
     def __init__(
             self,
             mf: Optional[Union[
@@ -141,15 +152,20 @@ class SI_driver():
         self.cal_dims()
 
     def kernel(self,printnum=100):
-        '''
-        State interaction
-        0. Do a SI calculation, return eso, vso and hso.
-           one can use `self.cal_hso_pos` function
-           to determine the posision of matrix element of your interesting state.
-        1. Summary of eso, esf and corresponding state.
-        2. Transform the density matrix in |Psi⟩ to the |Psi'⟩ basis using the eigenvector self.vso.
-        3. Summary of f(I,J) oscillator strength bewteen state I and state J.
-        '''
+        """Build and diagonalize the effective spin-orbit Hamiltonian.
+
+        Parameters
+        ----------
+        printnum : int, default=100
+            Maximum number of spin-orbit states printed in the summary tables.
+
+        Returns
+        -------
+        eso : numpy.ndarray
+            Spin-orbit coupled eigenvalues in Hartree.
+        vso : numpy.ndarray
+            Spin-orbit coupled eigenvectors.
+        """
         logger.info(f"Perform SI calculation with Si={self.S}")
         time0 = time.time()
         self.heff = asnumpy(self.make_heff())
@@ -232,11 +248,7 @@ class SI_driver():
                 self.print_hso_local(SML,SMR)
     
     def v2state(self,v):
-        '''
-        Given v (a eigenvector of Heff)
-        return 0. state information with length 27.
-               1. corresponding Esf.
-        '''
+        """Return the dominant spin-free state label and energy for an ``Heff`` eigenvector ``v``."""
         v2 = (v.T.conjugate()*v).real
         pos = np.argmax(v2)
         S, M, ith, igs = self.cal_pos(pos)
@@ -338,21 +350,7 @@ class SI_driver():
         logger.info(f"Interaction among {self.nSm} |S-⟩, {self.ngs} |GS⟩, {self.nSo} |So⟩, {self.nSp} |S+⟩.")
 
     def cal_hso_pos(self,SL,ML,Li,igsL,SR,MR,Ri,igsR,debug=0):
-        '''
-        Given four quantum numbers (S,M,i,igs) of one state |Phi⟩ which means
-        S, M: spin of state |Phi⟩
-        i: i-th excited of state |Phi⟩ (degenerate without considering of SOC)
-        igs: |Phi⟩ == reference or not.
-        
-        Given four quantum numbers of bra(L) and ket(R).
-        the hso matrix like
-                          ⟨S-|hso|S-⟩ ⟨S-|hso|GS⟩ ⟨S-|hso|So⟩ ⟨S-|hso|S+⟩
-                          ⟨GS|hso|S-⟩ ⟨GS|hso|GS⟩ ⟨GS|hso|So⟩ ⟨GS|hso|S+⟩
-                          ⟨So|hso|S-⟩ ⟨So|hso|GS⟩ ⟨So|hso|So⟩ ⟨So|hso|S+⟩
-                          ⟨S+|hso|S-⟩ ⟨S+|hso|GS⟩ ⟨S+|hso|So⟩ ⟨S+|hso|S+⟩
-        can be construct, this function gives the position of matrix element with 
-        Bra(SL,ML,Li,igsL) and (SR,MR,Ri,igsR).
-        '''
+        """Return the ``(row, col)`` index in ``hso`` for bra ``(SL, ML, Li, igsL)`` and ket ``(SR, MR, Ri, igsR)``."""
         L_index = self.S2str[(SL,igsL)] # e.g. |So>
         R_index = self.S2str[(SR,igsR)]
         L_dim = self.str2dim[L_index] # begin of this kind of state
@@ -479,10 +477,7 @@ class SI_driver():
         return self.heff
 
     def make_hso_local(self, SL, SR, L, R):
-        '''
-        SL, XL, SR, XR given
-        calculate matirx element XL<Phi(SL)|hm|Phi(SR)>XR => hm, m=0,1,2 of those four quantum numbers.
-        '''
+        """Compute local reduced spin-orbit matrix elements ``XL <Phi(SL)|hm|Phi(SR)> XR``."""
         igsL, igsR = 0, 0
         if L[0] == '|GS>': igsL = 1
         if R[0] == '|GS>': igsR = 1
@@ -878,12 +873,7 @@ class SI_driver():
     # The following content concerns the calculation of the transition density matrices.
     # then obtain oscillator strength
     def make_dm_local(self, SL, SR, Li, Ri, L, R):
-        '''
-        Transition dipole <Phi_L|O^l|Phi_R> from precomputed local blocks.
-        SL, SR: spin quantum numbers of the two state blocks.
-        Li, Ri: state indices inside the blocks.
-        L, R: (block_name, (energy, X)) tuples, kept for the |GS> flags.
-        '''
+        """Look up the spin-free transition dipole ``<Phi_L|O^l|Phi_R>`` from precomputed local blocks."""
         if abs(SL - SR) > 1e-9:
             return self.xp.zeros(3)
         igsL = L[0] == '|GS>'

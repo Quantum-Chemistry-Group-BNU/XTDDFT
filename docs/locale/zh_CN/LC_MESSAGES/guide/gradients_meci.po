@@ -1,0 +1,244 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/guide/gradients_meci.md:1
+msgid "Gradients, Geometry Optimization & MECI"
+msgstr "梯度、几何优化与 MECI"
+
+#: ../../source/guide/gradients_meci.md:3
+msgid ""
+"XTDDFT provides analytic excited-state nuclear gradients for molecular ROKS and UKS references "
+"across all three response solvers, finite-difference verification helpers, geometry optimization "
+"via PySCF/geomeTRIC, and a standalone single-ended Minimum Energy Conical Intersection (MECI) "
+"optimizer."
+msgstr ""
+"XTDDFT 为所有三种响应求解器提供了分子 ROKS 和 UKS 参考态的解析激发态核梯度，同时提供有限差分验证辅助工具、基于 PySCF/geomeTRIC "
+"的几何优化，以及独立的单端最小能量锥形交叉点（MECI）优化器。"
+
+#: ../../source/guide/gradients_meci.md:5
+msgid "Theory Overview"
+msgstr "理论概述"
+
+#: ../../source/guide/gradients_meci.md:7
+msgid ""
+"Analytic excited-state gradients are formulated via the **Lagrangian / Z-vector (coupled-"
+"perturbed Kohn-Sham)** method: the excited-state total energy $E_I = E_0 + \\omega_I$ (where "
+"$\\omega_I$ is the excitation energy) is made stationary with respect to orbital rotations "
+"$\\mathbf{Z}$ by solving a single linear response equation per excited state, avoiding explicit "
+"calculation of $3N_{\\mathrm{atom}}$ perturbed MO coefficients."
+msgstr ""
+"解析激发态梯度基于 **拉格朗日 / Z 矢量（耦合微扰 Kohn-Sham）** 方法构建：通过对每个激发态求解单个线性响应方程，使激发态总能量 $E_I = E_0 + "
+"\\omega_I$（其中 $\\omega_I$ 为激发能）关于轨道旋转 $\\mathbf{Z}$ 保持驻定，从而避免显式计算 $3N_{\\mathrm{atom}}$ 组微扰 MO "
+"系数。"
+
+#: ../../source/guide/gradients_meci.md:9
+msgid "**Spin adaptation.** Restricted `XTDA` with `use_delta_a=True` and restricted `XSF_TDA_down` with `SA=3` include the nuclear derivatives of $\\Delta A$ and its orbital response. Restricted `XSF_TDA_down` gradients support `SA=0` and `SA=3`. The gradient driver raises `NotImplementedError` for `SA=1` or `SA=2`."
+msgstr "**自旋适配。** 限制性 `XTDA`（`use_delta_a=True`）和限制性 `XSF_TDA_down`（`SA=3`）的梯度包含 $\\Delta A$ 的核坐标导数和轨道响应。限制性 `XSF_TDA_down` 梯度支持 `SA=0` 和 `SA=3`。若选择 `SA=1` 或 `SA=2`，梯度驱动程序会抛出 `NotImplementedError`。"
+
+#: ../../source/guide/gradients_meci.md:10
+msgid "**Transverse XC derivatives.** MCOL (`method=1`) requires third derivatives. ALDA0 (`method=0`) normally uses second derivatives for gradients, but its small-spin quadrature also requests third derivatives. COL (`method=2`) omits the transverse semilocal kernel."
+msgstr "**横向交换关联导数。** MCOL（`method=1`）需要三阶导数。ALDA0（`method=0`）的梯度通常使用二阶导数，但小磁化区域的数值积分也会请求三阶导数。COL（`method=2`）省略横向半局域核。"
+
+#: ../../source/guide/gradients_meci.md:11
+msgid "**Two-stage single-ended MECI optimization**: `MECI` implements a hybrid algorithm:"
+msgstr "**两阶段单端 MECI 优化**：`MECI` 实现了如下混合算法："
+
+#: ../../source/guide/gradients_meci.md:12
+msgid ""
+"**Far-seam approach** ($\\Delta E > \\text{switch\\_gap}$): Levine-Coe-Martinez (2008) smoothed "
+"penalty objective with a covalent model-Hessian damped BFGS step."
+msgstr ""
+"**远离接缝阶段**（$\\Delta E > \\text{switch\\_gap}$）：采用 Levine-Coe-Martinez (2008) 平滑惩罚目标函数，并结合共价模型 "
+"Hessian 的阻尼 BFGS 步长。"
+
+#: ../../source/guide/gradients_meci.md:13
+msgid ""
+"**Near-seam refinement** ($\\Delta E \\le \\text{switch\\_gap}$): Sicilia-Blancafort-Bearpark-"
+"Robb (2008) / Bearpark-Robb-Schlegel (1994) composed-step gradient projection in the branching "
+"plane $(\\mathbf{g}_{\\mathrm{diff}}, \\mathbf{h})$. Depending on the route and geometry, the "
+"near-seam branching plane selects native analytic NACs (`analytic`), rank-1 reference-state "
+"intersection handling (`rank1-ref`), Maeda-Ohno-Morokuma (2010) branching-plane updating (`bpu`),"
+" or gradient-difference-only (`gdv-only`) when the perpendicular coupling is negligible or BPU is"
+" not yet initialized. (See references in [How to Cite](../development/citation.md).)"
+msgstr ""
+"**近交叉缝精细优化**（$\\Delta E \\le \\text{switch\\_gap}$）：采用 Sicilia-Blancafort-Bearpark-Robb (2008) / "
+"Bearpark-Robb-Schlegel (1994) 在分支平面 $(\\mathbf{g}_{\\mathrm{diff}}, \\mathbf{h})$ "
+"中的组合步梯度投影方法。依据不同计算路径与几何构型，近交叉缝分支平面会选择原生解析 NAC（`analytic`）、秩 1 参考态交叉处理（`rank1-ref`）、Maeda-Ohno-"
+"Morokuma (2010) 分支平面更新（`bpu`），或在垂直耦合可忽略或 BPU 尚未初始化时退化为仅梯度差方向（`gdv-only`）。（文献详情见 "
+"[如何引用](../development/citation.md)。）"
+
+#: ../../source/guide/gradients_meci.md:15
+msgid "Analytic Excited-State Nuclear Gradients"
+msgstr "解析激发态核梯度"
+
+#: ../../source/guide/gradients_meci.md:17
+msgid "Call `td.nuc_grad_method(state=...)` after `td.kernel()` with a **1-based** excited-state index:"
+msgstr "在执行 `td.kernel()` 之后，使用 **1-based**（从 1 开始计数）的激发态索引调用 `td.nuc_grad_method(state=...)`："
+
+#: ../../source/guide/gradients_meci.md:31
+msgid "A successful energy calculation does not guarantee that LibXC provides the derivatives needed for gradients. For example, if `pyscf.dft.libxc.max_deriv_order('hse06')` returns 2, a restricted ALDA0 spin-flip gradient can fail at weakly polarized grid points. Switching to COL changes the response model."
+msgstr "能量计算成功后，仍需确认 LibXC 是否提供梯度所需的导数。例如，若 `pyscf.dft.libxc.max_deriv_order('hse06')` 返回 2，限制性 ALDA0 自旋翻转梯度可能在弱极化格点上计算失败。改用 COL 会改变响应模型。"
+
+#: ../../source/guide/gradients_meci.md:34
+msgid "Implemented analytic routes (`XTDDFT/grad/__init__.py`):"
+msgstr "已实现的解析路线（`XTDDFT/grad/__init__.py`）："
+
+#: ../../source/guide/gradients_meci.md:36
+msgid ""
+"`XTDA` (`method=0`) on molecular **ROKS** or **UKS** (conventional or RI-JK DF with "
+"`only_dfj=False`)."
+msgstr "分子 **ROKS** 或 **UKS** 参考态上的 `XTDA`（`method=0`）（常规积分或 `only_dfj=False` 的 RI-JK DF）。"
+
+#: ../../source/guide/gradients_meci.md:37
+msgid "`SF_TDA_up` (`method` in `{0, 1, 2}`) on molecular **ROKS** or **UKS** (conventional or RI-JK DF)."
+msgstr "分子 **ROKS** 或 **UKS** 参考态上的 `SF_TDA_up`（`method` 取自 `{0, 1, 2}`）（常规积分或 RI-JK DF）。"
+
+#: ../../source/guide/gradients_meci.md:38
+msgid ""
+"`XSF_TDA_down` (`method` in `{0, 1, 2}`) on molecular **ROKS** (`SA=0` or `SA=3` only) or **UKS**"
+" (`SA=0`), conventional or RI-JK DF."
+msgstr ""
+"分子 **ROKS**（仅 `SA=0` 或 `SA=3`）或 **UKS**（`SA=0`）上的 `XSF_TDA_down`（`method` 取 `{0, 1, 2}`），支持常规积分或 "
+"RI-JK 密度拟合。"
+
+#: ../../source/guide/gradients_meci.md:39
+msgid ""
+"Periodic (PBC) systems and RI-J (`only_dfj=True`) are not supported; GPU analytic gradients do "
+"not support MGGA functionals or `mcol_grad_shift > 0`."
+msgstr "不支持周期性（PBC）体系与 RI-J（`only_dfj=True`）；GPU 解析梯度不支持 MGGA 泛函或 `mcol_grad_shift > 0`。"
+
+#: ../../source/guide/gradients_meci.md:41
+msgid "Both analytic and finite-difference gradients count excited states from 1. They check the selected root for convergence and finite energies and amplitudes. `excited_energy` requests two extra roots to stabilize iteration and raises `ValueError` if the requested state is unavailable."
+msgstr "解析梯度和有限差分梯度的激发态编号均从 1 开始。两者都会检查目标根是否收敛、能量和振幅是否有限。`excited_energy` 会额外请求两个根以稳定迭代，若目标态不可用则抛出 `ValueError`。"
+
+#: ../../source/guide/gradients_meci.md:43
+msgid "Finite-Difference Gradients"
+msgstr "有限差分梯度"
+
+#: ../../source/guide/gradients_meci.md:45
+msgid ""
+"For verifying new functionals or custom setups, `XTDDFT.XTDDFT.grad.finite_difference` provides "
+"second-order (`fd_gradient`), fourth-order (`fd_gradient_forth`), and forward-difference "
+"(`forward_difference`) numerical gradient helpers:"
+msgstr ""
+"为便于验证新泛函或自定义配置，`XTDDFT.XTDDFT.grad.finite_difference` "
+"提供了二阶中心差分（`fd_gradient`）、四阶中心差分（`fd_gradient_forth`）和前向差分（`forward_difference`）数值梯度辅助函数："
+
+#: ../../source/guide/gradients_meci.md:58
+msgid ""
+"Supported `mk` labels: `\"xsc\"`, `\"usc\"`, `\"xsf_up\"`, `\"usf_up\"`, `\"xsf_down\"`, "
+"`\"usf_down\"`."
+msgstr "支持的 `mk` 标签：`\"xsc\"`、`\"usc\"`、`\"xsf_up\"`、`\"usf_up\"`、`\"xsf_down\"`、`\"usf_down\"`。"
+
+#: ../../source/guide/gradients_meci.md:60
+msgid "Excited-State Geometry Optimization"
+msgstr "激发态几何优化"
+
+#: ../../source/guide/gradients_meci.md:62
+msgid ""
+"Wrap the reference + response + analytic gradient evaluation with PySCF's "
+"`pyscf.geomopt.as_pyscf_method` and optimize with `geometric_solver` (requires `pip install "
+"geometric`; see the complete runnable driver in `examples/molecule/opt_geometry.py`)."
+msgstr ""
+"使用 PySCF 的 `pyscf.geomopt.as_pyscf_method` 封装参考态 + 响应 + 解析梯度计算，并通过 `geometric_solver` 进行优化（需安装 "
+"`pip install geometric`；完整可运行驱动脚本参见 `examples/molecule/opt_geometry.py`）。"
+
+#: ../../source/guide/gradients_meci.md:64
+msgid "Single-Ended MECI Optimization"
+msgstr "单端 MECI 优化"
+
+#: ../../source/guide/gradients_meci.md:66
+msgid ""
+"`XTDDFT.XTDDFT.nac.MECI.MECI` (requires Python 3.10+) optimizes Minimum Energy Conical "
+"Intersections directly from a completed molecular CPU response object (inheriting the analytic "
+"gradient `SA=0` or `SA=3` restriction for restricted `XSF_TDA_down`):"
+msgstr ""
+"`XTDDFT.XTDDFT.nac.MECI.MECI`（需要 Python 3.10+）可直接基于已完成的分子 CPU 响应对象优化最小能量锥形交叉（对于限制性 "
+"`XSF_TDA_down`，同样继承解析梯度仅支持 `SA=0` 或 `SA=3` 的限制）："
+
+#: ../../source/guide/gradients_meci.md:86
+msgid "MECI checks the full pool of candidate roots for convergence and finite values before tracking. If a buffer root fails, reconverge the response before starting the optimization. State 0 remains the reference for spin-conserving intersections."
+msgstr "MECI 在态追踪前检查所有候选根是否收敛、数值是否有限。如果缓冲区内的根未收敛，请先重新求解响应，再启动优化。自旋守恒交叉点计算中，态号 0 仍表示参考态。"
+
+#: ../../source/guide/gradients_meci.md:88
+msgid ""
+"During molecular CPU MECI optimization, identical reference XC derivative blocks are "
+"automatically shared between the two excited-state gradients at each geometry (bounded to a 128 "
+"MiB cache) for `XTDA`, `UTDA`, and MCOL spin-flip routes."
+msgstr "在分子 CPU MECI 优化过程中，对于 `XTDA`、`UTDA` 及 MCOL 自旋翻转路线，每个几何构型下两个激发态梯度会自动共享相同的参考态 XC 导数块（缓存上限为 128 MiB）。"
+
+#: ../../source/guide/gradients_meci.md:90
+msgid "Support Matrix"
+msgstr "支持矩阵"
+
+#: ../../source/guide/gradients_meci.md:92
+msgid "Feature"
+msgstr "功能特性"
+
+#: ../../source/guide/gradients_meci.md:92
+msgid "CPU (ROKS / UKS)"
+msgstr "CPU（ROKS / UKS）"
+
+#: ../../source/guide/gradients_meci.md:92
+msgid "GPU (ROKS / UKS)"
+msgstr "GPU（ROKS / UKS）"
+
+#: ../../source/guide/gradients_meci.md:92
+msgid "Conventional / RI-JK DF"
+msgstr "常规积分 / RI-JK DF"
+
+#: ../../source/guide/gradients_meci.md:92
+msgid "Molecular / PBC"
+msgstr "分子 / PBC"
+
+#: ../../source/guide/gradients_meci.md:94
+msgid "Analytic gradients (`XTDA`, `SF_TDA_up`, `XSF_TDA_down`)"
+msgstr "解析梯度（`XTDA`、`SF_TDA_up`、`XSF_TDA_down`）"
+
+#: ../../source/guide/gradients_meci.md:94 ../../source/guide/gradients_meci.md:96
+msgid "Yes / Yes (`XSF_TDA_down` ROKS: `SA=0, 3`)"
+msgstr "是 / 是（`XSF_TDA_down` ROKS：`SA=0, 3`）"
+
+#: ../../source/guide/gradients_meci.md:94
+msgid "Yes / Yes (no MGGA; no `mcol_grad_shift>0`)"
+msgstr "是 / 是（不支持 MGGA；不支持 `mcol_grad_shift>0`）"
+
+#: ../../source/guide/gradients_meci.md:94 ../../source/guide/gradients_meci.md:96
+msgid "Yes / Yes (`only_dfj=False`)"
+msgstr "是 / 是（`only_dfj=False`）"
+
+#: ../../source/guide/gradients_meci.md:94 ../../source/guide/gradients_meci.md:95 ../../source/guide/gradients_meci.md:96
+msgid "Molecular only"
+msgstr "仅分子"
+
+#: ../../source/guide/gradients_meci.md:95
+msgid "Finite-difference wrappers (`fd_gradient*`)"
+msgstr "有限差分封装（`fd_gradient*`）"
+
+#: ../../source/guide/gradients_meci.md:95
+msgid "Yes / Yes"
+msgstr "是 / 是"
+
+#: ../../source/guide/gradients_meci.md:95
+msgid "No (`excited_energy` only)"
+msgstr "否（仅 `excited_energy`）"
+
+#: ../../source/guide/gradients_meci.md:95
+msgid "Conventional only (`excited_energy` accepts `with_df`)"
+msgstr "仅常规积分（`excited_energy` 接受 `with_df`）"
+
+#: ../../source/guide/gradients_meci.md:96
+msgid "Single-ended `MECI` optimizer"
+msgstr "单端 `MECI` 优化器"
+
+#: ../../source/guide/gradients_meci.md:96
+msgid "No"
+msgstr "否"

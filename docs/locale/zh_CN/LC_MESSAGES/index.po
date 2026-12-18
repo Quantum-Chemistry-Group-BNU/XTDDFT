@@ -1,0 +1,117 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/index.md:82
+msgid "User Guide"
+msgstr "用户指南"
+
+#: ../../source/index.md:97
+msgid "Examples Gallery"
+msgstr "示例画廊"
+
+#: ../../source/index.md:105
+msgid "API Reference"
+msgstr "API 参考"
+
+#: ../../source/index.md:114
+msgid "Development & Citation"
+msgstr "开发与引用"
+
+#: ../../source/index.md:1
+msgid "XTDDFT"
+msgstr "XTDDFT"
+
+#: ../../source/index.md:3
+msgid "XTDDFT logo"
+msgstr "XTDDFT 徽标"
+
+#: ../../source/index.md:9
+msgid ""
+"**Spin-adapted time-dependent density functional theory for open-shell systems**, built on top of"
+" [PySCF](https://pyscf.org/) and [GPU4PySCF](https://github.com/pyscf/gpu4pyscf)."
+msgstr ""
+"**面向开壳层体系的自旋匹配含时密度泛函理论程序包**，构建于 [PySCF](https://pyscf.org/) 与 "
+"[GPU4PySCF](https://github.com/pyscf/gpu4pyscf) 之上。"
+
+#: ../../source/index.md:14
+msgid "Spin-Adapted Excitations"
+msgstr "自旋匹配激发态"
+
+#: ../../source/index.md:18
+msgid ""
+"Spin-conserving and spin-flip excited-state calculations for open-shell systems, reducing spin "
+"contamination across multiple spin manifolds."
+msgstr "面向开壳层体系的自旋守恒与自旋翻转激发态计算，有效抑制自旋污染，覆盖多自旋态流形。"
+
+#: ../../source/index.md:21
+msgid "Properties & Analysis"
+msgstr "性质与分析"
+
+#: ../../source/index.md:25
+msgid ""
+"Transition densities, dipoles, oscillator strengths, natural transition orbitals (NTOs), symmetry"
+" labels, and orbital cube/Molden export."
+msgstr "支持跃迁密度、跃迁偶极矩、振子强度、自然跃迁轨道（NTO）、对称性指认及轨道文件导出。"
+
+#: ../../source/index.md:28
+msgid "Gradients & Conical Intersections"
+msgstr "梯度与锥形交叉优化"
+
+#: ../../source/index.md:32
+msgid ""
+"Analytic and numerical excited-state nuclear gradients for geometry optimization and minimum-"
+"energy conical intersection (MECI) searches."
+msgstr "提供解析与数值激发态核梯度，支持激发态几何结构优化与最小能量锥形交叉点（MECI）搜索。"
+
+#: ../../source/index.md:35
+msgid "Non-Adiabatic Couplings"
+msgstr "非绝热耦合"
+
+#: ../../source/index.md:39
+msgid ""
+"Analytic and finite-difference non-adiabatic derivative couplings for studying radiationless "
+"transitions and excited-state dynamics."
+msgstr "提供解析与有限差分非绝热导数耦合计算，服务于无辐射跃迁与激发态动力学研究。"
+
+#: ../../source/index.md:42
+msgid "Spin-Orbit Coupling & Zeeman"
+msgstr "自旋-轨道耦合与塞曼效应"
+
+#: ../../source/index.md:46
+msgid ""
+"Relativistic spin-orbit coupling state interaction across neighboring spin manifolds, plus spin-"
+"separated Zeeman operators."
+msgstr "支持跨相邻自旋多重度的相对论自旋-轨道耦合态相互作用计算，以及塞曼算符构建。"
+
+#: ../../source/index.md:49
+msgid "GPU & Periodic Systems"
+msgstr "GPU 加速与周期性体系"
+
+#: ../../source/index.md:53
+msgid ""
+"GPU acceleration via GPU4PySCF alongside Gamma-point periodic boundary condition support for "
+"large molecules and solid-state defects."
+msgstr "支持基于 GPU4PySCF 的 GPU 加速及 Gamma 点周期性边界条件，适用于大分子与固体缺陷激发态计算。"
+
+#: ../../source/index.md:57
+msgid "Minimal Example"
+msgstr "最简示例"
+
+#: ../../source/index.md:78
+msgid "How to Cite"
+msgstr "如何引用"
+
+#: ../../source/index.md:80
+#, python-brace-format
+msgid ""
+"If you use **XTDDFT** in published research, please cite the foundational spin-adapted open-shell"
+" TD-DFT and SOC papers listed in {doc}`development/citation`."
+msgstr "如果在发表的研究中使用了 **XTDDFT**，请引用 {doc}`development/citation` 中列出的自旋匹配开壳层 TD-DFT 与 SOC 奠基性文献。"

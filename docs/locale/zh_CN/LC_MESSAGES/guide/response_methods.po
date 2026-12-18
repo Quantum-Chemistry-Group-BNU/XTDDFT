@@ -1,0 +1,363 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/guide/response_methods.md:1
+msgid "Response Methods"
+msgstr "响应方法"
+
+#: ../../source/guide/response_methods.md:3
+msgid ""
+"XTDDFT provides three open-shell Tamm-Dancoff Approximation (TDA) response solvers starting from "
+"a converged PySCF (or GPU4PySCF) **ROKS/ROHF** or **UKS/UHF** reference with spin projection $M_S"
+" = (N_\\alpha - N_\\beta)/2$ (total spin $S_i = M_S$ for a spin-pure restricted high-spin "
+"reference):"
+msgstr ""
+"XTDDFT 提供三种开壳层 Tamm-Dancoff 近似（TDA）响应求解器，均以已收敛的 PySCF（或 GPU4PySCF）**ROKS/ROHF** 或 **UKS/UHF** "
+"参考态为起点，其自旋投影为 $M_S = (N_\\alpha - N_\\beta)/2$（对于自旋纯的限制性高自旋参考态，总自旋 $S_i = M_S$）："
+
+#: ../../source/guide/response_methods.md:5
+msgid ""
+"**`XTDA`**: Spin-conserving excitations ($\\Delta M_S = 0$; target spin manifold $S_f = S_i$ on "
+"restricted references)."
+msgstr "**`XTDA`**：自旋守恒激发（$\\Delta M_S = 0$；在限制性参考态下目标自旋流形为 $S_f = S_i$）。"
+
+#: ../../source/guide/response_methods.md:6
+msgid ""
+"**`SF_TDA_up`**: Spin-flip-up excitations ($\\Delta M_S = +1$, $\\beta \\to \\alpha$; target "
+"manifold $S_f = S_i + 1$)."
+msgstr "**`SF_TDA_up`**：向上自旋翻转激发（$\\Delta M_S = +1$，$\\beta \\to \\alpha$；目标自旋流形为 $S_f = S_i + 1$）。"
+
+#: ../../source/guide/response_methods.md:7
+msgid ""
+"**`XSF_TDA_down`**: Spin-flip-down excitations ($\\Delta M_S = -1$, $\\alpha \\to \\beta$; spin-"
+"adapted $S_f = S_i - 1$ on restricted references with $S_i \\ge 1$, or conventional unrestricted "
+"SF-TDA with `SA=0` on UKS/UHF)."
+msgstr ""
+"**`XSF_TDA_down`**：向下自旋翻转激发（$\\Delta M_S = -1$，$\\alpha \\to \\beta$；在 $S_i \\ge 1$ "
+"的限制性参考态下给出自旋匹配的 $S_f = S_i - 1$，或在 UKS/UHF 下以 `SA=0` 执行常规非限制性 SF-TDA）。"
+
+#: ../../source/guide/response_methods.md:9
+msgid "Reference and root checks"
+msgstr "参考态与求根检查"
+
+#: ../../source/guide/response_methods.md:11
+msgid "Check that SCF converged and `mf.e_tot` is finite. ROKS/ROHF occupations must be 2, 1 or 0. UKS/UHF occupations must be 1 or 0 in each spin channel. Fractional occupations and inconsistent electron counts raise `ValueError`. When orbitals are reordered, use `td.mf` to interpret the orbital indices in the results."
+msgstr "确认 SCF 已收敛，且 `mf.e_tot` 为有限值。ROKS/ROHF 的占据数只能是 2、1 或 0，UKS/UHF 每个自旋通道的占据数只能是 1 或 0。分数占据或电子数不一致会触发 `ValueError`。若轨道发生重排，请用 `td.mf` 解读结果中的轨道编号。"
+
+#: ../../source/guide/response_methods.md:13
+msgid "Pass a positive integer to `kernel(nstates=...)`. The solver caps the request at the available dimension after projection or freezing. Use `td.nstates` for the actual root count. The return value `energies_ev` is in eV, `td.e` is in Hartree, and column `i` of `td.v` corresponds to `td.e[i]`."
+msgstr "`kernel(nstates=...)` 接受正整数。请求的根数超过投影或冻结后的可用维数时，求解器按该维数截断。实际根数见 `td.nstates`。返回的 `energies_ev` 以 eV 为单位，`td.e` 以 Hartree 为单位，`td.v` 的第 `i` 列对应 `td.e[i]`。"
+
+#: ../../source/guide/response_methods.md:15
+msgid "For Davidson and Krylov, inspect `td.converged` for each root. Dense diagonalization sets it to `None`. If the lowest roots are important, compare with a larger trial space or a dense solution on a small system. A small residual alone cannot establish that every lower root was found."
+msgstr "使用 Davidson 或 Krylov 时，请逐根检查 `td.converged`。稠密对角化时该属性为 `None`。若关注最低几个根，可扩大初猜空间，或在小体系上与稠密解比较。仅凭残差很小无法确认是否遗漏了能量更低的根。"
+
+#: ../../source/guide/response_methods.md:17
+msgid "Theory Overview"
+msgstr "理论概述"
+
+#: ../../source/guide/response_methods.md:19
+msgid ""
+"Standard unrestricted TD-DFT / TDA on open-shell references often suffers from spin contamination"
+" because single-excitation determinants are generally not eigenstates of $\\hat{S}^2$. In spin-"
+"adapted open-shell TD-DFT (X-TDDFT / X-TDA; [Li & Liu, 2010](../development/citation.md)) and its"
+" spin-flip-down extension (XSF-TDA; [Zhao & Li, 2026](../development/citation.md)), excitations "
+"from a restricted open-shell reference are formulated in a spin-adapted basis across core ($C$), "
+"open-shell ($O$), and virtual ($V$) orbitals, with the missing spin-coupling contributions folded"
+" into an effective **spin-adaptation correction** $\\Delta A$:"
+msgstr ""
+"对开壳层参考态使用标准非限制性 TD-DFT / TDA 时，由于单激发行列式通常不是 $\\hat{S}^2$ 的本征态，往往会出现严重的自旋污染。在自旋匹配开壳层 TD-"
+"DFT（X-TDDFT / X-TDA；[Li & Liu, 2010](../development/citation.md)）及其向下自旋翻转扩展（XSF-TDA；[Zhao & Li, "
+"2026](../development/citation.md)）中，从限制性开壳层参考态出发的激发在芯轨道（$C$）、开壳层轨道（$O$）与虚轨道（$V$）上以自旋匹配基表示，并将缺失的自旋耦合贡献折合进有效的"
+" **自旋匹配修正** $\\Delta A$ 中："
+
+#: ../../source/guide/response_methods.md:21
+msgid "\\mathbf{A}^{\\mathrm{X}} = \\mathbf{A}^{\\mathrm{TDA}} + \\Delta\\mathbf{A}."
+msgstr "\\mathbf{A}^{\\mathrm{X}} = \\mathbf{A}^{\\mathrm{TDA}} + \\Delta\\mathbf{A}."
+
+#: ../../source/guide/response_methods.md:25
+msgid ""
+"**Spin-conserving (`XTDA`)**: Adds the $\\Delta A$ correction on restricted open-shell references"
+" to suppress spin contamination ([Li & Liu, 2010](../development/citation.md)); unrestricted "
+"references run conventional spin-conserving TDA (`UTDA`)."
+msgstr ""
+"**自旋守恒（`XTDA`）**：在限制性开壳层参考态上引入 $\\Delta A$ 修正以抑制自旋污染（[Li & Liu, "
+"2010](../development/citation.md)）；非限制性参考态则执行常规自旋守恒 TDA（`UTDA`）。"
+
+#: ../../source/guide/response_methods.md:26
+msgid ""
+"**Spin-flip-down (`XSF_TDA_down`)**: Starting from a high-spin restricted reference ($S_i \\ge "
+"1$), $\\alpha \\to \\beta$ excitations span $\\mathrm{CV}$, $\\mathrm{CO}$, $\\mathrm{OV}$, and "
+"$\\mathrm{OO}$ blocks. `SA` selects the spin-adaptation level ([Zhao & Li, "
+"2026](../development/citation.md)), while `remove=True` projects out the redundant "
+"$S_-|\\Phi_0\\rangle$ component to isolate physical $S_f = S_i - 1$ states. Unrestricted, "
+"doublet, and closed-shell references use conventional SF-TDA (`SA=0`)."
+msgstr ""
+"**向下自旋翻转（`XSF_TDA_down`）**：从高自旋限制性参考态（$S_i \\ge 1$）出发，$\\alpha \\to \\beta$ 激发涵盖 "
+"$\\mathrm{CV}$、$\\mathrm{CO}$、$\\mathrm{OV}$ 和 $\\mathrm{OO}$ 四个分块。`SA` 控制自旋匹配级别（[Zhao & Li, "
+"2026](../development/citation.md)），`remove=True` 投影剔除冗余的 $S_-|\\Phi_0\\rangle$ 分量以分离物理的 $S_f = "
+"S_i - 1$ 态。非限制性、双重态与闭壳层参考态使用常规 SF-TDA（`SA=0`）。"
+
+#: ../../source/guide/response_methods.md:27
+msgid "**Spin-flip XC kernel options (`method`)**:"
+msgstr "**自旋翻转 XC 核选项（`method`）**："
+
+#: ../../source/guide/response_methods.md:28
+msgid ""
+"**`method=0` (ALDA0)**: Local transverse kernel $f_{\\mathrm{xc}}^{\\alpha\\beta} = "
+"(v_{\\mathrm{xc}}^\\alpha - v_{\\mathrm{xc}}^\\beta) / (\\rho_\\alpha - \\rho_\\beta)$ with "
+"smooth quadrature regularization in the small-spin limit."
+msgstr ""
+"**`method=0`（ALDA0）**：局域横向核 $f_{\\mathrm{xc}}^{\\alpha\\beta} = (v_{\\mathrm{xc}}^\\alpha - "
+"v_{\\mathrm{xc}}^\\beta) / (\\rho_\\alpha - \\rho_\\beta)$，并在小自旋极化极限下做平滑数值正则化。"
+
+#: ../../source/guide/response_methods.md:29
+msgid ""
+"**`method=1` (MCOL — Multicollinear)**: Non-collinear spin-flip kernel evaluated by Gauss-"
+"Legendre angular projection (`collinear_samples`), capturing GGA and MGGA gradient contributions "
+"rotationally invariantly."
+msgstr ""
+"**`method=1`（MCOL — 多共线）**：通过 Gauss-Legendre 角度投影（`collinear_samples`）计算非共线自旋翻转核，以旋转不变的方式纳入 GGA 与"
+" MGGA 梯度贡献。"
+
+#: ../../source/guide/response_methods.md:30
+msgid ""
+"**`method=2` (COL — Collinear)**: Collinear approximation omitting the transverse semilocal XC "
+"kernel, retaining orbital, exact-exchange, and applicable $\\Delta A$ contributions."
+msgstr "**`method=2`（COL — 共线）**：省略横向半局域 XC 核的共线近似，保留轨道能差、精确交换以及适用的 $\\Delta A$ 贡献。"
+
+#: ../../source/guide/response_methods.md:32
+msgid "`XTDA`: Spin-Conserving Response ($S_f = S_i$)"
+msgstr "`XTDA`：自旋守恒响应（$S_f = S_i$）"
+
+#: ../../source/guide/response_methods.md:49
+msgid "Key options:"
+msgstr "主要选项："
+
+#: ../../source/guide/response_methods.md:51
+msgid ""
+"`use_delta_a=True` (default) enables the $\\Delta A$ spin-adaptation correction on ROKS/ROHF "
+"references; set `use_delta_a=False` to compare against unadapted spin-conserving TDA."
+msgstr ""
+"`use_delta_a=True`（默认）在 ROKS/ROHF 参考态上启用 $\\Delta A$ 自旋匹配修正；设为 `use_delta_a=False` 可与未做自旋匹配的自旋守恒 "
+"TDA 进行对比。"
+
+#: ../../source/guide/response_methods.md:52
+msgid ""
+"Stored eigenvectors use the spin-tensor basis (`CV(0)|CO(0)|OV(0)|CV(1)`) for ROKS/ROHF and the "
+"spin-orbital basis (`CVa|OVa|COb|CVb`) for UKS/UHF (`UTDA`)."
+msgstr ""
+"存储的本征矢量在 ROKS/ROHF 下采用自旋张量基（`CV(0)|CO(0)|OV(0)|CV(1)`），在 "
+"UKS/UHF（`UTDA`）下保持自旋轨道基（`CVa|OVa|COb|CVb`）。"
+
+#: ../../source/guide/response_methods.md:53
+msgid ""
+"Optional batching parameters (`jk_batch_size`, `jk_block_split`, `dense_batch_size`, "
+"`davidson_matvec_batch_size`) help control memory usage for large systems."
+msgstr "可选分批参数（`jk_batch_size`、`jk_block_split`、`dense_batch_size`、`davidson_matvec_batch_size`）可用于控制大体系的内存占用。"
+
+#: ../../source/guide/response_methods.md:55
+msgid "`SF_TDA_up`: Spin-Flip-Up Response ($S_f = S_i + 1$)"
+msgstr "`SF_TDA_up`：向上自旋翻转响应（$S_f = S_i + 1$）"
+
+#: ../../source/guide/response_methods.md:72
+msgid ""
+"Because spin-flip-up excitations promote a $\\beta$-occupied orbital to an $\\alpha$-virtual "
+"orbital ($C \\to V$), they form a single $\\mathrm{CV}$ excitation block and yield spin-pure $S_f"
+" = S_i + 1$ states on a spin-pure restricted open-shell (ROKS/ROHF) reference."
+msgstr ""
+"由于向上自旋翻转激发将 $\\beta$ 占据轨道电子激发至 $\\alpha$ 虚轨道（$C \\to V$），它们仅构成单个 $\\mathrm{CV}$ "
+"激发块，并在自旋纯的限制性开壳层（ROKS/ROHF）参考态上直接给出自旋纯的 $S_f = S_i + 1$ 态。"
+
+#: ../../source/guide/response_methods.md:74
+msgid "`XSF_TDA_down`: Spin-Flip-Down Response ($S_f = S_i - 1$)"
+msgstr "`XSF_TDA_down`：向下自旋翻转响应（$S_f = S_i - 1$）"
+
+#: ../../source/guide/response_methods.md:97
+msgid "Spin-Adaptation Levels (`SA`), `remove`, and `frozen`"
+msgstr "自旋匹配级别（`SA`）、`remove` 与 `frozen`"
+
+#: ../../source/guide/response_methods.md:99
+msgid "`SA`"
+msgstr "`SA`"
+
+#: ../../source/guide/response_methods.md:99
+msgid "Restricted Open-Shell ($S_i \\ge 1$) Meaning"
+msgstr "限制性开壳层（$S_i \\ge 1$）含义"
+
+#: ../../source/guide/response_methods.md:99
+msgid "Default `remove` (ROKS)"
+msgstr "默认 `remove`（ROKS）"
+
+#: ../../source/guide/response_methods.md:99
+msgid "Unrestricted (UKS/UHF) Behavior"
+msgstr "非限制性（UKS/UHF）行为"
+
+#: ../../source/guide/response_methods.md:101
+msgid "`0`"
+msgstr "`0`"
+
+#: ../../source/guide/response_methods.md:101
+msgid "Conventional SF-TDA (no $\\Delta A$)"
+msgstr "常规 SF-TDA（无 $\\Delta A$）"
+
+#: ../../source/guide/response_methods.md:101
+msgid "`False`"
+msgstr "`False`"
+
+#: ../../source/guide/response_methods.md:101
+msgid "Default (`SA=0`, `remove=False`)"
+msgstr "默认值（`SA=0`，`remove=False`）"
+
+#: ../../source/guide/response_methods.md:102
+msgid "`1`"
+msgstr "`1`"
+
+#: ../../source/guide/response_methods.md:102
+msgid "Add diagonal $\\Delta A$ blocks only"
+msgstr "仅加入对角 $\\Delta A$ 分块"
+
+#: ../../source/guide/response_methods.md:102 ../../source/guide/response_methods.md:103 ../../source/guide/response_methods.md:104
+msgid "`True`"
+msgstr "`True`"
+
+#: ../../source/guide/response_methods.md:102 ../../source/guide/response_methods.md:103 ../../source/guide/response_methods.md:104
+msgid "$\\Delta A$ is bypassed on UKS/UHF"
+msgstr "UKS/UHF 上跳过 $\\Delta A$"
+
+#: ../../source/guide/response_methods.md:103
+msgid "`2`"
+msgstr "`2`"
+
+#: ../../source/guide/response_methods.md:103
+msgid "Add all $\\Delta A$ blocks except $\\mathrm{OO}$"
+msgstr "加入除 $\\mathrm{OO}$ 外的所有 $\\Delta A$ 分块"
+
+#: ../../source/guide/response_methods.md:104
+msgid "`3`"
+msgstr "`3`"
+
+#: ../../source/guide/response_methods.md:104
+msgid "Full $\\Delta A$ spin-adaptation correction (ROKS default)"
+msgstr "完整 $\\Delta A$ 自旋匹配修正（ROKS 默认值）"
+
+#: ../../source/guide/response_methods.md:106
+msgid ""
+"Pass `remove=True` or `remove=False` explicitly in `td.kernel(...)` to override the automatic "
+"default."
+msgstr "在 `td.kernel(...)` 中显式传入 `remove=True` 或 `remove=False` 可覆盖自动默认值。"
+
+#: ../../source/guide/response_methods.md:107
+msgid "For restricted doublet ($S_i = 1/2$) or closed-shell ($S_i = 0$) references, use `SA=0`."
+msgstr "对于限制性双重态（$S_i = 1/2$）或闭壳层（$S_i = 0$）参考态，请使用 `SA=0`。"
+
+#: ../../source/guide/response_methods.md:108
+msgid "To freeze core orbitals, use `davidson=False` and `remove=False` with a positive integer `frozen`. Use `frozen=None` for the full space. The current implementation treats `frozen=0` as one frozen orbital, ignores `frozen` with dense projection, and rejects it in iterative solves."
+msgstr "冻结芯轨道时，设置 `davidson=False`、`remove=False`，并用正整数 `frozen` 指定冻结数。完整空间请使用 `frozen=None`。当前实现将 `frozen=0` 解释为冻结一个轨道，稠密投影时忽略 `frozen`，迭代求解时拒绝冻结。"
+
+#: ../../source/guide/response_methods.md:111
+msgid "Use frozen-space results for energies only. Transition densities and gradients expect full amplitudes, and MECI does not carry the frozen orbital mapping to the next geometry. Rerun with `frozen=None` before these calculations."
+msgstr "冻结空间的结果仅用于能量计算。跃迁密度和梯度需要完整振幅，MECI 也不会把冻结轨道映射传递到下一构型。计算这些性质或进行优化前，请设置 `frozen=None` 重新求解。"
+
+#: ../../source/guide/response_methods.md:114
+msgid "Iterative vs. Dense Eigensolvers"
+msgstr "迭代式与稠密本征值求解器"
+
+#: ../../source/guide/response_methods.md:116
+msgid ""
+"**`davidson=True`** (default): Matrix-free iterative diagonalization. Choose "
+"`davidson_method=\"davidson\"` (PySCF Davidson / GPU4PySCF `_lr_eig`) or "
+"`davidson_method=\"krylov\"` (`pyscf-forge` Krylov solver)."
+msgstr ""
+"**`davidson=True`**（默认）：无矩阵迭代对角化。可选择 `davidson_method=\"davidson\"`（PySCF Davidson / GPU4PySCF "
+"`_lr_eig`）或 `davidson_method=\"krylov\"`（`pyscf-forge` Krylov 求解器）。"
+
+#: ../../source/guide/response_methods.md:117
+msgid ""
+"**`davidson=False`**: Explicitly builds the full response matrix `td.A` and diagonalizes it "
+"densely (useful for small molecules, debugging, or checking all roots)."
+msgstr "**`davidson=False`**：显式构造完整响应矩阵 `td.A` 并进行稠密对角化（适用于小分子、调试或检查全部本征根）。"
+
+#: ../../source/guide/response_methods.md:119
+msgid "For Davidson and Krylov, pass extra trial vectors as rows of `init_space` in the solver's internal basis. The solver combines them with its default guesses and uses pivoted QR to retain independent directions even when a vector is repeated. For an iterative `XTDA` restart from a saved archive, use `raw_vectors.T`."
+msgstr "使用 Davidson 或 Krylov 时，按求解器的内部基组表示额外的试探向量，每行一个，传入 `init_space`。求解器将这些向量与默认初猜合并，通过带列主元的 QR 分解保留线性独立方向，即使输入含有重复向量。从已保存的 `XTDA` 迭代结果重启时，使用 `raw_vectors.T`。"
+
+#: ../../source/guide/response_methods.md:121
+msgid "When `nv=0`, restricted `XTDA` skips the CV correction and solves the remaining core-to-open (CO) excitations. If the entire excitation space is empty, `kernel()` raises `ValueError`."
+msgstr "当 `nv=0` 时，限制性 `XTDA` 跳过 CV 校正，继续求解从闭壳层轨道到开壳层轨道的激发（CO）。若整个激发空间为空，`kernel()` 会抛出 `ValueError`。"
+
+#: ../../source/guide/response_methods.md:123
+msgid "Support Matrix"
+msgstr "支持矩阵"
+
+#: ../../source/guide/response_methods.md:125
+msgid "Feature"
+msgstr "功能特性"
+
+#: ../../source/guide/response_methods.md:125
+msgid "`XTDA`"
+msgstr "`XTDA`"
+
+#: ../../source/guide/response_methods.md:125
+msgid "`SF_TDA_up`"
+msgstr "`SF_TDA_up`"
+
+#: ../../source/guide/response_methods.md:125
+msgid "`XSF_TDA_down`"
+msgstr "`XSF_TDA_down`"
+
+#: ../../source/guide/response_methods.md:127
+msgid "References"
+msgstr "参考态"
+
+#: ../../source/guide/response_methods.md:127
+msgid "ROKS/ROHF, UKS/UHF"
+msgstr "ROKS/ROHF, UKS/UHF"
+
+#: ../../source/guide/response_methods.md:128
+msgid "Spin-flip kernel (`method`)"
+msgstr "自旋翻转核（`method`）"
+
+#: ../../source/guide/response_methods.md:128
+msgid "—"
+msgstr "—"
+
+#: ../../source/guide/response_methods.md:128
+msgid "`0` (ALDA0), `1` (MCOL), `2` (COL)"
+msgstr "`0`（ALDA0）、`1`（MCOL）、`2`（COL）"
+
+#: ../../source/guide/response_methods.md:129
+msgid "Spin adaptation"
+msgstr "自旋匹配"
+
+#: ../../source/guide/response_methods.md:129
+msgid "`use_delta_a` (ROKS/ROHF only)"
+msgstr "`use_delta_a`（仅限 ROKS/ROHF）"
+
+#: ../../source/guide/response_methods.md:129
+msgid "Spin-pure on ROKS/ROHF"
+msgstr "在 ROKS/ROHF 上自旋纯"
+
+#: ../../source/guide/response_methods.md:129
+msgid "`SA` in `{0, 1, 2, 3}` on ROKS ($S_i \\ge 1$); `SA=0` on UKS"
+msgstr "ROKS（$S_i \\ge 1$）上 `SA` 取 `{0, 1, 2, 3}`；UKS 上取 `SA=0`"
+
+#: ../../source/guide/response_methods.md:130
+msgid "CPU / GPU"
+msgstr "CPU / GPU"
+
+#: ../../source/guide/response_methods.md:130 ../../source/guide/response_methods.md:131
+msgid "Yes / Yes"
+msgstr "是 / 是"
+
+#: ../../source/guide/response_methods.md:131
+msgid "Molecular / Gamma-PBC"
+msgstr "分子 / Gamma 点周期性体系"

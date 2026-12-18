@@ -1,9 +1,9 @@
-"""SOC 态相互作用高层驱动。
+"""High-level spin-orbit coupling state interaction (SOC-SI) driver.
 
-运行所选自旋块的本地方法（XSF-TDA-down 给出 |S->、XTDA 给出 |So>、
-SF-TDA-up 给出 |S+>），用 sf-X2C + SOMF 构造自旋轨道耦合哈密顿量，
-最后交给 SI_driver 做态相互作用。跃迁偶极矩阵直接复用三个方法类自带
-的 transition_dipole_matrix / transition_dipoles_ground 实现。
+Runs the selected spin blocks (``XSF_TDA_down`` for ``|S->``, ``XTDA`` for
+``|So>``, and ``SF_TDA_up`` for ``|S+>``), builds the sf-X2C + SOMF spin-orbit
+Hamiltonian ``Vso``, and diagonalizes the coupled state-interaction matrix with
+:class:`~XTDDFT.XTDDFT.soc.si_driver.SI_driver`.
 """
 
 from numbers import Integral
@@ -27,25 +27,61 @@ except ModuleNotFoundError:
 
 
 class SOCSI:
-    """自旋轨道耦合态相互作用（SOC-SI）驱动。
+    """Spin-orbit coupling state interaction (SOC-SI) driver.
 
-    Args:
-        mf: ROKS/RHF 参考态（分子体系，PBC 与 UKS 暂不支持）。
-        nstates: (n_sm, n_so, n_sp)，|S->、|So>、|S+> 三个自旋块分别要
-            多少个激发态。0 表示跳过该块。S=1/2 时 |S-> 块不存在，
-            n_sm 会被忽略。三个块均为空时需要保留基态。
-        xsf_method / sf_method: 传给 XSF_TDA_down / SF_TDA_up 的 method。
-        davidson: 三个方法是否用 Davidson 求解。
-        davidson_backend: "cpu" 或 "gpu"。
-        davidson_method: "davidson" 或 "krylov"。
-        davidson_verbose: 是否输出三个自旋块的迭代日志，默认开启。
-        ngs: 是否包含基态（1）或不包含（0）。
-        cal_osc: 是否计算跃迁偶极矩和振子强度。
-        iop: "x2c" 或 "bp"，传给 get_soDKH1_somf。
-        include_mf2e / mf2e_impl / nproc / use_1c: SOMF 双电子项参数。
-        c: 光速，默认 BDF 值 137.0359895。
-        xsf_kwargs / xtda_kwargs / sf_kwargs: 传给各方法类的额外参数。
-        backend: "auto"/"cpu"/"gpu"，SOC 计算（Vso/SI）使用的硬件后端。
+    Combines spin-adapted open-shell TDA roots across the :math:`|S-1\\rangle`,
+    :math:`|S\\rangle`, and :math:`|S+1\\rangle` manifolds with an sf-X2C/BP
+    spin-orbit mean-field (SOMF) operator to compute spin-orbit coupled states
+    and transition oscillator strengths.
+
+    Parameters
+    ----------
+    mf : pyscf.scf.hf.SCF
+        Converged molecular open-shell ROHF/ROKS reference (:math:`S \\ge 1/2`),
+        typically with ``scf.sfx2c`` enabled. PBC and UKS references are not
+        supported.
+    nstates : tuple of int, default=(20, 20, 20)
+        Number of excited roots ``(n_sm, n_so, n_sp)`` requested in the
+        ``|S->``, ``|So>``, and ``|S+>`` blocks. Setting an entry to ``0``
+        skips that block. When ``S == 0.5``, ``n_sm`` is ignored.
+    xsf_method : {0, 1, 2}, default=0
+        XC kernel method forwarded to :class:`XSF_TDA_down`.
+    sf_method : {0, 1, 2}, default=0
+        XC kernel method forwarded to :class:`SF_TDA_up`.
+    davidson : bool, default=True
+        Use iterative diagonalization for the spin-free TDA blocks.
+    davidson_backend : {'cpu', 'gpu'}, default='cpu'
+        Backend for the iterative TDA eigensolver.
+    davidson_method : {'davidson', 'krylov'}, default='davidson'
+        Iterative eigensolver implementation.
+    ngs : {0, 1}, default=1
+        Include (``1``) or exclude (``0``) the reference ground state.
+    cal_osc : bool, default=True
+        Assemble and transform spin-orbit coupled transition dipoles on
+        ``self.mysi.dmso`` (call ``self.mysi.summary_osc()`` to print
+        oscillator strengths).
+    iop : {'x2c', 'bp'}, default='x2c'
+        Spin-orbit operator flavor passed to :func:`get_soDKH1_somf`.
+    include_mf2e : bool, default=True
+        Include two-electron spin-orbit mean-field (SOMF) terms.
+    mf2e_impl : str, default='auto'
+        Two-electron SOMF contraction implementation.
+    nproc : int, default=1
+        Number of worker processes for parallel SOMF two-electron evaluation.
+    use_1c : bool, default=True
+        Apply the one-center approximation to two-electron SOMF integrals.
+    c : float, optional
+        Speed of light in atomic units. Defaults to ``BDF_c`` (137.0359895).
+    xsf_kwargs : dict, optional
+        Extra keyword arguments forwarded to :class:`XSF_TDA_down`.
+    xtda_kwargs : dict, optional
+        Extra keyword arguments forwarded to :class:`XTDA`.
+    sf_kwargs : dict, optional
+        Extra keyword arguments forwarded to :class:`SF_TDA_up`.
+    backend : {'auto', 'cpu', 'gpu'}, default='auto'
+        Hardware backend used for ``Vso`` construction and SI diagonalization.
+    davidson_verbose : bool, default=True
+        Print iterative solver diagnostics for the spin-free TDA blocks.
     """
 
     def __init__(self, mf, nstates=(20, 20, 20), xsf_method=0, sf_method=0,
@@ -127,7 +163,20 @@ class SOCSI:
         return {"gs_so": gs_so, "so": so, "sm": sm, "sp": sp}
 
     def kernel(self, printnum=40):
-        """运行所选自旋块的 TDA、构造 Vso 并做 SOC 态相互作用。"""
+        """Run spin-free TDA blocks, construct ``Vso``, and solve the SOC-SI problem.
+
+        Parameters
+        ----------
+        printnum : int, default=40
+            Maximum number of spin-orbit coupled levels printed in the summary.
+
+        Returns
+        -------
+        eso : numpy.ndarray
+            Spin-orbit coupled state energies in Hartree relative to the reference.
+        vso : numpy.ndarray
+            Complex spin-orbit eigenvectors in the spin-free multiplet basis.
+        """
         if len(self.nstates) != 3 or any(
             not isinstance(n, Integral) or n < 0 for n in self.nstates
         ):

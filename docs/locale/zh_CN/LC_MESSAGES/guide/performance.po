@@ -1,0 +1,195 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/guide/performance.md:1
+msgid "Performance & Architecture"
+msgstr "性能与架构"
+
+#: ../../source/guide/performance.md:3
+msgid ""
+"This page summarizes XTDDFT's internal backend dispatch, CPU/GPU parallelism, integral batching, "
+"and memory-budget controls so you can tune large calculations reliably."
+msgstr "本页总结了 XTDDFT 的内部后端调度、CPU/GPU 并行机制、积分分批以及内存预算控制，便于可靠地调优大规模计算。"
+
+#: ../../source/guide/performance.md:5
+msgid "Backend Architecture (`XTDDFT.utils.backend`)"
+msgstr "后端架构（`XTDDFT.utils.backend`）"
+
+#: ../../source/guide/performance.md:7
+msgid ""
+"`Backend` wraps only the minimal NumPy/CuPy array abstraction (`xp`, `asarray`, `asnumpy`, "
+"`contract`, `to_cpu`, `to_gpu`, `cast`):"
+msgstr "`Backend` 仅封装了最小化的 NumPy/CuPy 数组抽象（`xp`、`asarray`、`asnumpy`、`contract`、`to_cpu`、`to_gpu`、`cast`）："
+
+#: ../../source/guide/performance.md:9
+msgid ""
+"Call `set_backend(\"cpu\")` or `set_backend(\"gpu\")` **before** instantiating SCF or response "
+"solvers."
+msgstr "请在实例化 SCF 或响应求解器**之前**调用 `set_backend(\"cpu\")` 或 `set_backend(\"gpu\")`。"
+
+#: ../../source/guide/performance.md:10
+msgid ""
+"The default mode `\"auto\"` selects GPU whenever CuPy and a working CUDA runtime are detected, "
+"and CPU otherwise."
+msgstr "默认模式 `\"auto\"` 在检测到 CuPy 及可用的 CUDA 运行时时自动选择 GPU，否则回退至 CPU。"
+
+#: ../../source/guide/performance.md:11
+msgid "The solver groups orbitals by descending occupation, preserving the original order within each group. ROKS/ROHF uses a single C, O, V ordering. UKS/UHF sorts the two spin channels independently. If a permutation is needed, the solver copies the reference and reorders coefficients, energies, occupations and attached labels (`orbsym`, `mo_ea`, `mo_eb`) together."
+msgstr "求解器按占据数从高到低分组，组内保留原有顺序。ROKS/ROHF 共用一套 C、O、V 排序，UKS/UHF 的两个自旋通道分别排序。需要重排时，求解器复制参考态，并同步调整轨道系数、能量、占据数和附加标签（`orbsym`、`mo_ea`、`mo_eb`）。"
+
+#: ../../source/guide/performance.md:13
+msgid "Multicollinear (MCOL) Grid Parallelism"
+msgstr "多共线（MCOL）格点并行"
+
+#: ../../source/guide/performance.md:15
+msgid "For molecular CPU calculations, large XC grid blocks in:"
+msgstr "对于分子体系 CPU 计算，以下路径中的大型 XC 格点分块："
+
+#: ../../source/guide/performance.md:17
+msgid "`XSF_TDA_down` (Davidson and dense modes),"
+msgstr "`XSF_TDA_down`（Davidson 模式与稠密矩阵模式），"
+
+#: ../../source/guide/performance.md:18
+msgid "native analytic MCOL spin-flip gradients, and"
+msgstr "原生解析 MCOL 自旋翻转梯度，以及"
+
+#: ../../source/guide/performance.md:19
+msgid "native analytic MCOL spin-flip NACs"
+msgstr "原生解析 MCOL 自旋翻转 NAC"
+
+#: ../../source/guide/performance.md:21
+msgid ""
+"can be evaluated in parallel across multiple worker threads (each using one PySCF OpenMP thread; "
+"automatic selection caps at 8 workers, while an explicit `XTDDFT_MCOL_WORKERS` value may exceed "
+"8):"
+msgstr "可在多个工作线程间并行计算（每个线程使用一个 PySCF OpenMP 线程；自动选择上限为 8 个工作线程，而显式设置 `XTDDFT_MCOL_WORKERS` 时可超过 8）："
+
+#: ../../source/guide/performance.md:31
+msgid ""
+"If BLAS thread limits are already set to `1` before Python starts, XTDDFT automatically picks up "
+"to 8 workers within PySCF's thread budget."
+msgstr "如果在启动 Python 前已将 BLAS 线程数限制设为 `1`，XTDDFT 会在 PySCF 的线程预算内自动选用最多 8 个工作线程。"
+
+#: ../../source/guide/performance.md:33
+msgid "ALDA0 & MCOL Kernel Optimizations"
+msgstr "ALDA0 与 MCOL 核函数优化"
+
+#: ../../source/guide/performance.md:35
+msgid ""
+"**ALDA0 small-spin limit**: When $|\\rho_\\alpha - \\rho_\\beta| \\le \\max(10^{-2}|\\rho_\\alpha"
+" + \\rho_\\beta|, 10^{-15})$, `alda0_kernel_values` switches smoothly to 4-point Gauss-Legendre "
+"quadrature of the exact integral identity, preventing cancellation and division-by-zero noise in "
+"both excitation energies and analytic derivatives."
+msgstr ""
+"**ALDA0 小自旋极限**: 当 $|\\rho_\\alpha - \\rho_\\beta| \\le \\max(10^{-2}|\\rho_\\alpha + "
+"\\rho_\\beta|, 10^{-15})$ 时，`alda0_kernel_values` 会平滑切换至精确积分恒等式的 4 点 Gauss-Legendre "
+"求积，从而避免激发能与解析导数计算中的相消误差与除零噪声。"
+
+#: ../../source/guide/performance.md:36
+msgid "**Dense ALDA0** supports LDA, GGA and MGGA spin-flip response. The GGA and MGGA paths keep the requested functional and use the density component for the transverse contraction. Dense and iterative paths pass the same range-separation parameter for screened hybrids such as HSE06."
+msgstr "**稠密 ALDA0** 支持 LDA、GGA 和 MGGA 自旋翻转响应。GGA 和 MGGA 路径保留所选泛函，并用密度分量完成横向收缩。对于 HSE06 等屏蔽杂化泛函，稠密和迭代路径传入相同的范围分离参数。"
+
+#: ../../source/guide/performance.md:37
+msgid ""
+"**MCOL gradient regularization (`mcol_grad_shift`)**: Pass `mcol_grad_shift > 0` (e.g., `1e-6`) "
+"to `SF_TDA_up` or `XSF_TDA_down` on **CPU** paths to regularize vanishing GGA/MGGA density-"
+"gradient invariants when stabilizing finite-difference or analytic derivative comparisons (GPU "
+"MCOL responses and gradients reject `mcol_grad_shift > 0`)."
+msgstr ""
+"**MCOL 梯度正则化（`mcol_grad_shift`）**：在 **CPU** 路径上向 `SF_TDA_up` 或 `XSF_TDA_down` 传入 `mcol_grad_shift"
+" > 0`（例如 `1e-6`），可在稳定有限差分或解析导数对比时对趋零的 GGA/MGGA 密度梯度不变量进行正则化（GPU MCOL 响应与梯度拒绝 `mcol_grad_shift > "
+"0`）。"
+
+#: ../../source/guide/performance.md:39
+msgid "RI-JK, $\\Delta A$, and XC Derivative Caching"
+msgstr "RI-JK、$\\Delta A$ 与 XC 导数缓存"
+
+#: ../../source/guide/performance.md:41
+msgid "Optimization"
+msgstr "优化项"
+
+#: ../../source/guide/performance.md:41
+msgid "Trigger Conditions"
+msgstr "触发条件"
+
+#: ../../source/guide/performance.md:41
+msgid "Controls / Budget"
+msgstr "控制参数 / 内存预算"
+
+#: ../../source/guide/performance.md:43
+msgid "Occupied-factor RI-JK $\\Delta A$ exchange"
+msgstr "占据因子 RI-JK $\\Delta A$ 交换项"
+
+#: ../../source/guide/performance.md:43
+msgid ""
+"Molecular CPU ROKS `XSF_TDA_down(SA=3)` with in-memory `df.DF` (`only_dfj=False`), double "
+"precision, and zero range separation (`omega == 0`)"
+msgstr "分子 CPU ROKS `XSF_TDA_down(SA=3)`，配合内存态 `df.DF`（`only_dfj=False`）、双精度以及零范围分离参数（`omega == 0`）"
+
+#: ../../source/guide/performance.md:43
+msgid ""
+"Capped at $\\min(128\\,\\mathrm{MiB}, \\text{spare}/4)$; overridden if `delta_a_jk_batch_size` is"
+" set explicitly"
+msgstr "上限为 $\\min(128\\,\\mathrm{MiB}, \\text{spare}/4)$；若显式设置了 `delta_a_jk_batch_size` 则覆盖该上限"
+
+#: ../../source/guide/performance.md:44
+msgid "Screened full-range J/K derivative traversal"
+msgstr "带筛选的全程 J/K 导数遍历"
+
+#: ../../source/guide/performance.md:44
+msgid "Molecular CPU conventional hybrid gradients & native analytic NACs"
+msgstr "分子体系 CPU 常规杂化泛函梯度与原生解析 NAC"
+
+#: ../../source/guide/performance.md:44
+msgid "Automatically used when the density batch fits memory budget"
+msgstr "当密度批次满足内存预算时自动启用"
+
+#: ../../source/guide/performance.md:45
+msgid "MECI reference XC block cache"
+msgstr "MECI 参考态 XC 分块缓存"
+
+#: ../../source/guide/performance.md:45
+msgid "Molecular CPU MECI for `XTDA`, `UTDA`, and MCOL spin-flip pairs"
+msgstr "面向 `XTDA`、`UTDA` 及 MCOL 自旋翻转态对的分子体系 CPU MECI"
+
+#: ../../source/guide/performance.md:45
+msgid ""
+"Shares exact reference XC derivatives between the two state gradients at one geometry (128 MiB "
+"cap)"
+msgstr "在同一几何构型的两个态梯度之间共享精确的参考态 XC 导数（上限 128 MiB）"
+
+#: ../../source/guide/performance.md:46
+msgid "Analytic NAC XC cache (`_NACXCCache`)"
+msgstr "解析 NAC XC 缓存（`_NACXCCache`）"
+
+#: ../../source/guide/performance.md:46
+msgid "Multi-pair native analytic NAC calls"
+msgstr "多态对原生解析 NAC 调用"
+
+#: ../../source/guide/performance.md:46
+msgid "Reuses reference XC blocks across state pairs"
+msgstr "在多个态对之间复用参考态 XC 分块"
+
+#: ../../source/guide/performance.md:47
+msgid "Davidson matvec & J/K batching"
+msgstr "Davidson 矩阵-向量乘与 J/K 分批"
+
+#: ../../source/guide/performance.md:47
+msgid "Large molecular or PBC Davidson solves"
+msgstr "大型分子或 PBC 体系的 Davidson 求解"
+
+#: ../../source/guide/performance.md:47
+msgid ""
+"`davidson_matvec_batch_size`, `jk_batch_size`, `jk_block_split`, `delta_a_diag_method`, "
+"`delta_a_diag_df_aux_batch_size`"
+msgstr ""
+"`davidson_matvec_batch_size`, `jk_batch_size`, `jk_block_split`, `delta_a_diag_method`, "
+"`delta_a_diag_df_aux_batch_size`"

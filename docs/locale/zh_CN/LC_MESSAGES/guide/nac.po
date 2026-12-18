@@ -1,0 +1,318 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/guide/nac.md:1
+msgid "Non-Adiabatic Couplings (NAC)"
+msgstr "非绝热耦合（NAC）"
+
+#: ../../source/guide/nac.md:3
+msgid "Non-adiabatic derivative coupling vectors"
+msgstr "非绝热导数耦合矢量"
+
+#: ../../source/guide/nac.md:5
+msgid ""
+"\\mathbf{d}_{IJ}(\\mathbf{R}) = \\langle \\Psi_I(\\mathbf{R}) \\mid \\nabla_{\\mathbf{R}} "
+"\\Psi_J(\\mathbf{R}) \\rangle"
+msgstr ""
+"\\mathbf{d}_{IJ}(\\mathbf{R}) = \\langle \\Psi_I(\\mathbf{R}) \\mid \\nabla_{\\mathbf{R}} "
+"\\Psi_J(\\mathbf{R}) \\rangle"
+
+#: ../../source/guide/nac.md:9
+#, python-brace-format
+msgid ""
+"govern radiationless transitions and conical-intersection branching planes. XTDDFT provides both "
+"**native analytic NAC drivers** (for molecular CPU ROKS and UKS calculations) and a **central "
+"finite-difference NAC driver** with orbital and amplitude alignment. All returned coupling "
+"vectors have shape `(mol.natm, 3)` in units of $\\mathrm{bohr}^{-1}$."
+msgstr ""
+"主导无辐射跃迁以及锥形交叉点的分支平面。XTDDFT 同时提供 **原生解析 NAC 驱动**（用于分子 CPU ROKS 和 UKS 计算）和带轨道与振幅对齐的 **中心有限差分 NAC "
+"驱动**。所有返回的耦合矢量形状均为 `(mol.natm, 3)`，单位为 $\\mathrm{bohr}^{-1}$。"
+
+#: ../../source/guide/nac.md:11
+msgid "Theory Overview"
+msgstr "理论概述"
+
+#: ../../source/guide/nac.md:13
+#, python-brace-format
+msgid ""
+"Under the fixed-grid molecular CPU approximation (holding quadrature grid coordinates and weights"
+" fixed at the reference geometry while differentiating AO basis functions, core Hamiltonians, "
+"ERIs, and XC kernels), analytic derivative couplings between TDA states $I$ and $J$ decompose "
+"into an **explicit orbital-overlap (metric) contribution** constructed from the transition "
+"density $\\boldsymbol{\\gamma}^{IJ}$ and an **amplitude-response / Lagrangian contribution** "
+"solved via a single CPHF/CPKS Z-vector equation per state pair:"
+msgstr ""
+"在固定格点分子 CPU 近似下（在参考构型处固定数值积分格点坐标与权重，同时对 AO 基函数、核哈密顿量、ERI 和 XC 核求导），TDA 态 $I$ 与 $J$ "
+"之间的解析导数耦合可分解为由跃迁密度 $\\boldsymbol{\\gamma}^{IJ}$ 构造的 **显式轨道重叠（度规）贡献** 以及通过为每对态求解单个 CPHF/CPKS Z "
+"矢量方程得到的 **振幅响应 / 拉格朗日贡献**："
+
+#: ../../source/guide/nac.md:15
+msgid ""
+"\\mathbf{d}_{IJ} = \\sum_{pq} \\gamma_{pq}^{IJ} \\langle \\phi_p \\mid \\nabla_{\\mathbf{R}} "
+"\\phi_q \\rangle + \\mathbf{d}_{IJ}^{\\mathrm{CI/resp}},"
+msgstr ""
+"\\mathbf{d}_{IJ} = \\sum_{pq} \\gamma_{pq}^{IJ} \\langle \\phi_p \\mid \\nabla_{\\mathbf{R}} "
+"\\phi_q \\rangle + \\mathbf{d}_{IJ}^{\\mathrm{CI/resp}},"
+
+#: ../../source/guide/nac.md:19
+msgid ""
+"where for **excited–excited** pairs ($I, J \\ge 1$) the amplitude-response term "
+"$\\mathbf{d}_{IJ}^{\\mathrm{CI/resp}}$ scales inversely with the energy gap $(E_J - E_I)^{-1}$ "
+"and contracts the nuclear derivatives of the response matrix $\\mathbf{A}$ (including $\\Delta A$"
+" when active), while for **reference–excited** pairs ($0 \\leftrightarrow J$ in `XTDA`) the "
+"coupling reduces to the corresponding transition-density / Z-vector response without a separate "
+"excited-pair gap denominator."
+msgstr ""
+"其中，对于 **激发态–激发态** 对（$I, J \\ge 1$），振幅响应项 $\\mathbf{d}_{IJ}^{\\mathrm{CI/resp}}$ 与能隙的倒数 $(E_J - "
+"E_I)^{-1}$ 成正比，并与响应矩阵 $\\mathbf{A}$（启用时包含 $\\Delta A$）的核导数缩并；而对于 **参考态–激发态** 对（`XTDA` 中的 $0 "
+"\\leftrightarrow J$），耦合则化简为相应的跃迁密度 / Z 矢量响应，不再出现单独的激发态对能隙分母。"
+
+#: ../../source/guide/nac.md:21
+msgid ""
+"**Spin selection**: Physical state `0` denotes the reference ground determinant, and positive "
+"integers `1, 2, ...` denote excited roots. Couplings between the reference state `0` and spin-"
+"flip states (`SF_TDA_up` or `XSF_TDA_down`) vanish identically by spin selection ($\\Delta M_S "
+"\\neq 0$)."
+msgstr ""
+"**自旋选择定则**：物理态 `0` 表示参考基态行列式，正整数 `1, 2, ...` 表示激发态根。参考态 `0` 与自旋翻转态（`SF_TDA_up` 或 "
+"`XSF_TDA_down`）之间的耦合因自旋选择定则（$\\Delta M_S \\neq 0$）而恒为零。"
+
+#: ../../source/guide/nac.md:22
+#, python-brace-format
+msgid ""
+"**Spin-adapted $\\Delta A$ derivatives**: `nac_roks_sc.AnalyticNAC` respects `td.use_delta_a`, "
+"and `nac_roks_xsf.AnalyticNAC` includes the full nuclear derivative of the finite-spin $\\Delta "
+"A$ tensor for `SA` in `{0, 1, 2, 3}` (requiring real amplitudes, an untruncated excitation space,"
+" and the traceless $\\mathrm{OO}$ projection `remove=True` whenever `SA > 0`)."
+msgstr ""
+"**自旋匹配 $\\Delta A$ 导数**：`nac_roks_sc.AnalyticNAC` 遵循 `td.use_delta_a`，而 "
+"`nac_roks_xsf.AnalyticNAC` 对 `SA` 取 `{0, 1, 2, 3}` 均包含有限自旋 $\\Delta A$ 张量的完整核导数（要求实振幅、未截断激发空间，且当 "
+"`SA > 0` 时启用无迹 $\\mathrm{OO}$ 投影 `remove=True`）。"
+
+#: ../../source/guide/nac.md:23
+msgid ""
+"**Native UKS SF-TDA NAC**: `nac_uks_sf.AnalyticNAC` implements native density-response analytic "
+"couplings for UKS/UHF `SF_TDA_up` and `XSF_TDA_down` (`SA=0`, `remove=False`) across ALDA0, MCOL,"
+" COL, pure HF, and RI-JK DF references without external `pyscf-forge` dispatch."
+msgstr ""
+"**原生 UKS SF-TDA NAC**：`nac_uks_sf.AnalyticNAC` 为 UKS/UHF `SF_TDA_up` 与 "
+"`XSF_TDA_down`（`SA=0`，`remove=False`）实现了原生密度响应解析耦合，覆盖 ALDA0、MCOL、COL、纯 HF 及 RI-JK DF 参考态，无需外部 "
+"`pyscf-forge` 调度。"
+
+#: ../../source/guide/nac.md:24
+msgid ""
+"**XC functional scope**: Nonlocal correlation (NLC) functionals are rejected by the analytic NAC "
+"drivers."
+msgstr "**XC 泛函范围**：解析 NAC 驱动不支持非局域相关（NLC）泛函。"
+
+#: ../../source/guide/nac.md:26
+msgid "Native Analytic NAC Drivers"
+msgstr "原生解析 NAC 驱动"
+
+#: ../../source/guide/nac.md:28
+msgid ""
+"Import the driver matching your reference (`roks` vs `uks`) and response family (`sc`, `sfu`, "
+"`xsf`, `sf`), construct `AnalyticNAC(td, pairs=...)` after `td.kernel()`, and call `.kernel()`:"
+msgstr ""
+"导入与所用参考态（`roks` 或 `uks`）及响应家族（`sc`、`sfu`、`xsf`、`sf`）匹配的驱动，在调用 `td.kernel()` 之后构造 `AnalyticNAC(td,"
+" pairs=...)`，并调用 `.kernel()`："
+
+#: ../../source/guide/nac.md:42
+msgid "Analytic NAC Route Table"
+msgstr "解析 NAC 路由表"
+
+#: ../../source/guide/nac.md:44
+msgid "Module"
+msgstr "模块"
+
+#: ../../source/guide/nac.md:44
+msgid "Reference"
+msgstr "参考态"
+
+#: ../../source/guide/nac.md:44
+msgid "Response Solver"
+msgstr "响应求解器"
+
+#: ../../source/guide/nac.md:44
+msgid "Specific Requirements"
+msgstr "特定要求"
+
+#: ../../source/guide/nac.md:46
+msgid "`XTDDFT.XTDDFT.nac.nac_roks_sc`"
+msgstr "`XTDDFT.XTDDFT.nac.nac_roks_sc`"
+
+#: ../../source/guide/nac.md:46 ../../source/guide/nac.md:48 ../../source/guide/nac.md:49
+msgid "Molecular CPU ROKS/ROHF"
+msgstr "分子体系 CPU ROKS/ROHF"
+
+#: ../../source/guide/nac.md:46
+msgid "`XTDA`"
+msgstr "`XTDA`"
+
+#: ../../source/guide/nac.md:46
+msgid "Respects `td.use_delta_a`; real orbitals/amplitudes"
+msgstr "遵循 `td.use_delta_a` 设置；实轨道/实振幅"
+
+#: ../../source/guide/nac.md:47
+msgid "`XTDDFT.XTDDFT.nac.nac_uks_sc`"
+msgstr "`XTDDFT.XTDDFT.nac.nac_uks_sc`"
+
+#: ../../source/guide/nac.md:47 ../../source/guide/nac.md:50
+msgid "Molecular CPU UKS/UHF"
+msgstr "分子体系 CPU UKS/UHF"
+
+#: ../../source/guide/nac.md:47
+msgid "`XTDA` (UTDA)"
+msgstr "`XTDA` (UTDA)"
+
+#: ../../source/guide/nac.md:47
+msgid "Real orbitals/amplitudes"
+msgstr "实轨道/实振幅"
+
+#: ../../source/guide/nac.md:48
+msgid "`XTDDFT.XTDDFT.nac.nac_roks_sfu`"
+msgstr "`XTDDFT.XTDDFT.nac.nac_roks_sfu`"
+
+#: ../../source/guide/nac.md:48
+msgid "`SF_TDA_up`"
+msgstr "`SF_TDA_up`"
+
+#: ../../source/guide/nac.md:48
+#, python-brace-format
+msgid "`method` in `{0, 1, 2}`; state `0` couplings vanish"
+msgstr "`method` 取值位于 `{0, 1, 2}`；态 `0` 的耦合为零"
+
+#: ../../source/guide/nac.md:49
+msgid "`XTDDFT.XTDDFT.nac.nac_roks_xsf`"
+msgstr "`XTDDFT.XTDDFT.nac.nac_roks_xsf`"
+
+#: ../../source/guide/nac.md:49
+msgid "`XSF_TDA_down`"
+msgstr "`XSF_TDA_down`"
+
+#: ../../source/guide/nac.md:49
+msgid ""
+"Requires real amplitudes, untruncated space, and `remove=True` whenever `SA > 0`; state `0` "
+"couplings vanish"
+msgstr "要求实振幅、未截断空间，且当 `SA > 0` 时 `remove=True`；涉及态 `0` 的耦合为零"
+
+#: ../../source/guide/nac.md:50
+msgid "`XTDDFT.XTDDFT.nac.nac_uks_sf`"
+msgstr "`XTDDFT.XTDDFT.nac.nac_uks_sf`"
+
+#: ../../source/guide/nac.md:50
+msgid "`SF_TDA_up`, `XSF_TDA_down`"
+msgstr "`SF_TDA_up`, `XSF_TDA_down`"
+
+#: ../../source/guide/nac.md:50
+msgid ""
+"Native implementation (ALDA0/MCOL/COL/HF/DF-HF/DF-UKS); `XSF_TDA_down` requires `SA=0` and "
+"`remove=False`"
+msgstr "原生实现（ALDA0/MCOL/COL/HF/DF-HF/DF-UKS）；`XSF_TDA_down` 要求 `SA=0` 且 `remove=False`"
+
+#: ../../source/guide/nac.md:52
+msgid ""
+"All native analytic NAC drivers support conventional integrals and RI-JK density fitting "
+"(`only_dfj=False`; note that DF validation checks ROKS/UKS reference families, with explicit DF-"
+"UHF support in `nac_uks_sf`) and automatically share cached XC derivatives via `_NACXCCache` when"
+" multiple distinct off-diagonal state pairs are requested within the memory budget."
+msgstr ""
+"所有原生解析 NAC 驱动均支持常规积分与 RI-JK 密度拟合（`only_dfj=False`；注意 DF 校验会检查 ROKS/UKS 参考态族，其中 `nac_uks_sf` 显式支持 "
+"DF-UHF），并在内存预算内请求多个不同非对角态对时通过 `_NACXCCache` 自动共享已缓存的 XC 导数。"
+
+#: ../../source/guide/nac.md:54
+msgid "Finite-Difference NAC Driver"
+msgstr "有限差分 NAC 驱动"
+
+#: ../../source/guide/nac.md:56
+msgid ""
+"For cross-checking analytic NACs or handling routes without an analytic driver, call "
+"`td.nac_method(...)`:"
+msgstr "如需交叉验证解析 NAC 或处理尚无解析驱动的路线，可调用 `td.nac_method(...)`："
+
+#: ../../source/guide/nac.md:71
+msgid ""
+"At each displaced geometry $\\mathbf{R}_0 \\pm h\\hat{\\mathbf{e}}_{A\\alpha}$, `NAC` computes "
+"the cross-geometry AO overlap $\\mathbf{S}_{\\mathrm{AO}}(\\mathbf{R}_0, \\mathbf{R})$, aligns "
+"displaced MOs and excited-state amplitudes via `signed_permutation`, and evaluates central finite"
+" differences in atomic units ($h / a_0$). If a degenerate subspace rotation violates unique "
+"signed-permutation matching above `align_threshold`, `NAC` raises a `ValueError` rather than "
+"returning silently corrupted phases."
+msgstr ""
+"在每个位移几何构型 $\\mathbf{R}_0 \\pm h\\hat{\\mathbf{e}}_{A\\alpha}$ 处，`NAC` 会计算跨构型 AO 重叠矩阵 "
+"$\\mathbf{S}_{\\mathrm{AO}}(\\mathbf{R}_0, \\mathbf{R})$，通过 `signed_permutation` 对齐位移后的 MO "
+"与激发态振幅，并以原子单位（$h / a_0$）计算中心有限差分。若简并子空间旋转导致在 `align_threshold` 阈值之上无法满足唯一带符号置换匹配，`NAC` 将抛出 "
+"`ValueError`，而不是静默返回相位错误的结果。"
+
+#: ../../source/guide/nac.md:74
+#, python-brace-format
+msgid ""
+"Finite-spin `XSF_TDA_down` finite-difference NACs require an untruncated excitation space "
+"(`frozen=None`) and the traceless $\\mathrm{OO}$ projection (`remove=True` when `SA > 0`)."
+msgstr ""
+"有限自旋 `XSF_TDA_down` 的有限差分 NAC 需要未截断的激发空间（`frozen=None`）以及无迹 $\\mathrm{OO}$ 投影（当 `SA > 0` 时设置 "
+"`remove=True`）。"
+
+#: ../../source/guide/nac.md:77
+msgid "Support Matrix"
+msgstr "支持矩阵"
+
+#: ../../source/guide/nac.md:79
+msgid "NAC Path"
+msgstr "NAC 路径"
+
+#: ../../source/guide/nac.md:79
+msgid "ROKS/ROHF"
+msgstr "ROKS/ROHF"
+
+#: ../../source/guide/nac.md:79
+msgid "UKS/UHF"
+msgstr "UKS/UHF"
+
+#: ../../source/guide/nac.md:79
+msgid "CPU / GPU"
+msgstr "CPU / GPU"
+
+#: ../../source/guide/nac.md:79
+msgid "Molecular / PBC"
+msgstr "分子 / PBC"
+
+#: ../../source/guide/nac.md:81
+msgid "Native `AnalyticNAC` (`XTDA`, `SF_TDA_up`, `XSF_TDA_down`)"
+msgstr "原生 `AnalyticNAC`（`XTDA`、`SF_TDA_up`、`XSF_TDA_down`）"
+
+#: ../../source/guide/nac.md:81
+msgid "Yes (`SA>0` needs `remove=True`)"
+msgstr "支持（`SA>0` 需设置 `remove=True`）"
+
+#: ../../source/guide/nac.md:81
+msgid "Yes (`XSF_TDA_down` needs `SA=0, remove=False`)"
+msgstr "支持（`XSF_TDA_down` 需设置 `SA=0, remove=False`）"
+
+#: ../../source/guide/nac.md:81 ../../source/guide/nac.md:82
+msgid "CPU only"
+msgstr "仅限 CPU"
+
+#: ../../source/guide/nac.md:81 ../../source/guide/nac.md:82
+msgid "Molecular only"
+msgstr "仅分子"
+
+#: ../../source/guide/nac.md:82
+msgid "Finite-difference `td.nac_method(...)`"
+msgstr "有限差分 `td.nac_method(...)`"
+
+#: ../../source/guide/nac.md:82
+msgid "ROKS only (rejects pure ROHF via `_reference_family`)"
+msgstr "仅限 ROKS（通过 `_reference_family` 拒绝纯 ROHF）"
+
+#: ../../source/guide/nac.md:82
+msgid "No (ROKS driver)"
+msgstr "不支持（ROKS 驱动）"

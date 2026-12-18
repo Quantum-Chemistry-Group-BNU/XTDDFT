@@ -1,0 +1,59 @@
+/* Custom styling inspired by quimb.readthedocs.io on top of Furo */
+
+:root {
+  --xtddft-accent: #1d4ed8;
+  --xtddft-accent-soft: rgba(29, 78, 216, 0.08);
+  --xtddft-border: rgba(128, 128, 128, 0.22);
+}
+
+body[data-theme="dark"] {
+  --xtddft-accent: #60a5fa;
+  --xtddft-accent-soft: rgba(96, 165, 250, 0.12);
+}
+
+.sidebar-logo {
+  max-width: 150px;
+  border-radius: 8px;
+}
+
+.xtddft-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-bottom: 1.5rem;
+}
+
+.xtddft-hero img {
+  max-height: 88px;
+  width: auto;
+  border-radius: 8px;
+}
+
+.sd-card {
+  border-radius: 10px;
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+
+.sd-card:hover {
+  transform: translateY(-2px);
+}
+
+table.docutils {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.92rem;
+}
+
+table.docutils th {
+  font-weight: 600;
+}
+
+.cell_output pre {
+  font-size: 0.84rem;
+  line-height: 1.42;
+}
+
+.admonition.theory,
+.admonition.note {
+  border-radius: 8px;
+}

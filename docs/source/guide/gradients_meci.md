@@ -1,0 +1,96 @@
+# Gradients, Geometry Optimization & MECI
+
+XTDDFT provides analytic excited-state nuclear gradients for molecular ROKS and UKS references across all three response solvers, finite-difference verification helpers, geometry optimization via PySCF/geomeTRIC, and a standalone single-ended Minimum Energy Conical Intersection (MECI) optimizer.
+
+## Theory Overview
+
+Analytic excited-state gradients are formulated via the **Lagrangian / Z-vector (coupled-perturbed Kohn-Sham)** method: the excited-state total energy $E_I = E_0 + \omega_I$ (where $\omega_I$ is the excitation energy) is made stationary with respect to orbital rotations $\mathbf{Z}$ by solving a single linear response equation per excited state, avoiding explicit calculation of $3N_{\mathrm{atom}}$ perturbed MO coefficients.
+
+- **Spin adaptation.** Restricted `XTDA` with `use_delta_a=True` and restricted `XSF_TDA_down` with `SA=3` include the nuclear derivatives of $\Delta A$ and its orbital response. Restricted `XSF_TDA_down` gradients support `SA=0` and `SA=3`. The gradient driver raises `NotImplementedError` for `SA=1` or `SA=2`.
+- **Transverse XC derivatives.** MCOL (`method=1`) requires third derivatives. ALDA0 (`method=0`) normally uses second derivatives for gradients, but its small-spin quadrature also requests third derivatives. COL (`method=2`) omits the transverse semilocal kernel.
+- **Two-stage single-ended MECI optimization**: `MECI` implements a hybrid algorithm:
+  1. **Far-seam approach** ($\Delta E > \text{switch\_gap}$): Levine-Coe-Martinez (2008) smoothed penalty objective with a covalent model-Hessian damped BFGS step.
+  2. **Near-seam refinement** ($\Delta E \le \text{switch\_gap}$): Sicilia-Blancafort-Bearpark-Robb (2008) / Bearpark-Robb-Schlegel (1994) composed-step gradient projection in the branching plane $(\mathbf{g}_{\mathrm{diff}}, \mathbf{h})$. Depending on the route and geometry, the near-seam branching plane selects native analytic NACs (`analytic`), rank-1 reference-state intersection handling (`rank1-ref`), Maeda-Ohno-Morokuma (2010) branching-plane updating (`bpu`), or gradient-difference-only (`gdv-only`) when the perpendicular coupling is negligible or BPU is not yet initialized. (See references in [How to Cite](../development/citation.md).)
+
+## Analytic Excited-State Nuclear Gradients
+
+Call `td.nuc_grad_method(state=...)` after `td.kernel()` with a **1-based** excited-state index:
+
+```python
+from XTDDFT.XTDDFT.xsf_tda_down import XSF_TDA_down
+
+td = XSF_TDA_down(mf, method=1, SA=3, collinear_samples=20)
+td.kernel(nstates=3)
+
+# state=1 selects the lowest excited root (1-based!)
+grad_driver = td.nuc_grad_method(state=1)
+grad = grad_driver.kernel()   # shape: (mol.natm, 3), unit: Hartree / Bohr
+```
+
+:::{warning}
+A successful energy calculation does not guarantee that LibXC provides the derivatives needed for gradients. For example, if `pyscf.dft.libxc.max_deriv_order('hse06')` returns 2, a restricted ALDA0 spin-flip gradient can fail at weakly polarized grid points. Switching to COL changes the response model.
+:::
+
+Implemented analytic routes (`XTDDFT/grad/__init__.py`):
+
+- `XTDA` (`method=0`) on molecular **ROKS** or **UKS** (conventional or RI-JK DF with `only_dfj=False`).
+- `SF_TDA_up` (`method` in `{0, 1, 2}`) on molecular **ROKS** or **UKS** (conventional or RI-JK DF).
+- `XSF_TDA_down` (`method` in `{0, 1, 2}`) on molecular **ROKS** (`SA=0` or `SA=3` only) or **UKS** (`SA=0`), conventional or RI-JK DF.
+- Periodic (PBC) systems and RI-J (`only_dfj=True`) are not supported; GPU analytic gradients do not support MGGA functionals or `mcol_grad_shift > 0`.
+
+Both analytic and finite-difference gradients count excited states from 1. They check the selected root for convergence and finite energies and amplitudes. `excited_energy` requests two extra roots to stabilize iteration and raises `ValueError` if the requested state is unavailable.
+
+## Finite-Difference Gradients
+
+For verifying new functionals or custom setups, `XTDDFT.XTDDFT.grad.finite_difference` provides second-order (`fd_gradient`), fourth-order (`fd_gradient_forth`), and forward-difference (`forward_difference`) numerical gradient helpers:
+
+```python
+from XTDDFT.XTDDFT.grad.finite_difference import fd_gradient
+
+atoms = [("C", [0.0, 0.0, 0.0]), ("H", [0.0, 0.95, 0.15]), ("H", [0.10, -0.75, 0.65])]
+g_num = fd_gradient(
+    atoms, state=1, mk="xsf_down", xc="b3lyp",
+    spin=2, basis="6-31g", h=1e-4, method=1, cs=20,
+    davidson_verbose=False,
+)
+```
+
+Supported `mk` labels: `"xsc"`, `"usc"`, `"xsf_up"`, `"usf_up"`, `"xsf_down"`, `"usf_down"`.
+
+## Excited-State Geometry Optimization
+
+Wrap the reference + response + analytic gradient evaluation with PySCF's `pyscf.geomopt.as_pyscf_method` and optimize with `geometric_solver` (requires `pip install geometric`; see the complete runnable driver in `examples/molecule/opt_geometry.py`).
+
+## Single-Ended MECI Optimization
+
+`XTDDFT.XTDDFT.nac.MECI.MECI` (requires Python 3.10+) optimizes Minimum Energy Conical Intersections directly from a completed molecular CPU response object (inheriting the analytic gradient `SA=0` or `SA=3` restriction for restricted `XSF_TDA_down`):
+
+```python
+from XTDDFT.XTDDFT.nac.MECI import MECI
+
+# td is a completed molecular CPU XTDA, SF_TDA_up, or XSF_TDA_down solver
+meci = MECI(
+    td,
+    states=(1, 2),          # distinct physical states (>= 1 for spin-flip solvers)
+    track_states=True,      # overlap-based root tracking
+    buffer_states=2,        # extra roots solved to avoid root flipping
+    max_steps=60,
+    switch_gap=0.02,        # Hartree threshold for penalty -> gradient projection
+    conv_gap=1e-4,          # Hartree gap convergence
+    trajectory_file="meci_traj.xyz",
+)
+mol_opt = meci.kernel()
+print("Converged:", meci.converged, "Final gap (Ha):", meci.history[-1].gap)
+```
+
+MECI checks the full pool of candidate roots for convergence and finite values before tracking. If a buffer root fails, reconverge the response before starting the optimization. State 0 remains the reference for spin-conserving intersections.
+
+During molecular CPU MECI optimization, identical reference XC derivative blocks are automatically shared between the two excited-state gradients at each geometry (bounded to a 128 MiB cache) for `XTDA`, `UTDA`, and MCOL spin-flip routes.
+
+## Support Matrix
+
+| Feature | CPU (ROKS / UKS) | GPU (ROKS / UKS) | Conventional / RI-JK DF | Molecular / PBC |
+| --- | :---: | :---: | :---: | :---: |
+| Analytic gradients (`XTDA`, `SF_TDA_up`, `XSF_TDA_down`) | Yes / Yes (`XSF_TDA_down` ROKS: `SA=0, 3`) | Yes / Yes (no MGGA; no `mcol_grad_shift>0`) | Yes / Yes (`only_dfj=False`) | Molecular only |
+| Finite-difference wrappers (`fd_gradient*`) | Yes / Yes | No (`excited_energy` only) | Conventional only (`excited_energy` accepts `with_df`) | Molecular only |
+| Single-ended `MECI` optimizer | Yes / Yes (`XSF_TDA_down` ROKS: `SA=0, 3`) | No | Yes / Yes (`only_dfj=False`) | Molecular only |

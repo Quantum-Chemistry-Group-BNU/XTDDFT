@@ -1,3 +1,5 @@
+"""Visualization and PySCF cube export helpers for Natural Transition Orbitals (NTOs)."""
+
 from pathlib import Path
 
 import numpy as np
@@ -133,14 +135,38 @@ def write_nto_cubes(
     component_tol=1.0e-12,
     **cube_kwargs,
 ):
-    """Write NTO hole/particle orbitals as PySCF cube files.
+    """Write NTO hole and particle orbitals as PySCF ``.cube`` files.
 
-    PySCF provides cube output through ``pyscf.tools.cubegen.orbital`` for
-    molecular objects, and the same helper is used here by default.  For
-    unrestricted references, spin-MO NTOs are split into alpha and beta spatial
-    components because the spin parts are orthogonal and should not be merged
-    into a single scalar orbital. Physical state 0 denotes the XTDA reference
-    determinant; positive labels denote excited states.
+    Uses ``pyscf.tools.cubegen.orbital`` (or ``pyscf.pbc.tools.cubegen.orbital``
+    for periodic cells) by default. For unrestricted references, spin-MO NTOs
+    are written as separate ``alpha`` and ``beta`` spatial cube files.
+
+    Parameters
+    ----------
+    method : XTDA or SF_TDA_up or XSF_TDA_down
+        Completed response solver after calling ``kernel()``.
+    state_f : int, default=1
+        Final physical state label (``0`` denotes the reference state for XTDA).
+    state_i : int, default=0
+        Initial physical state label.
+    nroots : int, default=1
+        Number of leading NTO pairs to export.
+    outdir : str or pathlib.Path, default='.'
+        Output directory created automatically if absent.
+    prefix : str, optional
+        Filename prefix; defaults to ``stateF<label_f>_stateI<label_i>`` where
+        label ``0`` is formatted as ``ground``.
+    cubegen_orbital : callable, optional
+        Custom cube writer matching ``cubegen.orbital(mol, outfile, coeff, **kw)``.
+    component_tol : float, default=1e-12
+        Norm threshold below which spin components are skipped for UKS.
+    **cube_kwargs
+        Additional keyword arguments passed to ``cubegen_orbital`` (e.g. ``nx``, ``margin``).
+
+    Returns
+    -------
+    dict
+        Dictionary with keys ``'singular_values'`` and ``'files'``.
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)

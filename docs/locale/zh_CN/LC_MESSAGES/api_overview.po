@@ -1,0 +1,220 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/api_overview.md:1
+msgid "API Overview"
+msgstr "API 概览"
+
+#: ../../source/api_overview.md:3
+msgid ""
+"XTDDFT exposes its public Python API under the top-level installed package `XTDDFT`, organized "
+"into two main subpackages:"
+msgstr "XTDDFT 在顶层已安装包 `XTDDFT` 下提供公开 Python API，按功能组织为两个主要子包："
+
+#: ../../source/api_overview.md:5
+msgid ""
+"**`XTDDFT.XTDDFT`**: Response solvers (`XTDA`, `SF_TDA_up`, `XSF_TDA_down`), nuclear gradients "
+"(`grad`), non-adiabatic couplings and MECI optimization (`nac`), and spin-orbit coupling / Zeeman"
+" modules (`soc`)."
+msgstr ""
+"**`XTDDFT.XTDDFT`**：响应求解器（`XTDA`、`SF_TDA_up`、`XSF_TDA_down`）、核梯度（`grad`）、非绝热耦合与 MECI "
+"优化（`nac`）以及自旋-轨道耦合 / 塞曼效应模块（`soc`）。"
+
+#: ../../source/api_overview.md:6
+msgid ""
+"**`XTDDFT.utils`**: Hardware backend management (`backend`), exchange-correlation kernels "
+"(`hxc_part`), excited-state symmetry (`symmetry`), NTO cube export (`visualize`), Davidson "
+"eigensolver (`Davidson`), physical constants (`unit`), and density-fitting / periodic CDERI "
+"helpers (`df_cderi_cache`, `pbc_cderi_outcore`, `streaming_pbc_df_jk`)."
+msgstr ""
+"**`XTDDFT.utils`**：硬件后端管理（`backend`）、交换-相关核（`hxc_part`）、激发态对称性（`symmetry`）、NTO Cube "
+"文件导出（`visualize`）、Davidson 本征求解器（`Davidson`）、物理常数（`unit`）以及密度拟合 / 周期性 CDERI "
+"辅助模块（`df_cderi_cache`、`pbc_cderi_outcore`、`streaming_pbc_df_jk`）。"
+
+#: ../../source/api_overview.md:9
+#, python-brace-format
+msgid ""
+"In the auto-generated {doc}`API Reference <autoapi/XTDDFT/index>`, all public symbols are indexed"
+" under their exact installed import paths (`XTDDFT.XTDDFT.*` and `XTDDFT.utils.*`):"
+msgstr ""
+"在自动生成的 {doc}`API 参考 <autoapi/XTDDFT/index>` 中，所有公开符号均按照其准确的已安装导入路径（`XTDDFT.XTDDFT.*` 和 "
+"`XTDDFT.utils.*`）进行索引："
+
+#: ../../source/api_overview.md:22
+msgid ""
+"Modules under `experiment/` are excluded from the public API reference because their interfaces "
+"are experimental and subject to change."
+msgstr "位于 `experiment/` 下的模块不包含在公开 API 参考中，因为其接口仍处于实验阶段且可能发生变动。"
+
+#: ../../source/api_overview.md:25
+msgid "Quick Module Map"
+msgstr "模块速查表"
+
+#: ../../source/api_overview.md:27
+msgid "Task"
+msgstr "任务"
+
+#: ../../source/api_overview.md:27
+msgid "Module (Installed Import Path)"
+msgstr "模块（已安装导入路径）"
+
+#: ../../source/api_overview.md:27
+msgid "Key Entry Points"
+msgstr "主要入口"
+
+#: ../../source/api_overview.md:29
+msgid "Spin-conserving response"
+msgstr "自旋守恒响应"
+
+#: ../../source/api_overview.md:29
+msgid "`XTDDFT.XTDDFT.xtda`"
+msgstr "`XTDDFT.XTDDFT.xtda`"
+
+#: ../../source/api_overview.md:29
+msgid "`XTDA`"
+msgstr "`XTDA`"
+
+#: ../../source/api_overview.md:30
+msgid "Spin-flip-up response"
+msgstr "向上自旋翻转响应"
+
+#: ../../source/api_overview.md:30
+msgid "`XTDDFT.XTDDFT.sf_tda_up`"
+msgstr "`XTDDFT.XTDDFT.sf_tda_up`"
+
+#: ../../source/api_overview.md:30
+msgid "`SF_TDA_up`"
+msgstr "`SF_TDA_up`"
+
+#: ../../source/api_overview.md:31
+msgid "Spin-flip-down response"
+msgstr "向下自旋翻转响应"
+
+#: ../../source/api_overview.md:31
+msgid "`XTDDFT.XTDDFT.xsf_tda_down`"
+msgstr "`XTDDFT.XTDDFT.xsf_tda_down`"
+
+#: ../../source/api_overview.md:31
+msgid "`XSF_TDA_down`"
+msgstr "`XSF_TDA_down`"
+
+#: ../../source/api_overview.md:32
+msgid "Analytic gradients"
+msgstr "解析梯度"
+
+#: ../../source/api_overview.md:32
+msgid "`XTDDFT.XTDDFT.grad`"
+msgstr "`XTDDFT.XTDDFT.grad`"
+
+#: ../../source/api_overview.md:32
+msgid "`nuc_grad_method`, `td.nuc_grad_method(state=...)`"
+msgstr "`nuc_grad_method`, `td.nuc_grad_method(state=...)`"
+
+#: ../../source/api_overview.md:33
+msgid "Finite-difference gradients"
+msgstr "有限差分梯度"
+
+#: ../../source/api_overview.md:33
+msgid "`XTDDFT.XTDDFT.grad.finite_difference`"
+msgstr "`XTDDFT.XTDDFT.grad.finite_difference`"
+
+#: ../../source/api_overview.md:33
+msgid "`excited_energy`, `fd_gradient`, `fd_gradient_forth`"
+msgstr "`excited_energy`, `fd_gradient`, `fd_gradient_forth`"
+
+#: ../../source/api_overview.md:34
+msgid "Analytic NACs"
+msgstr "解析 NAC"
+
+#: ../../source/api_overview.md:34
+msgid "`XTDDFT.XTDDFT.nac.nac_*`"
+msgstr "`XTDDFT.XTDDFT.nac.nac_*`"
+
+#: ../../source/api_overview.md:34
+msgid "`AnalyticNAC` (ROKS/UKS SC, SF-up, XSF-down)"
+msgstr "`AnalyticNAC`（ROKS/UKS SC、SF-up、XSF-down）"
+
+#: ../../source/api_overview.md:35
+msgid "Finite-difference NACs"
+msgstr "有限差分 NAC"
+
+#: ../../source/api_overview.md:35
+msgid "`XTDDFT.XTDDFT.nac`"
+msgstr "`XTDDFT.XTDDFT.nac`"
+
+#: ../../source/api_overview.md:35
+msgid "`NAC`, `td.nac_method(...)`, `finite_difference_nac`"
+msgstr "`NAC`, `td.nac_method(...)`, `finite_difference_nac`"
+
+#: ../../source/api_overview.md:36
+msgid "MECI optimization"
+msgstr "MECI 优化"
+
+#: ../../source/api_overview.md:36
+msgid "`XTDDFT.XTDDFT.nac.MECI`"
+msgstr "`XTDDFT.XTDDFT.nac.MECI`"
+
+#: ../../source/api_overview.md:36
+msgid "`MECI`, `MECIState`"
+msgstr "`MECI`, `MECIState`"
+
+#: ../../source/api_overview.md:37
+msgid "Spin-orbit & Zeeman"
+msgstr "自旋-轨道耦合与塞曼效应"
+
+#: ../../source/api_overview.md:37
+msgid "`XTDDFT.XTDDFT.soc`"
+msgstr "`XTDDFT.XTDDFT.soc`"
+
+#: ../../source/api_overview.md:37
+msgid "`SOCSI`, `SI_driver`, `get_soDKH1_somf`, `get_zeeman`"
+msgstr "`SOCSI`, `SI_driver`, `get_soDKH1_somf`, `get_zeeman`"
+
+#: ../../source/api_overview.md:38
+msgid "Backend control"
+msgstr "后端控制"
+
+#: ../../source/api_overview.md:38
+msgid "`XTDDFT.utils.backend`"
+msgstr "`XTDDFT.utils.backend`"
+
+#: ../../source/api_overview.md:38
+msgid "`set_backend`, `backend_info`, `to_cpu`, `to_gpu`"
+msgstr "`set_backend`, `backend_info`, `to_cpu`, `to_gpu`"
+
+#: ../../source/api_overview.md:39
+msgid "Symmetry & visualization"
+msgstr "对称性与可视化"
+
+#: ../../source/api_overview.md:39
+msgid "`XTDDFT.utils.symmetry`, `XTDDFT.utils.visualize`"
+msgstr "`XTDDFT.utils.symmetry`, `XTDDFT.utils.visualize`"
+
+#: ../../source/api_overview.md:39
+msgid "`analyze_excited_state_symmetry`, `write_nto_cubes`"
+msgstr "`analyze_excited_state_symmetry`, `write_nto_cubes`"
+
+#: ../../source/api_overview.md:40
+msgid "PBC DF / streaming JK"
+msgstr "PBC DF / 流式 JK"
+
+#: ../../source/api_overview.md:40
+msgid "`XTDDFT.utils.df_cderi_cache`, `XTDDFT.utils.streaming_pbc_df_jk`"
+msgstr "`XTDDFT.utils.df_cderi_cache`, `XTDDFT.utils.streaming_pbc_df_jk`"
+
+#: ../../source/api_overview.md:40
+msgid "`DFCderiCacheConfig`, `install_streaming_df_jk`"
+msgstr "`DFCderiCacheConfig`, `install_streaming_df_jk`"
+
+#: ../../source/api_overview.md:42
+#, python-brace-format
+msgid "Browse the full auto-generated module and symbol index in {doc}`autoapi/XTDDFT/index`."
+msgstr "完整的自动生成模块与符号索引请浏览 {doc}`autoapi/XTDDFT/index`。"

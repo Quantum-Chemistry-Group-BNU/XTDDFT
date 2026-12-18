@@ -1,0 +1,7 @@
+sphinx>=7.0
+furo>=2024.1.29
+myst-nb>=1.1
+sphinx-design>=0.5
+sphinx-copybutton>=0.5
+sphinx-autoapi>=3.0
+sphinx-intl>=2.1

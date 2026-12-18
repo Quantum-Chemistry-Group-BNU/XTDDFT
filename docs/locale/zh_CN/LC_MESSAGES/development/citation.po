@@ -1,0 +1,121 @@
+# Copyright (C) 2026, XTDDFT developers
+# This file is distributed under the same license as the XTDDFT package.
+msgid ""
+msgstr ""
+"Project-Id-Version: XTDDFT 0.1.0\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#: ../../source/development/citation.md:1
+msgid "How to Cite"
+msgstr "如何引用"
+
+#: ../../source/development/citation.md:3
+msgid ""
+"When using **XTDDFT** in academic publications, please cite the foundational papers for spin-"
+"adapted open-shell TD-DFT, spin-adapted spin-flip-down TD-DFT, and spin-orbit coupling state "
+"interaction:"
+msgstr "在学术论文中使用 **XTDDFT** 时，请引用以下关于自旋匹配开壳层 TD-DFT、自旋匹配向下自旋翻转 TD-DFT 以及自旋-轨道耦合态相互作用的奠基性文献："
+
+#: ../../source/development/citation.md:5
+msgid "Spin-Adapted Open-Shell TD-DFT (X-TDDFT / XTDA)"
+msgstr "自旋匹配开壳层 TD-DFT（X-TDDFT / XTDA）"
+
+#: ../../source/development/citation.md:7
+msgid ""
+"**Li & Liu (2010)**: Z. Li and W. Liu, *Spin-adapted open-shell random phase approximation and "
+"time-dependent density functional theory. I. Theory*, J. Chem. Phys. **133**, 064106 (2010)."
+msgstr ""
+"**Li & Liu (2010)**: Z. Li and W. Liu, *Spin-adapted open-shell random phase approximation and "
+"time-dependent density functional theory. I. Theory*, J. Chem. Phys. **133**, 064106 (2010)."
+
+#: ../../source/development/citation.md:22
+msgid "Spin-Adapted Spin-Flip-Down TD-DFT (XSF-TDA-down)"
+msgstr "自旋匹配向下自旋翻转 TD-DFT（XSF-TDA-down）"
+
+#: ../../source/development/citation.md:24
+msgid ""
+"**Zhao & Li (2026)**: H. Zhao and Z. Li, *Spin-adapted open-shell time-dependent density "
+"functional theory: towards a simple and accurate method for spin-flip-down excitations*, "
+"Molecular Physics, e2631735 (2026)."
+msgstr ""
+"**Zhao & Li (2026)**: H. Zhao and Z. Li, *Spin-adapted open-shell time-dependent density "
+"functional theory: towards a simple and accurate method for spin-flip-down excitations*, "
+"Molecular Physics, e2631735 (2026)."
+
+#: ../../source/development/citation.md:37
+msgid "Combining Spin-Adapted Open-Shell TD-DFT with Spin-Orbit Coupling (SOC-SI)"
+msgstr "结合自旋匹配开壳层 TD-DFT 与自旋-轨道耦合（SOC-SI）"
+
+#: ../../source/development/citation.md:39
+msgid ""
+"**Li, Suo, Zhang, Xiao & Liu (2013)**: Z. Li, B. Suo, Y. Zhang, Y. Xiao, and W. Liu, *Combining "
+"spin-adapted open-shell TD-DFT with spin--orbit coupling*, Molecular Physics **111**(24), "
+"3741–3755 (2013)."
+msgstr ""
+"**Li, Suo, Zhang, Xiao & Liu (2013)**: Z. Li, B. Suo, Y. Zhang, Y. Xiao, and W. Liu, *Combining "
+"spin-adapted open-shell TD-DFT with spin--orbit coupling*, Molecular Physics **111**(24), "
+"3741–3755 (2013)."
+
+#: ../../source/development/citation.md:54
+msgid "MECI Optimization Algorithms Implemented in `MECI`"
+msgstr "在 `MECI` 中实现的 MECI 优化算法"
+
+#: ../../source/development/citation.md:56
+msgid ""
+"The two-stage single-ended MECI optimizer (`XTDDFT.XTDDFT.nac.MECI`) combines the following "
+"conical-intersection optimization algorithms:"
+msgstr "两阶段单端 MECI 优化器（`XTDDFT.XTDDFT.nac.MECI`）结合了以下锥形交叉优化算法："
+
+#: ../../source/development/citation.md:58
+msgid ""
+"**Bearpark, Robb & Schlegel (1994)**: M. J. Bearpark, M. A. Robb, and H. B. Schlegel, *A direct "
+"method for the location of the lowest energy point on a potential surface crossing*, Chem. Phys. "
+"Lett. **223**, 269–274 (1994)."
+msgstr ""
+"**Bearpark, Robb & Schlegel (1994)**: M. J. Bearpark, M. A. Robb, and H. B. Schlegel, *A direct "
+"method for the location of the lowest energy point on a potential surface crossing*, Chem. Phys. "
+"Lett. **223**, 269–274 (1994)."
+
+#: ../../source/development/citation.md:59
+msgid ""
+"**Levine, Coe & Martínez (2008)**: B. G. Levine, J. D. Coe, and T. J. Martínez, *Optimizing "
+"conical intersections without derivative coupling vectors: Application to multistate "
+"multireference second-order perturbation theory (MS-CASPT2)*, J. Phys. Chem. B **112**, 405–413 "
+"(2008)."
+msgstr ""
+"**Levine, Coe & Martínez (2008)**: B. G. Levine, J. D. Coe, and T. J. Martínez, *Optimizing "
+"conical intersections without derivative coupling vectors: Application to multistate "
+"multireference second-order perturbation theory (MS-CASPT2)*, J. Phys. Chem. B **112**, 405–413 "
+"(2008)."
+
+#: ../../source/development/citation.md:60
+msgid ""
+"**Sicilia, Blancafort, Bearpark & Robb (2008)**: F. Sicilia, L. Blancafort, M. J. Bearpark, and "
+"M. A. Robb, *New algorithms for optimizing and linking conical intersection points*, J. Chem. "
+"Theory Comput. **4**, 257–266 (2008)."
+msgstr ""
+"**Sicilia, Blancafort, Bearpark & Robb (2008)**: F. Sicilia, L. Blancafort, M. J. Bearpark, and "
+"M. A. Robb, *New algorithms for optimizing and linking conical intersection points*, J. Chem. "
+"Theory Comput. **4**, 257–266 (2008)."
+
+#: ../../source/development/citation.md:61
+msgid ""
+"**Maeda, Ohno & Morokuma (2010)**: S. Maeda, K. Ohno, and K. Morokuma, *Updated branching plane "
+"for finding conical intersections without derivative coupling vectors*, J. Chem. Theory Comput. "
+"**6**, 1538–1545 (2010)."
+msgstr ""
+"**Maeda, Ohno & Morokuma (2010)**: S. Maeda, K. Ohno, and K. Morokuma, *Updated branching plane "
+"for finding conical intersections without derivative coupling vectors*, J. Chem. Theory Comput. "
+"**6**, 1538–1545 (2010)."
+
+#: ../../source/development/citation.md:63
+msgid "License"
+msgstr "许可证"
+
+#: ../../source/development/citation.md:65
+msgid "XTDDFT is released under the **Apache License 2.0**."
+msgstr "XTDDFT 采用 **Apache License 2.0** 许可证发布。"
