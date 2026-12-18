@@ -43,6 +43,10 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[test]"
 
-      - name: Run CPU tests
-        run: |
-          python -m pytest -q system_tests -m "not slow and not gpu"
+      - name: Run core CPU tests
+        if: github.event_name != 'workflow_dispatch'
+        run: python -m pytest -q @.github/ci-tests.txt -m "not slow and not gpu"
+
+      - name: Run extended CPU tests
+        if: github.event_name == 'workflow_dispatch'
+        run: python -m pytest -q system_tests -m "not slow and not gpu"
