@@ -8,6 +8,7 @@ blocks from HDF5 and never materializes the full CDERI tensor in host memory.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import reduce
 from pathlib import Path
 from types import MethodType
@@ -22,37 +23,6 @@ STREAMING_PBC_DF_JK_VERSION = "2026-06-11-gpu-overlap-ewald"
 def _omega_key(omega) -> float:
     value = 0.0 if omega is None else float(omega)
     return 0.0 if abs(value) < 1e-14 else value
-
-
-def _read_cache_omega(cache_path, *, group="pbc_gamma"):
-    with h5py.File(Path(cache_path), "r") as handle:
-        return _omega_key(handle[group].attrs.get("omega", 0.0))
-
-
-def _assert_cache_omega(cache_path, omega, *, group="pbc_gamma"):
-    expected = _omega_key(omega)
-    actual = _read_cache_omega(cache_path, group=group)
-    if abs(actual - expected) > 1e-12:
-        raise RuntimeError(
-            "streaming DF CDERI cache omega mismatch: "
-            f"{cache_path} has omega={actual}, requested omega={expected}. "
-            "Remove the stale cache file or rebuild it with the current helper."
-        )
-
-
-def _remove_stale_cache_for_omega(cache_path, omega, *, group="pbc_gamma"):
-    cache_path = Path(cache_path)
-    if not cache_path.exists():
-        return
-    expected = _omega_key(omega)
-    actual = _read_cache_omega(cache_path, group=group)
-    if abs(actual - expected) <= 1e-12:
-        return
-    print(
-        "Removing stale streaming DF CDERI cache "
-        f"{cache_path}: cached omega={actual}, requested omega={expected}"
-    )
-    cache_path.unlink()
 
 
 def _array_module(use_gpu: bool):
@@ -177,8 +147,13 @@ def streaming_jk_from_h5(
     with_k=True,
     hermi=1,
     use_gpu=True,
+    gdf=None,
+    omega=None,
 ):
-    """Contract J/K by streaming CDERI auxiliary blocks from an HDF5 cache."""
+    """Contract J/K using HDF5 auxiliary blocks.
+
+    Supply gdf for input validation. A density matrix alone cannot identify the cell.
+    """
 
     if aux_block_size <= 0:
         raise ValueError("aux_block_size must be positive")
@@ -196,6 +171,10 @@ def streaming_jk_from_h5(
 
     with h5py.File(Path(cache_path), "r") as handle:
         h5g = handle[group]
+        if gdf is not None:
+            from .df_cderi_cache import _check_gamma_identity
+
+            _check_gamma_identity(h5g, gdf, omega)
         h5d = h5g["cderi_0"]
         file_nao = int(h5g.attrs["nao"])
         if file_nao != nao:
@@ -238,28 +217,6 @@ def streaming_jk_from_cderi_block(cderi, dm_work, *, with_j=True, with_k=True, x
     return vj, vk
 
 
-def _load_xtddft_cache_helpers():
-    from XTDDFT.utils.df_cderi_cache import (
-        DFCderiCacheConfig,
-        pbc_gamma_cderi_cache_path,
-        prepare_pbc_gamma_df_cderi_cache,
-    )
-
-    return DFCderiCacheConfig, pbc_gamma_cderi_cache_path, prepare_pbc_gamma_df_cderi_cache
-
-
-def _prepare_cache_for_omega(with_df, config, prepare_pbc_gamma_df_cderi_cache, omega):
-    omega = _omega_key(omega)
-    if omega == 0.0:
-        with_df.is_gamma_point = True
-        return prepare_pbc_gamma_df_cderi_cache(with_df, config, omega=0.0)
-
-    with with_df.range_coulomb(omega) as rsh_df:
-        rsh_df.is_gamma_point = True
-        rsh_df._omega = omega
-        return prepare_pbc_gamma_df_cderi_cache(rsh_df, config, omega=omega)
-
-
 def install_streaming_df_jk(
     mf,
     *,
@@ -278,7 +235,11 @@ def install_streaming_df_jk(
     if not getattr(with_df, "is_gamma_point", False):
         raise NotImplementedError("streaming DF J/K currently supports gamma point only")
 
-    DFCderiCacheConfig, cache_path_for, prepare_cache = _load_xtddft_cache_helpers()
+    from .df_cderi_cache import (
+        DFCderiCacheConfig, _check_gamma_identity, pbc_gamma_cderi_cache_path,
+        prepare_pbc_gamma_df_cderi_cache,
+    )
+
     config = DFCderiCacheConfig(
         mode="auto",
         cache_dir=Path(cache_dir),
@@ -289,15 +250,18 @@ def install_streaming_df_jk(
     cache_paths = {}
     for omega in omegas:
         omega = _omega_key(omega)
-        cache_path = cache_path_for(config, omega=omega)
+        cache_path = pbc_gamma_cderi_cache_path(config, omega=omega)
         cache_paths[omega] = cache_path
         if build_cache:
-            _remove_stale_cache_for_omega(cache_path, omega)
-            print(f"Preparing streaming DF CDERI cache omega={omega}: {cache_path}")
-            _prepare_cache_for_omega(with_df, config, prepare_cache, omega)
-        _assert_cache_omega(cache_path, omega)
+            context = with_df.range_coulomb(omega) if omega else nullcontext(with_df)
+            with context as target:
+                target.is_gamma_point = True
+                target._omega = omega
+                prepare_pbc_gamma_df_cderi_cache(target, config, omega=omega)
+        with h5py.File(cache_path, "r") as handle:
+            _check_gamma_identity(handle["pbc_gamma"], with_df, omega)
 
-    original_get_jk = getattr(with_df, "get_jk")
+    original_get_jk = getattr(with_df, "_xtddft_streaming_original_get_jk", with_df.get_jk)
     setattr(with_df, "_xtddft_streaming_original_get_jk", original_get_jk)
     setattr(with_df, "_xtddft_streaming_cache_paths", cache_paths)
     setattr(with_df, "_xtddft_streaming_aux_block_size", int(aux_block_size))
@@ -333,6 +297,8 @@ def install_streaming_df_jk(
             with_k=with_k,
             hermi=hermi,
             use_gpu=use_gpu,
+            gdf=self,
+            omega=actual_omega,
         )
         if _should_apply_ewald_exxdiv(with_k=with_k, exxdiv=exxdiv):
             overlap, madelung = _gamma_ewald_terms(

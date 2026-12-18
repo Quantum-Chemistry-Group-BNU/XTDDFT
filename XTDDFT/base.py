@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from dataclasses import replace
 from inspect import signature
 from types import SimpleNamespace
 import numpy as np
@@ -260,6 +261,13 @@ def _set_df_cache_config_on_mf(mf, df_cache):
     if df_cache is None and hasattr(mf, "_xtddft_df_cderi_cache_config"):
         return getattr(mf, "_xtddft_df_cderi_cache_config")
     config = normalize_df_cderi_cache_config(df_cache)
+    if config.mode == "build":
+        # Each explicit build starts a new request, shared by its subsequent matvecs.
+        config = replace(config)
+    elif config.mode == "off" and df_cache is not None:
+        with_df = getattr(mf, "with_df", None)
+        if with_df is not None:
+            prepare_pbc_gamma_df_cderi_cache(with_df, config)
     setattr(mf, "_xtddft_df_cderi_cache_config", config)
     return config
 
@@ -275,19 +283,18 @@ def _prepare_pbc_gamma_df_cache(mf, omega=None):
     if not getattr(with_df, "is_gamma_point", False):
         return None
     actual_omega = getattr(with_df, "_omega", 0.0) if omega is None else omega
-    return prepare_pbc_gamma_df_cderi_cache(with_df, config, omega=actual_omega)
+    return prepare_pbc_gamma_df_cderi_cache(with_df, config, omega=actual_omega, reuse_build=True)
 
 @contextmanager
 def _cached_range_coulomb(with_df, omega, df_cache_config=None):
     with with_df.range_coulomb(omega) as rsh_df:
         if df_cache_config is not None and getattr(df_cache_config, "mode", "off") != "off":
-            try:
-                mf_like = SimpleNamespace(cell=getattr(with_df, "cell", None), with_df=rsh_df)
-                setattr(mf_like, "_xtddft_df_cderi_cache_config", df_cache_config)
-                rsh_df.is_gamma_point = True
-                _prepare_pbc_gamma_df_cache(mf_like, omega=getattr(rsh_df, "_omega", omega))
-            except AttributeError:
-                pass
+            mf_like = SimpleNamespace(cell=getattr(with_df, "cell", None), with_df=rsh_df)
+            setattr(mf_like, "_xtddft_df_cderi_cache_config", df_cache_config)
+            rsh_df.is_gamma_point = True
+            if _is_gpu4pyscf_df(rsh_df):
+                rsh_df._omega = omega
+            _prepare_pbc_gamma_df_cache(mf_like, omega=omega)
         yield rsh_df
 
 def _df_ao2mo_pbc(mf, mo_coeffs, omega=None, compact=False):

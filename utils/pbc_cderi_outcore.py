@@ -16,7 +16,9 @@ import h5py
 import numpy as np
 
 from .backend import _asnumpy
-from .df_cderi_cache import CderiCacheInfo
+from .df_cderi_cache import (
+    CderiCacheInfo, _existing_gamma_info, _gamma_omega, _gamma_output, pbc_gamma_cderi_cache_info,
+)
 
 
 def _as_path(path) -> Path:
@@ -53,34 +55,32 @@ def write_pbc_gamma_cderi_cache_from_blocks(
     """Write gamma-point CDERI AO-pair blocks to an attachable HDF5 cache.
 
     ``cderi_blocks`` yields ``(p0, p1, block)`` where ``block`` has shape
-    ``(naux, p1-p0)``.  Blocks are written immediately and then discarded by the
+    ``(naux, p1-p0)``. Blocks must share a dtype and cover each column exactly
+    once, in any order. Blocks are written immediately and then discarded by the
     caller, which is the key property needed to remove the full-CDERI memory
     peak during cache generation.
     """
 
     cache_path = _as_path(path)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    if cache_path.exists():
-        if not overwrite:
-            from .df_cderi_cache import pbc_gamma_cderi_cache_info
-
-            return pbc_gamma_cderi_cache_info(cache_path, group=group)
-        cache_path.unlink()
+    if cache_path.exists() and not overwrite:
+        return _existing_gamma_info(gdf, cache_path, group, omega)
 
     pair_idx, diag_idx = cderi_idx
     pair_idx = _asnumpy(pair_idx).astype(np.int64, copy=False)
     diag_idx = _asnumpy(diag_idx).astype(np.int64, copy=False)
     expected_cols = int(cderi_shape[1])
     written = np.zeros(expected_cols, dtype=bool)
-    dtype = None
 
-    with h5py.File(cache_path, "w") as handle:
+    with _gamma_output(cache_path, gdf, group, omega) as pending, h5py.File(pending, "w") as handle:
         h5g = handle.create_group(group)
         h5d = None
         for p0, p1, block in cderi_blocks:
             p0, p1 = int(p0), int(p1)
             if p0 < 0 or p1 <= p0 or p1 > expected_cols:
                 raise ValueError(f"invalid AO-pair block range ({p0}, {p1})")
+            if written[p0:p1].any():
+                conflict = p0 + written[p0:p1].argmax()
+                raise ValueError(f"Overlapping CDERI blocks at AO-pair column {conflict}")
             block = _asnumpy(block)
             if block.shape != (int(cderi_shape[0]), p1 - p0):
                 raise ValueError(
@@ -88,8 +88,9 @@ def write_pbc_gamma_cderi_cache_from_blocks(
                     f"expected {(int(cderi_shape[0]), p1 - p0)}"
                 )
             if h5d is None:
-                dtype = block.dtype
-                h5d = _create_cderi_dataset(h5g, "cderi_0", cderi_shape, dtype)
+                h5d = _create_cderi_dataset(h5g, "cderi_0", cderi_shape, block.dtype)
+            elif block.dtype != h5d.dtype:
+                raise ValueError(f"CDERI block dtype {block.dtype} does not match {h5d.dtype}")
             h5d[:, p0:p1] = block
             written[p0:p1] = True
 
@@ -105,10 +106,8 @@ def write_pbc_gamma_cderi_cache_from_blocks(
         h5g.attrs["builder"] = "xtddft_outcore_column_blocks"
         h5g.attrs["is_gamma_point"] = True
         h5g.attrs["nao"] = int(getattr(gdf, "nao", getattr(getattr(gdf, "cell", None), "nao", 0)))
-        h5g.attrs["omega"] = float(0.0 if omega is None else omega)
+        h5g.attrs["omega"] = _gamma_omega(gdf, omega)
         h5g.attrs["auxbasis"] = auxbasis_repr if auxbasis_repr is not None else repr(getattr(gdf, "auxbasis", None))
-
-    from .df_cderi_cache import pbc_gamma_cderi_cache_info
 
     return pbc_gamma_cderi_cache_info(cache_path, group=group)
 
@@ -123,19 +122,8 @@ def _require_gpu4pyscf_rsdf_builder():
         ) from err
 
 
-def _call_gpu4pyscf_outcore_hook(rsdf_builder, gdf, path, group, overwrite):
-    hook = getattr(rsdf_builder, "compressed_cderi_j_only_outcore", None)
-    if hook is None:
-        hook = getattr(rsdf_builder, "build_cderi_outcore", None)
-    if hook is None:
-        return None
-    return hook(gdf, path, group=group, overwrite=overwrite)
-
-
 def _make_auxcell_for_gdf(gdf):
-    auxcell = getattr(gdf, "auxcell", None)
-    if auxcell is not None:
-        return auxcell
+    # A previously built auxcell may still carry the old nuclear coordinates.
     from pyscf.pbc.df import df as df_cpu
 
     return df_cpu.make_auxcell(gdf.cell, gdf.auxbasis, getattr(gdf, "exp_to_discard", None))
@@ -296,13 +284,16 @@ def build_pbc_gamma_cderi_cache_outcore(
     if not getattr(gdf, "is_gamma_point", False):
         raise NotImplementedError("Out-of-core CDERI generation currently supports only gamma-point PBC GDF.")
 
+    path = _as_path(path)
+    if path.exists() and not overwrite:
+        return _existing_gamma_info(gdf, path, group)
     rsdf_builder = _require_gpu4pyscf_rsdf_builder()
-    result = _call_gpu4pyscf_outcore_hook(rsdf_builder, gdf, _as_path(path), group, overwrite)
-    if isinstance(result, CderiCacheInfo):
-        return result
-    if result is not None:
-        from .df_cderi_cache import pbc_gamma_cderi_cache_info
-
+    hook = getattr(rsdf_builder, "compressed_cderi_j_only_outcore", None)
+    if hook is None:
+        hook = getattr(rsdf_builder, "build_cderi_outcore", None)
+    if hook is not None:
+        with _gamma_output(path, gdf, group) as pending:
+            hook(gdf, pending, group=group, overwrite=True)
         return pbc_gamma_cderi_cache_info(path, group=group)
 
     metadata = _iter_gpu4pyscf_gamma_cderi_blocks(gdf, rsdf_builder)

@@ -7,8 +7,12 @@ disk and read it over the auxiliary basis dimension when contracting to MO ERIs.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Iterator
 
 import h5py
@@ -29,7 +33,9 @@ class CderiCacheInfo:
 
 @dataclass(frozen=True)
 class DFCderiCacheConfig:
-    """Configuration for optional CDERI HDF5 reuse."""
+    """Optional Gamma CDERI reuse. Load rejects legacy or mismatched files,
+    auto replaces them, and build forces a fresh cache for each request.
+    """
 
     mode: str = "off"
     cache_dir: Path | str | None = None
@@ -55,9 +61,22 @@ class PbcGammaCderiCacheHandle:
     def __init__(self, gdf, h5file):
         self.gdf = gdf
         self.h5file = h5file
+        self.cderi = gdf._cderi
+        self.build_request = None
+        self.path = Path(h5file.filename).resolve()
+        self.group = self.cderi[0].parent.name
+
+    def matches(self, path, group):
+        return (self.h5file and self.cderi is getattr(self.gdf, "_cderi", None)
+                and self.cderi[0].id.valid
+                and self.path == path.resolve() and self.group == "/" + group.strip("/"))
 
     def close(self) -> None:
         if self.h5file is not None:
+            if getattr(self.gdf, "_cderi", None) is self.cderi:
+                self.gdf._cderi = self.gdf._cderi_idx = self.gdf._cderip = None
+            if getattr(self.gdf, "_xtddft_cache_handle", None) is self:
+                self.gdf._xtddft_cache_handle = None
             self.h5file.close()
             self.h5file = None
 
@@ -109,23 +128,27 @@ def build_molecular_cderi_cache(
 
     cache_path = _as_path(path)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    if cache_path.exists():
-        if not overwrite:
-            return molecular_cderi_cache_info(cache_path, dataset=dataset)
-        cache_path.unlink()
+    if cache_path.exists() and not overwrite:
+        return molecular_cderi_cache_info(cache_path, dataset=dataset)
 
-    df.outcore.cholesky_eri(
-        mol,
-        str(cache_path),
-        auxbasis=auxbasis,
-        dataname=dataset,
-        aosym="s2ij",
-        max_memory=max_memory,
-        verbose=getattr(mol, "verbose", 0),
-    )
-    with h5py.File(cache_path, "a") as handle:
-        handle[dataset].attrs["aosym"] = "s2ij"
-        handle[dataset].attrs["auxbasis"] = str(auxbasis)
+    with TemporaryDirectory(dir=cache_path.parent) as tmp:
+        pending = Path(tmp) / cache_path.name
+        df.outcore.cholesky_eri(
+            mol,
+            str(pending),
+            auxbasis=auxbasis,
+            dataname=dataset,
+            aosym="s2ij",
+            max_memory=max_memory,
+            verbose=getattr(mol, "verbose", 0),
+        )
+        with h5py.File(pending, "r+") as handle:
+            handle[dataset].attrs["aosym"] = "s2ij"
+            handle[dataset].attrs["auxbasis"] = str(auxbasis)
+        info = molecular_cderi_cache_info(pending, dataset=dataset)
+        if info.naux < 1 or info.nao_pair != mol.nao * (mol.nao + 1) // 2:
+            raise ValueError("Invalid molecular CDERI dimensions")
+        pending.replace(cache_path)
     return molecular_cderi_cache_info(cache_path, dataset=dataset)
 
 
@@ -198,6 +221,62 @@ def ao2mo_from_molecular_cderi_cache(
     return eri
 
 
+def _gamma_omega(gdf, omega=None):
+    if omega is None:
+        omega = getattr(gdf, "_omega", None)
+    if omega is None:
+        omega = getattr(gdf.cell, "omega", 0.)
+    return float(omega) or 0.
+
+
+def _gamma_identity(gdf, omega=None):
+    """Fingerprint the integral inputs, independently of the cache filename."""
+    cell = gdf.cell
+    inputs = dict(
+        version=1, omega=_gamma_omega(gdf, omega), lattice=cell.lattice_vectors(),
+        atoms=[cell.atom_symbol(i) for i in range(cell.natm)], coords=cell.atom_coords(),
+        basis=cell._basis, shells=cell._bas[:, :4], pseudo=cell._pseudo, ecp=cell._ecp, cart=cell.cart,
+        dimension=cell.dimension, low_dim_ft_type=cell.low_dim_ft_type,
+        precision=cell.precision, mesh=cell.mesh, rcut=cell.rcut,
+        df={name: getattr(gdf, name, None) for name in
+            ("auxbasis", "exp_to_discard", "linear_dep_threshold", "mesh", "eta")},
+    )
+    data = json.dumps(inputs, sort_keys=True, allow_nan=False, default=lambda a: _asnumpy(a).tolist())
+    return sha256(data.encode()).hexdigest()
+
+
+def _check_gamma_identity(h5g, gdf, omega=None):
+    if (h5g.attrs.get("identity") != _gamma_identity(gdf, omega)
+            or h5g.attrs.get("omega") != _gamma_omega(gdf, omega)
+            or not h5g.attrs.get("is_gamma_point", False)
+            or h5g.attrs.get("nao") != gdf.cell.nao):
+        raise ValueError("CDERI cache identity mismatch or missing. Rebuild for the current cell.")
+
+
+@contextmanager
+def _gamma_output(path, gdf, group, omega=None):
+    """Publish a complete cache in one rename, including when an old reader is open."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    identity = _gamma_identity(gdf, omega)
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        pending = Path(tmp) / path.name
+        yield pending
+        with h5py.File(pending, "r+") as handle:
+            h5g = handle[group]
+            h5g.attrs["identity"] = identity
+            _check_gamma_identity(h5g, gdf, omega)
+            if ("cderi_idx_diag" not in h5g
+                    or h5g["cderi_0"].shape[1] != h5g["cderi_idx_pair"].size):
+                raise ValueError("CDERI AO-pair index count mismatch")
+        pending.replace(path)
+
+
+def _existing_gamma_info(gdf, path, group, omega=None):
+    with h5py.File(path, "r") as handle:
+        _check_gamma_identity(handle[group], gdf, omega)
+    return pbc_gamma_cderi_cache_info(path, group=group)
+
+
 def _require_pbc_gamma_gdf(gdf) -> None:
     if not getattr(gdf, "is_gamma_point", False):
         raise NotImplementedError("Only gamma-point PBC GDF objects are supported.")
@@ -218,15 +297,14 @@ def build_pbc_gamma_cderi_cache(
 
     _require_pbc_gamma_gdf(gdf)
     cache_path = _as_path(path)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    if cache_path.exists():
-        if not overwrite:
-            return pbc_gamma_cderi_cache_info(cache_path, group=group)
-        cache_path.unlink()
+    if cache_path.exists() and not overwrite:
+        return _existing_gamma_info(gdf, cache_path, group)
 
+    if isinstance(gdf._cderi[0], h5py.Dataset):
+        _check_gamma_identity(gdf._cderi[0].parent, gdf)
     cderi0 = _asnumpy(gdf._cderi[0])
     pair_idx, diag_idx = gdf._cderi_idx
-    with h5py.File(cache_path, "w") as handle:
+    with _gamma_output(cache_path, gdf, group) as pending, h5py.File(pending, "w") as handle:
         h5g = handle.create_group(group)
         h5g.create_dataset("cderi_0", data=cderi0)
         cderip = getattr(gdf, "_cderip", None)
@@ -237,7 +315,7 @@ def build_pbc_gamma_cderi_cache(
         h5g.attrs["format"] = "gpu4pyscf_pbc_gamma_cderi"
         h5g.attrs["is_gamma_point"] = True
         h5g.attrs["nao"] = int(getattr(gdf, "nao", getattr(getattr(gdf, "cell", None), "nao", 0)))
-        h5g.attrs["omega"] = float(getattr(gdf, "_omega", 0.0))
+        h5g.attrs["omega"] = _gamma_omega(gdf)
         h5g.attrs["auxbasis"] = repr(getattr(gdf, "auxbasis", None))
     return pbc_gamma_cderi_cache_info(cache_path, group=group)
 
@@ -257,78 +335,96 @@ def pbc_gamma_cderi_cache_info(path, group="pbc_gamma") -> CderiCacheInfo:
     )
 
 
-def attach_pbc_gamma_cderi_cache(gdf, path, group="pbc_gamma") -> PbcGammaCderiCacheHandle:
+def attach_pbc_gamma_cderi_cache(gdf, path, group="pbc_gamma", *, omega=None) -> PbcGammaCderiCacheHandle:
     """Attach an HDF5-backed gamma CDERI cache to a GPU4PySCF PBC GDF object."""
 
     cache_path = _as_path(path)
     handle = h5py.File(cache_path, "r")
     try:
         h5g = handle[group]
-        gdf.is_gamma_point = bool(h5g.attrs.get("is_gamma_point", True))
-        gdf.nao = int(h5g.attrs["nao"])
-        gdf._omega = float(h5g.attrs.get("omega", 0.0))
-        gdf._cderi = {0: h5g["cderi_0"]}
-        if "cderip_0" in h5g:
-            gdf._cderip = {0: h5g["cderip_0"]}
-        else:
-            gdf._cderip = {}
+        _check_gamma_identity(h5g, gdf, omega)
+        cderi = h5g["cderi_0"]
+        cderip = {0: h5g["cderip_0"]} if "cderip_0" in h5g else {}
         pair_idx = np.asarray(h5g["cderi_idx_pair"])
         diag_idx = np.asarray(h5g["cderi_idx_diag"])
+        if (pair_idx.size != cderi.shape[1] or np.any(pair_idx < 0)
+                or np.any(pair_idx >= gdf.cell.nao**2)):
+            raise ValueError("Invalid CDERI AO-pair indices")
         if gdf.__class__.__module__.startswith("gpu4pyscf"):
             import cupy as cp
 
             cp.cuda.runtime.getDeviceCount()
             pair_idx = cp.asarray(pair_idx)
             diag_idx = cp.asarray(diag_idx)
+        previous = getattr(gdf, "_xtddft_cache_handle", None)
+        if previous is not None and previous.gdf is gdf:
+            previous.close()
+        gdf.is_gamma_point = True
+        gdf.nao = gdf.cell.nao
+        gdf._omega = float(h5g.attrs["omega"])
+        gdf._cderi = {0: cderi}
+        gdf._cderip = cderip
         gdf._cderi_idx = (pair_idx, diag_idx)
-        return PbcGammaCderiCacheHandle(gdf, handle)
+        binding = PbcGammaCderiCacheHandle(gdf, handle)
+        gdf._xtddft_cache_handle = binding
+        return binding
     except Exception:
         handle.close()
         raise
 
 
-def _get_gdf_cache_registry(gdf) -> dict:
-    registry = getattr(gdf, "_xtddft_cderi_cache_handles", None)
-    if registry is None:
-        registry = {}
-        setattr(gdf, "_xtddft_cderi_cache_handles", registry)
-    return registry
-
-
-def prepare_pbc_gamma_df_cderi_cache(gdf, config=None, omega=None, group="pbc_gamma"):
-    """Build/load/attach a gamma-point PBC CDERI cache for one GDF object."""
-
+def prepare_pbc_gamma_df_cderi_cache(gdf, config=None, omega=None, group="pbc_gamma",
+                                    *, reuse_build=False):
+    """Validate before reuse. A TD solve may reuse its own explicit build across matvecs."""
     cfg = normalize_df_cderi_cache_config(config)
+    active = getattr(gdf, "_xtddft_cache_handle", None)
+    if active is not None and active.gdf is not gdf:
+        active = None  # A shallow range-separated copy does not own the parent handle.
     if cfg.mode == "off":
+        if active is not None:
+            active.close()
+        if hasattr(gdf, "_xtddft_streaming_original_get_jk"):
+            gdf.get_jk = gdf._xtddft_streaming_original_get_jk
+            del gdf._xtddft_streaming_original_get_jk
+            del gdf._xtddft_streaming_cache_paths
+            del gdf._xtddft_streaming_aux_block_size
         return None
     if not getattr(gdf, "is_gamma_point", False):
         return None
 
-    cache_path = pbc_gamma_cderi_cache_path(cfg, omega=omega)
-    key = (str(cache_path), group)
-    registry = _get_gdf_cache_registry(gdf)
-    existing = registry.get(key)
-    if existing is not None and existing.h5file is not None:
-        return existing
+    omega = _gamma_omega(gdf, omega)
+    path = pbc_gamma_cderi_cache_path(cfg, omega=omega)
+    force = cfg.mode == "build"
+    if active is not None and active.matches(path, group):
+        if reuse_build and active.build_request is cfg:
+            force = False
+        if not force and active.h5file[group].attrs.get("identity") == _gamma_identity(gdf, omega):
+            return active
 
-    exists = cache_path.exists()
-    if cfg.mode == "load" and not exists:
-        raise FileNotFoundError(f"CDERI cache does not exist: {cache_path}")
-
-    if cfg.mode == "build" or (cfg.mode == "auto" and not exists):
-        if cfg.build_backend == "outcore":
-            from .pbc_cderi_outcore import build_pbc_gamma_cderi_cache_outcore
-
-            build_pbc_gamma_cderi_cache_outcore(gdf, cache_path, group=group, overwrite=True)
-        else:
-            if getattr(gdf, "_cderi", None) is None:
-                gdf.build()
-            build_pbc_gamma_cderi_cache(gdf, cache_path, group=group, overwrite=True)
-    elif cfg.mode == "auto" and exists:
-        pass
+    if not force and path.exists():
+        try:
+            return attach_pbc_gamma_cderi_cache(gdf, path, group, omega=omega)
+        except (KeyError, ValueError, OSError):
+            if cfg.mode == "load":
+                raise
     elif cfg.mode == "load":
-        pass
+        raise FileNotFoundError(f"CDERI cache does not exist: {path}")
 
-    handle = attach_pbc_gamma_cderi_cache(gdf, cache_path, group=group)
-    registry[key] = handle
-    return handle
+    if _gamma_omega(gdf) != omega:
+        raise ValueError("Build CDERI with a GDF object configured for the requested omega.")
+    if active is not None:
+        active.close()
+    if cfg.build_backend == "outcore":
+        from .pbc_cderi_outcore import build_pbc_gamma_cderi_cache_outcore
+
+        build_pbc_gamma_cderi_cache_outcore(gdf, path, group=group)
+    else:
+        # Never copy an old attached dataset into a cache for a new geometry.
+        if hasattr(gdf, "build"):
+            gdf._cderi = None
+            gdf.auxcell = None
+            gdf.build()
+        build_pbc_gamma_cderi_cache(gdf, path, group=group)
+    binding = attach_pbc_gamma_cderi_cache(gdf, path, group, omega=omega)
+    binding.build_request = cfg
+    return binding
