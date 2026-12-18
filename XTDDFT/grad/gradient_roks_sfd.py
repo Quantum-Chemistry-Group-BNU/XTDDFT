@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+"""Analytic excited-state nuclear gradients for molecular ROKS XSF-TDA-down."""
+
 import sys
 import math
 import types
@@ -16,6 +18,7 @@ from ...utils.hxc_part import (
 )
 
 from ...utils.backend import asnumpy
+from . import _validate_gradient_solution
 from ._backend import (
     array_module, is_gpu_mf, nuclear_gradient,
     cpu_df_get_jk, cpu_df_td_aux, validate_gradient_backend, df_jk_energies_per_atom,
@@ -52,8 +55,8 @@ def jk_energies_per_atom(
             If True, aggregate all sets of derivatives into a single result.
 
     Returns:
-        An array of shape (*, Natm, 3) if sum_results is False; otherwise,
-        an array of shape (Natm, 3).
+        An array of shape ``(*, Natm, 3)`` if ``sum_results`` is ``False``; otherwise,
+        an array of shape ``(Natm, 3)``.
     """
     if getattr(mf, "with_df", None) is not None:
         validate_gradient_backend(mf)
@@ -376,13 +379,12 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
 
     mol = td.mol
     mf = td.base._scf
-    validate_gradient_backend(mf)
+    _validate_gradient_solution(td.base, td.state)
     sftda = td.base
     re = sftda.re
     xp = array_module(mf)
     gpu = is_gpu_mf(mf)
     uda = td.base.SA > 0
-    assert td.base.SA != 1 and td.base.SA != 2, "gradient not consider SA=1 and SA=2"
     if gpu:
         from gpu4pyscf.lib import logger
     else:
@@ -438,7 +440,8 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
         c1 = fglobal / si
         c2 = fglobal * 2 / (2 * si - 1)
         c3 = fglobal * (math.sqrt((2 * si + 1)/(2 * si)) - 1)
-        c4 = fglobal * foo * (math.sqrt((2 * si + 1)/(2 * si - 1)) - 1)
+        cv_oo_factor = math.sqrt((2 * si + 1) / (2 * si - 1))
+        c4 = fglobal * foo * (cv_oo_factor - 1)
         c5 = fglobal * foo * (math.sqrt((2 * si)/(2 * si - 1)) - 1)
         c6 = fglobal * foo / math.sqrt(2 * si * (2 * si - 1))
         dmcc = xp.einsum('aj,ai->ij', v[no:, :nc], v[no:, :nc]) * c1
@@ -447,8 +450,9 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
         dmvv += xp.einsum('bt,at->ab', v[no:, nc:ni], v[no:, nc:ni]) * c2
         dmoca = -xp.einsum('au,ai->ui', v[no:, nc:ni], v[no:, :nc]) * c3
         dmoca -= xp.einsum('tu,ti->ui', v[:no, nc:ni], v[:no, :nc]) * c5
-        dmocb = v[:no, :nc] * xp.trace(v[:no, nc:ni]) * c6
-        dmvoa = -v[no:, nc:ni] * xp.trace(v[:no, nc:ni]) * c6
+        trace_oo = xp.trace(v_oo)
+        dmocb = v[:no, :nc] * trace_oo * c6
+        dmvoa = -v[no:, nc:ni] * trace_oo * c6
         dmvob = xp.einsum('ui,ai->au', v[:no, :nc], v[no:, :nc]) * c3
         dmvob += xp.einsum('ut,at->au', v[:no, nc:ni], v[no:, nc:ni]) * c5
         scorrao = orbo_a[:, nc:ni] @ (xp.eye(no)/2) @ orbo_a[:, nc:ni].T
@@ -458,7 +462,11 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
         dmHFb = xp.zeros_like(dmS)  # contract with F^{HF,\beta}
         dmS[:nc, :nc] = dmcc
         dmS[ni:, ni:] = dmvv
-        # shortcut: OO projection zeros the CV-OO trace term, add its orbital and nuclear derivatives for remove=False.
+        if sftda.SA == 3 and not re:
+            # The CV-OO coupling to F^S vanishes only for a traceless OO block.
+            dmcv = (fglobal * foo * cv_oo_factor / si) * trace_oo * v_cv
+            dmS[:nc, ni:] = dmcv
+            dmS[ni:, :nc] = dmcv.T
         dmHFa[:nc, nc:ni] = dmoca.T  # T_{iu}^{CO,\alpha} in \Delta Q_{ip}
         dmHFa[nc:ni, ni:] = dmvoa.T  # T_{ta}^{OV,\alpha} in \Delta Q_{tp}
         dmHFa[nc:ni, :nc] = dmoca  # T_{iu}^{CO,\alpha} in \Delta Q_{tp}

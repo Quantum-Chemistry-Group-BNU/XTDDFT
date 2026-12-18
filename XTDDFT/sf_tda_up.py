@@ -1,3 +1,5 @@
+"""Spin-flip-up TDA (SF-TDA-up) response solver."""
+
 from numbers import Integral
 
 import numpy as np
@@ -101,6 +103,36 @@ def _pair_hessian_block_b2a(occ_fock_b, vir_fock_a, tensor_block):
     ).reshape(nocc_b * nvir_a, nocc_b * nvir_a)
 
 class SF_TDA_up(XTDDFT_base): # just for ROKS
+    """Spin-flip-up TDA solver (:math:`S_f = S_i + 1`, :math:`\\beta \\to \\alpha`).
+
+    Supports molecular and Gamma-point PBC ROKS/ROHF and UKS/UHF references
+    with ALDA0, multicollinear (MCOL), or collinear (COL) spin-flip kernels.
+
+    Parameters
+    ----------
+    mf : pyscf.scf.hf.SCF
+        Converged ROKS/ROHF or UKS/UHF reference object.
+    method : {0, 1, 2}
+        Spin-flip XC kernel: ``0`` for ALDA0, ``1`` for multicollinear (MCOL),
+        and ``2`` for collinear (COL, omitting the transverse semilocal XC kernel).
+    davidson : bool, default=True
+        Use iterative eigensolver (``True``) or dense matrix diagonalization.
+    davidson_backend : {'cpu', 'gpu', 'auto'}, default='cpu'
+        Execution backend for the iterative eigensolver.
+    davidson_method : {'davidson', 'krylov'}, default='davidson'
+        Iterative solver implementation.
+    collinear_samples : int, default=20
+        Number of Gauss-Legendre quadrature points used by the MCOL spin-flip
+        projection (``method=1`` via ``mcfun``).
+    df_cache : DFCderiCacheConfig or dict or str, optional
+        Optional CDERI cache configuration for density-fitted PBC calculations.
+    davidson_matvec_batch_size : int, optional
+        Maximum number of trial vectors contracted simultaneously per matvec.
+    davidson_verbose : bool, default=True
+        Print iterative solver diagnostics.
+    mcol_grad_shift : float, default=0.0
+        Non-negative gradient regularization shift :math:`\\eta` for MCOL GGA/MGGA kernels.
+    """
     def __init__(self, mf, method, davidson=True, davidson_backend="cpu",
                  davidson_method="davidson",
                  collinear_samples=20, df_cache=None,
@@ -170,21 +202,18 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
                         rho0a = make_rho(0, ao, mask, self.xctype)
                         rho0b = make_rho(1, ao, mask, self.xctype)
                         rho = (rho0a, rho0b)
-                        fxc_ab = AldA0(ni, mf, rho, weight, self.xctype, omega=self.omega)
+                        fxc_ab = AldA0(ni, mf, rho, weight, self.xctype)
                         a_b2a += construct_xc_b2a(ao, ctx.orbo_b, ctx.orbv_a, fxc_ab)
 
-                elif with_xc and self.xctype == 'GGA' and not getattr(self, "collinear", False):  # 进行简化
+                elif with_xc and self.xctype in ('GGA', 'MGGA') and not getattr(self, "collinear", False):
                     ao_deriv = 0
+                    ncomp = 5 if self.xctype == 'MGGA' else 4
                     for ao, mask, weight, coords in _iter_block_data(mf, ni, ao_deriv, max_memory, force_cpu=True):
-                        # 这里只需要 density，不需要 gradient
-                        rho0a = make_rho(0, ao, mask, 'LDA')
-                        rho0b = make_rho(1, ao, mask, 'LDA')
-                        # 为 GGA eval_xc_eff 构造 shape = (4, ngrids) 的输入
-                        rha = np.zeros((4, rho0a.size))
-                        rhb = np.zeros((4, rho0b.size))
-                        rha[0] = rho0a
-                        rhb[0] = rho0b
-                        fxc_ab = AldA0(ni, mf, (rha, rhb), weight, self.xctype, omega=self.omega)
+                        # ALDA0 只保留密度，梯度和 MGGA 的动能密度均置零。
+                        rho = np.zeros((2, ncomp, weight.size))
+                        rho[0, 0] = make_rho(0, ao, mask, 'LDA')
+                        rho[1, 0] = make_rho(1, ao, mask, 'LDA')
+                        fxc_ab = AldA0(ni, mf, rho, weight, self.xctype)
                         a_b2a += construct_xc_b2a(ao, ctx.orbo_b, ctx.orbv_a, fxc_ab)
 
             else:
@@ -568,12 +597,32 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
     analyze_TDM = calculate_TDM
 
     def kernel(self, nstates=1, save=False, save_file=None, init_space=None):
-        self.nstates = nstates
-        if self.davidson:
-            self.davidson_process(nstates, init_space=init_space)
-        else:
-            self.get_Amat()
-            self._diagonalize_dense(self.A, nstates)
+        """Solve for the lowest ``nstates`` spin-flip-up excited states.
+
+        Parameters
+        ----------
+        nstates : int, default=1
+            Number of excited roots to compute.
+        save : bool, default=False
+            Whether to save results to a compressed ``.npz`` archive.
+        save_file : str or pathlib.Path, optional
+            Destination path when ``save=True``.
+        init_space : array_like, optional
+            Optional initial trial vectors for the iterative solver.
+
+        Returns
+        -------
+        energies_ev : numpy.ndarray
+            Vertical excitation energies in eV of shape ``(nroots,)`` where
+            ``nroots = min(nstates, dim)``.
+        vectors : ndarray
+            Normalized excitation eigenvectors of shape ``(dim, nroots)``.
+        """
+        with self._solving(nstates, self.nocc_b * self.nvir_a) as nroots:
+            if self.davidson:
+                self.davidson_process(nroots, init_space=init_space)
+            else:
+                self._diagonalize_dense(self.get_Amat(), nroots)
         if save:
             self.save_results(save_file)
-        return _asnumpy(self.e[:nstates] * ha2eV), self.v[:, :nstates]
+        return _asnumpy(self.e * ha2eV), self.v

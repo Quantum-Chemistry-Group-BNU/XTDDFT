@@ -1,8 +1,12 @@
+"""Shared base classes and numerical helpers for XTDDFT response solvers."""
+
 from contextlib import contextmanager
 from dataclasses import replace
 from inspect import signature
+from numbers import Integral
 from types import SimpleNamespace
 import numpy as np
+from scipy.linalg import qr
 from pyscf import ao2mo, lib, scf
 from pyscf.dft import numint, xc_deriv
 from pyscf.pbc import scf as pbc_scf
@@ -40,20 +44,88 @@ def _reject_k_method(mf):
             "Use molecular methods or Gamma-point PBC methods such as RKS, UKS, or ROKS."
         )
 
+def _validated_occupations(mf):
+    """Check raw occupations before sorting or projecting them into spin blocks."""
+    _reject_k_method(mf)
+    occ = _asarray(mf.mo_occ)
+    module = get_array_module(occ)
+    if occ.ndim == 1:
+        if not module.all((occ == 0) | (occ == 1) | (occ == 2)):
+            raise ValueError("Restricted response requires 0/1/2 occupations.")
+        counts = (int((occ > 0).sum()), int((occ == 2).sum()))
+    elif occ.ndim == 2 and occ.shape[0] == 2:
+        if not module.all((occ == 0) | (occ == 1)):
+            raise ValueError("Unrestricted response requires 0/1 occupations.")
+        counts = tuple(int(row.sum()) for row in occ)
+    else:
+        raise ValueError("Expected one restricted or two spin-resolved occupation arrays.")
+
+    # Inspect spin blocks separately to avoid stacking large MO matrices for validation.
+    coeffs = (mf.mo_coeff,) if occ.ndim == 1 else mf.mo_coeff
+    if (occ.ndim == 2 and len(coeffs) != 2) or any(
+        getattr(c, "ndim", None) != 2 or c.shape[1] != occ.shape[-1] for c in coeffs
+    ):
+        raise ValueError("MO occupations do not match the coefficient columns.")
+    expected = getattr(mf, "nelec", None)
+    if expected is None:
+        expected = _system(mf).nelec
+    if counts != tuple(expected):
+        raise ValueError(f"MO occupations imply spin electron counts {counts}, expected {expected}.")
+    return occ
+
+
+def _ordered_reference(mf, occ):
+    """Group orbitals by descending occupation, preserving order within each group."""
+    module = get_array_module(occ)
+    if not module.any(occ[..., :-1] < occ[..., 1:]):
+        return mf
+
+    # CuPy sorts stably by default. Subtraction from 2 also handles unsigned occupations.
+    kind = "stable" if module is np else None
+    order = module.argsort(2 - occ, axis=-1, kind=kind)
+
+    def reorder(values, idx=order):
+        # Symmetry-adapted UKS can tag each spin block separately.
+        if idx.ndim == 2 and isinstance(values, (tuple, list)):
+            parts = tuple(reorder(row, perm) for row, perm in zip(values, idx))
+            return parts if any(hasattr(row, "orbsym") for row in parts) else module.stack(parts)
+        array = module.asarray(values)
+        indices = idx[..., None, :] if array.ndim > idx.ndim else idx
+        result = module.take_along_axis(array, indices, axis=-1)
+        tags = {}
+        for name in ("orbsym", "mo_ea", "mo_eb"):
+            tag = getattr(values, name, None)
+            if tag is not None:
+                tag = module.broadcast_to(module.asarray(tag), idx.shape)
+                tags[name] = module.take_along_axis(tag, idx, axis=-1)
+        if not tags:
+            return result
+        if module is np:
+            return lib.tag_array(result, **tags)
+        from gpu4pyscf.lib.cupy_helper import tag_array
+        return tag_array(result, **tags)
+
+    ordered = mf.copy()
+    ordered.mo_coeff = reorder(mf.mo_coeff)
+    ordered.mo_energy = reorder(mf.mo_energy)
+    ordered.mo_occ = reorder(mf.mo_occ)
+    return ordered
+
+
 def mf_info(mf):
     """Normalize UKS/ROKS orbital data into a two-spin representation."""
-    _reject_k_method(mf)
+    return _spin_orbitals(mf, _validated_occupations(mf))
+
+
+def _spin_orbitals(mf, mo_occ0):
     mo_coeff0 = _asarray(mf.mo_coeff)
-    mo_occ0 = _asarray(mf.mo_occ)
     mo_energy0 = _asarray(mf.mo_energy)
     if mo_coeff0.ndim == 3:
         return mo_energy0, mo_occ0, mo_coeff0
 
     mo_energy = xp.stack([mo_energy0, mo_energy0])
     mo_coeff = xp.stack([mo_coeff0, mo_coeff0])
-    mo_occ = xp.zeros((2, mo_coeff0.shape[1]))
-    mo_occ[0, xp.where(mo_occ0 >= 1)[0]] = 1
-    mo_occ[1, xp.where(mo_occ0 >= 2)[0]] = 1
+    mo_occ = xp.stack((mo_occ0 > 0, mo_occ0 == 2)).astype(float)
     return mo_energy, mo_occ, mo_coeff
 
 def _build_spin_orbital_spaces(mo_coeff, mo_occ):
@@ -185,28 +257,44 @@ def save_excitation_results(obj, filename=None, **metadata):
     """Save excitation energies and eigenvectors from a completed calculation."""
     if obj.e is None or obj.v is None:
         raise ValueError("No excitation results are available. Run kernel() before saving.")
-    if filename is None:
-        filename = _default_results_filename(obj)
-
+    energies = _asnumpy(obj.e)
+    vectors = _asnumpy(obj.v)
+    if (energies.ndim != 1 or not energies.size or vectors.ndim != 2
+            or vectors.shape[1] != energies.size or getattr(obj, "nstates", energies.size) != energies.size):
+        raise ValueError("Inconsistent root counts for nstates, energies and vectors")
     data = {
-        "e_ha": _asnumpy(obj.e),
-        "e_ev": _asnumpy(obj.e) * ha2eV,
-        "vectors": _asnumpy(obj.v),
+        "e_ha": energies,
+        "e_ev": energies * ha2eV,
+        "vectors": vectors,
         "class_name": np.asarray(obj.__class__.__name__),
         "method": np.asarray(getattr(obj, "method", "")),
         "method_label": np.asarray(
             obj._result_method_label() if hasattr(obj, "_result_method_label") else ""
         ),
-        "nstates": np.asarray(getattr(obj, "nstates", -1)),
+        "nstates": np.asarray(energies.size),
     }
     if getattr(obj, "converged", None) is not None:
-        data["converged"] = np.asarray(_asnumpy(obj.converged))
+        data["converged"] = _asnumpy(obj.converged)
+        if data["converged"].shape != energies.shape:
+            raise ValueError("Expected one convergence flag per root")
     if hasattr(obj, "SA"):
-        data["SA"] = np.asarray(getattr(obj, "SA"))
+        data["SA"] = np.asarray(obj.SA)
+    if hasattr(obj, "fglobal"):
+        data["fglobal"] = np.asarray(obj.fglobal)
+        data["remove"] = np.asarray(obj.re)
     if getattr(obj, "_raw_v", None) is not None:
-        data["raw_vectors"] = _asnumpy(obj._raw_v)
+        raw = _asnumpy(obj._raw_v)
+        if raw.ndim != 2 or raw.shape[1] != energies.size:
+            raise ValueError("Expected one raw vector per root")
+        data["raw_vectors"] = raw
     for key, value in metadata.items():
+        if key in data or key in ("converged", "raw_vectors", "SA", "fglobal", "remove",
+                                   "file", "allow_pickle"):
+            raise ValueError(f"Reserved result field: {key}")
         data[key] = np.asarray(value)
+    filename = _default_results_filename(obj) if filename is None else str(filename)
+    if not filename.endswith(".npz"):
+        filename += ".npz"
     np.savez_compressed(filename, **data)
     return filename
 
@@ -685,7 +773,7 @@ def _prepare_davidson_init_space(x0, init_space=None, lindep=1e-14):
     candidates = candidates[np.linalg.norm(candidates, axis=1) > lindep]
     if candidates.size == 0:
         raise ValueError("init_space and x0 do not contain any nonzero vector.")
-    q, r = np.linalg.qr(candidates.T, mode="reduced")
+    q, r, _ = qr(candidates.T, mode="economic", pivoting=True)
     keep = np.abs(np.diag(r)) > lindep
     return get_array_module(x0, init_space).asarray(q[:, keep].T)
 
@@ -867,34 +955,80 @@ def _run_davidson(mf, davidson_backend, vind, hdiag, x0, nroots,
         positive_eig_threshold=positive_eig_threshold, verbose=verbose,
     )
 
+def _positive_integer(value, name):
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return int(value)
+
+
+def _check_reference(mf):
+    if not getattr(mf, "converged", False):
+        raise RuntimeError("Reference SCF did not converge")
+    if getattr(mf, "e_tot", None) is None or not np.isfinite(mf.e_tot):
+        raise RuntimeError("Reference SCF energy is not finite")
+
+
+def _check_solution(td, nstates, *, single_root=False):
+    """Check the requested gradient root or the full pool used for state tracking."""
+    _check_reference(td.mf)
+    if td.e is None or td.v is None:
+        raise RuntimeError("Run td.kernel() before calculating excited-state properties")
+    if td.e.ndim != 1 or td.v.ndim != 2 or td.v.shape[1] != len(td.e):
+        raise RuntimeError("Excitation energies and vectors have inconsistent root counts")
+    if len(td.e) < nstates:
+        raise ValueError(f"Requested {nstates} excited-state roots, but only {len(td.e)} are available")
+    roots = slice(nstates - 1, nstates) if single_root else slice(None)
+    if td.converged is None:
+        if td.davidson:
+            raise RuntimeError("Missing iterative solver convergence flags")
+    else:
+        flags = _asnumpy(td.converged)
+        if flags.shape != td.e.shape:
+            raise RuntimeError("Expected one convergence flag per excited-state root")
+        if not np.all(flags[roots] == 1):
+            raise RuntimeError("The excited-state solver did not converge")
+    if not (get_array_module(td.e).isfinite(td.e[roots]).all()
+            and get_array_module(td.v).isfinite(td.v[:, roots]).all()):
+        raise RuntimeError("Excited-state energies and vectors must be finite")
+
+
 class XTDDFT_base:
+    """Base class for open-shell TDA and spin-flip TDA response solvers.
+
+    Stores the reference SCF object, normalized orbital spaces (core ``C``,
+    open-shell ``O``, virtual ``V``), exchange-correlation parameters, and
+    converged excitation results.
+
+    Parameters
+    ----------
+    mf : pyscf.scf.hf.SCF
+        Converged PySCF (or GPU4PySCF) ROHF/ROKS or UHF/UKS reference object
+        for a molecular or Gamma-point periodic system.
+    method : int
+        Exchange-correlation kernel approximation identifier (solver-specific).
+    davidson : bool, default=True
+        If ``True``, use an iterative eigensolver (Davidson or Krylov);
+        if ``False``, build and diagonalize the dense response matrix.
+    df_cache : DFCderiCacheConfig or dict or str, optional
+        Optional density-fitting CDERI cache configuration for PBC/DF paths.
+    davidson_verbose : bool, default=True
+        Whether to print iterative eigensolver progress logs.
+    """
+
     davidson_verbose = True
 
     def __init__(self, mf, method, davidson=True, df_cache=None, *, davidson_verbose=True):
-        self.mf = backend.cast(mf)
-        occ = self.mf.mo_occ
-        if getattr(occ, "ndim", None) == 1:
-            module = get_array_module(occ)
-            if module.any(occ[:-1] < occ[1:]):
-                # Stable descending occupancy gives contiguous C, O, V blocks.
-                order = module.lexsort(-occ[None, :])
-                self.mf = self.mf.copy()
-                self.mf.mo_occ = occ[order]
-                self.mf.mo_coeff = module.asarray(self.mf.mo_coeff)[:, order]
-                self.mf.mo_energy = module.asarray(self.mf.mo_energy)[order]
+        mf = backend.cast(mf)
+        self.mf = _ordered_reference(mf, _validated_occupations(mf))
         self.df_cache_config = _set_df_cache_config_on_mf(self.mf, df_cache)
         self.method = method
         self.davidson = davidson
         self.davidson_verbose = davidson_verbose
-        self.ctx = _build_sf_context(self.mf)
+        orbitals = _spin_orbitals(self.mf, _asarray(self.mf.mo_occ))
+        self.ctx = _build_sf_context(self.mf, *orbitals)
         self.__dict__.update(vars(self.ctx))
         self._fock_mo = None
-        self.A = None
-        self.e = None
-        self.v = None
-        self.nstates = None
-        self.converged = None
-        self.result_file = None
+        self._reset_results()
         # 在这里先给出泛函参数
         if _is_ks_mf(self.mf):
             self.mfxctype = self.mf.xc
@@ -918,17 +1052,69 @@ class XTDDFT_base:
             self.hyb = 1.0
             self.xctype = None
 
+    def _reset_results(self):
+        self.A = self.e = self.v = self._raw_v = None
+        self.nstates = self.converged = self.result_file = None
+        self.dS2 = self.symmetry_report = None
+        for name in ("sf_tda_A", "vect", "vects"):
+            self.__dict__.pop(name, None)
+
+    @contextmanager
+    def _solving(self, nstates, dimension):
+        """Keep only results from a completed solve on this reference."""
+        self._reset_results()
+        nstates = _positive_integer(nstates, "nstates")
+        _check_reference(self.mf)
+        if dimension < 1:
+            raise ValueError("No excitation space is available")
+        try:
+            yield min(nstates, dimension)
+            self.nstates = len(self.e)
+        except Exception:
+            self._reset_results()
+            raise
+
     def _get_fock_mo(self):
         if self._fock_mo is None:
             self._fock_mo = _get_mo_fock(self.mf, self.mo_coeff, self.mo_occ)
         return self._fock_mo
 
     def nuc_grad_method(self, state=1):
+        """Create an analytic excited-state nuclear gradient driver.
+
+        Parameters
+        ----------
+        state : int, default=1
+            One-based excited-state index (``1`` selects the lowest excited root).
+
+        Returns
+        -------
+        Gradients
+            Configured nuclear gradient driver whose ``kernel()`` method returns
+            the nuclear gradient array of shape ``(natm, 3)`` in Hartree/Bohr.
+        """
         from .grad import nuc_grad_method
         return nuc_grad_method(self, state=state)
 
     def nac_method(self, pairs=(0, 1), step=1e-4, align_threshold=0.5):
-        """Finite-difference NAC driver; state 0 is the ground state."""
+        """Create a central finite-difference non-adiabatic coupling driver.
+
+        Parameters
+        ----------
+        pairs : tuple of int or sequence of tuple of int, default=(0, 1)
+            Physical state pairs ``(i, j)`` where ``0`` denotes the reference
+            ground state and ``1, 2, ...`` denote excited roots.
+        step : float, default=1e-4
+            Cartesian nuclear displacement step size in Angstrom.
+        align_threshold : float, default=0.5
+            Minimum absolute overlap required to match displaced orbitals and
+            excitation vectors to the reference geometry.
+
+        Returns
+        -------
+        XTDDFT.XTDDFT.nac.nac.NAC
+            Finite-difference derivative coupling driver in ``bohr^-1``.
+        """
         from .nac import NAC
         return NAC(self, pairs, step, align_threshold)
 
@@ -942,6 +1128,20 @@ class XTDDFT_base:
         raise NotImplementedError
 
     def save_results(self, filename=None, **metadata):
+        """Save converged excitation energies and eigenvectors to a compressed ``.npz`` file.
+
+        Parameters
+        ----------
+        filename : str or pathlib.Path, optional
+            Output file path. If ``None``, a descriptive default filename is generated.
+        **metadata
+            Additional metadata arrays. Names of result fields are reserved.
+
+        Returns
+        -------
+        str
+            Path to the written file, including the ``.npz`` suffix.
+        """
         filename = save_excitation_results(self, filename=filename, **metadata)
         self.result_file = filename
         return filename

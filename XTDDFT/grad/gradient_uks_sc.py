@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+"""Analytic excited-state nuclear gradients for molecular UKS XTDA (UTDA)."""
+
 from functools import partial
 
 from pyscf import __config__
@@ -8,9 +10,10 @@ from pyscf.grad import tdrks as tdrks_grad
 
 from ...utils.backend import asnumpy
 from ...utils.hxc_part import cpu_tda_gga_eval_mat
+from . import _validate_gradient_solution
 from ._backend import (
     array_module, is_gpu_mf, nuclear_gradient, ucphf_module,
-    cpu_df_get_jk, cpu_df_td_aux, validate_gradient_backend,
+    cpu_df_get_jk, cpu_df_td_aux,
     cpu_td_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
     reference_xc_derivatives,
 )
@@ -43,8 +46,8 @@ def jk_energies_per_atom(
             If True, aggregate all sets of derivatives into a single result.
 
     Returns:
-        An array of shape (*, Natm, 3) if sum_results is False; otherwise,
-        an array of shape (Natm, 3).
+        An array of shape ``(*, Natm, 3)`` if ``sum_results`` is ``False``; otherwise,
+        an array of shape ``(Natm, 3)``.
     """
     from gpu4pyscf.grad.tdrhf import _jk_energies_per_atom
     xp = array_module(mf)
@@ -272,7 +275,7 @@ def grad_elec(td, atmlst=None, max_memory=2000, verbose=logger.INFO):
     # time0 = logger.process_clock(), logger.perf_counter()
 
     mf = td.base._scf
-    validate_gradient_backend(mf)
+    _validate_gradient_solution(td.base, td.state)
     mol = td.mol
     xp = array_module(mf)
     gpu = is_gpu_mf(mf)

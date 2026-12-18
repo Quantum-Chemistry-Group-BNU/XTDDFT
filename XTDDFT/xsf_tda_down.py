@@ -1,4 +1,7 @@
+"""Spin-adapted spin-flip-down TDA (XSF-TDA-down) response solver."""
+
 import math
+from numbers import Integral
 import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -170,7 +173,61 @@ def _df_delta_a_response(mf, core, opened):
     return response
 
 
+def _validate_sa(sa):
+    if isinstance(sa, bool) or not isinstance(sa, Integral) or sa not in (0, 1, 2, 3):
+        raise ValueError("SA must be an integer in (0, 1, 2, 3)")
+
+
 class XSF_TDA_down(XTDDFT_base): # just for ROKS
+    """Spin-adapted spin-flip-down TDA solver (:math:`S_f = S_i - 1`, :math:`\\alpha \\to \\beta`).
+
+    Supports molecular and Gamma-point PBC ROKS/ROHF and UKS/UHF references
+    with ALDA0, multicollinear (MCOL), or collinear (COL) spin-flip kernels
+    and configurable spin-adaptation level ``SA``.
+
+    Parameters
+    ----------
+    mf : pyscf.scf.hf.SCF
+        Converged ROKS/ROHF or UKS/UHF reference object.
+    method : {0, 1, 2}
+        Spin-flip XC kernel: ``0`` for ALDA0, ``1`` for multicollinear (MCOL),
+        and ``2`` for collinear (COL, omitting the transverse semilocal XC kernel).
+    davidson : bool, default=True
+        Use iterative eigensolver (``True``) or dense matrix diagonalization.
+    SA : {0, 1, 2, 3}, optional
+        Spin-adaptation correction level for restricted open-shell references
+        with :math:`S_i \\ge 1`: ``0`` = conventional SF-TDA, ``1`` = diagonal
+        :math:`\\Delta A` blocks only, ``2`` = all :math:`\\Delta A` blocks
+        except OO, ``3`` = full :math:`\\Delta A`. Unrestricted references
+        (UKS/UHF) always bypass :math:`\\Delta A` and default to ``0``;
+        restricted references default to ``3`` (use ``SA=0`` for doublet or
+        closed-shell references).
+    davidson_backend : {'cpu', 'gpu', 'auto'}, default='cpu'
+        Execution backend for the iterative eigensolver.
+    davidson_method : {'davidson', 'krylov'}, default='davidson'
+        Iterative solver implementation.
+    collinear_samples : int, default=60
+        Number of Gauss-Legendre quadrature points used by the MCOL spin-flip
+        projection (``method=1`` via ``mcfun``).
+    delta_a_jk_batch_size : int, optional
+        Batch size for full-range :math:`\\Delta A` J/K contractions.
+    delta_a_diag_j_batch_size : int, optional
+        Batch size for diagonal Coulomb contractions in :math:`\\Delta A`.
+    df_cache : DFCderiCacheConfig or dict or str, optional
+        Optional CDERI cache configuration for density-fitted PBC calculations.
+    delta_a_diag_method : {'response', 'df', 'pbc_df', 'auto'}, default='response'
+        Algorithm used to build the diagonal preconditioner of :math:`\\Delta A`.
+    delta_a_diag_df_aux_batch_size : int, default=256
+        Auxiliary-basis batch size when computing DF diagonal terms.
+    delta_a_diag_df_backend : {'cpu', 'gpu', 'auto'}, default='auto'
+        Backend for DF diagonal preconditioner evaluation.
+    davidson_matvec_batch_size : int, optional
+        Maximum number of trial vectors contracted simultaneously per matvec.
+    davidson_verbose : bool, default=True
+        Print iterative solver diagnostics.
+    mcol_grad_shift : float, default=0.0
+        Non-negative gradient regularization shift :math:`\\eta` for MCOL GGA/MGGA kernels.
+    """
     def __init__(self, mf, method, davidson=True, SA = None, davidson_backend="cpu",
                  davidson_method="davidson",
                  collinear_samples=60, delta_a_jk_batch_size=None,
@@ -183,6 +240,8 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
            SA=2: add all dA except for OO block
            SA=3: full dA
         """
+        if SA is not None:
+            _validate_sa(SA)
         if method not in (0, 1, 2):
             raise ValueError("method must be 0 (ALDA0), 1 (multicollinear), or 2 (collinear)")
         davidson_backend = davidson_backend.lower()
@@ -268,21 +327,18 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                     rho0a = make_rho(0, ao, mask, self.xctype)
                     rho0b = make_rho(1, ao, mask, self.xctype)
                     rho = (rho0a, rho0b)
-                    fxc_ab = AldA0(ni, mf, rho, weight, self.xctype, omega=self.omega)
+                    fxc_ab = AldA0(ni, mf, rho, weight, self.xctype)
                     a_a2b += construct_xc_a2b(ao, ctx.orbo_a, ctx.orbv_b, fxc_ab)   # transform to MO basis
 
-            elif with_xc and self.xctype == 'GGA':  # 进行简化
+            elif with_xc and self.xctype in ('GGA', 'MGGA'):
                 ao_deriv = 0
+                ncomp = 5 if self.xctype == 'MGGA' else 4
                 for ao, mask, weight, coords in _iter_block_data(mf, ni, ao_deriv, max_memory, force_cpu=True):
-                    # 这里只需要 density，不需要 gradient
-                    rho0a = make_rho(0, ao, mask, 'LDA')
-                    rho0b = make_rho(1, ao, mask, 'LDA')
-                    # 为 GGA eval_xc_eff 构造 shape = (4, ngrids) 的输入
-                    rha = np.zeros((4, rho0a.size))
-                    rhb = np.zeros((4, rho0b.size))
-                    rha[0] = rho0a
-                    rhb[0] = rho0b
-                    fxc_ab = AldA0(ni, mf, (rha, rhb), weight, self.xctype, omega=self.omega)
+                    # ALDA0 只保留密度，梯度和 MGGA 的动能密度均置零。
+                    rho = np.zeros((2, ncomp, weight.size))
+                    rho[0, 0] = make_rho(0, ao, mask, 'LDA')
+                    rho[1, 0] = make_rho(1, ao, mask, 'LDA')
+                    fxc_ab = AldA0(ni, mf, rho, weight, self.xctype)
                     a_a2b += construct_xc_a2b(ao, ctx.orbo_a, ctx.orbv_b, fxc_ab)  # transform to MO basis
 
         else:
@@ -413,6 +469,9 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         return self.sf_tda_A
 
     def get_Amat(self, SA=None, foo=1.0, fglobal=1.0, d_lda=None, fit=True):
+        if SA is None:
+            SA = self.SA
+        _validate_sa(SA)
         if self.method == 0:
             self.get_Amat_ALDA0()
         elif self.method == 1:
@@ -421,9 +480,6 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             self.get_Amat_COL()
         else:
             raise NotImplementedError(f"Unsupported method={self.method!r}.")
-
-        if SA is None:
-            SA = self.SA
 
         # Delta A is only defined for restricted open-shell references.
         if _asnumpy(self.mf.mo_coeff).ndim == 3:
@@ -1105,6 +1161,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         hdiag : ndarray
             与 Davidson 向量采用相同块顺序的 A 矩阵近似对角元。
         """
+        _validate_sa(self.SA)
         nc, no, nv = self.nc, self.no, self.nv
         si = no / 2.0
         if self.SA > 0 and _asnumpy(self.mf.mo_coeff).ndim != 3 and abs(2 * si - 1) < 1e-12:
@@ -1842,28 +1899,65 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
     def kernel(self, nstates=1, remove=None, frozen=None, foo=1.0, d_lda=0.3,
                fglobal=None, fit=True, save=False, save_file=None, init_space=None,
                hdiag_file=None):
-        self.foo = foo
-        self.re = (
-            _asnumpy(self.mf.mo_coeff).ndim != 3 and self.SA > 0
-            if remove is None else bool(remove)
-        )
-        nov = (self.nc + self.no) * (self.no + self.nv)
-        effective_dim = nov - 1 if self.re else nov
-        self.nstates = min(nstates, effective_dim)
-        if fglobal is None:
-            fglobal = self._default_fglobal(d_lda=d_lda, fit=fit)
-        self.fglobal = fglobal
+        """Solve for the lowest ``nstates`` spin-flip-down excited states.
 
-        if self.davidson:
-            if frozen is not None:
-                raise NotImplementedError("frozen orbital truncation is only implemented for dense XSF_TDA_down.")
-            self.davidson_process(
-                self.nstates, foo=foo, fglobal=fglobal,
-                init_space=init_space, hdiag_file=hdiag_file,
-            )
-        else:
-            self._prepare_dense_A(foo=foo, fglobal=fglobal, frozen=frozen)
-            self._diagonalize_dense(self.A, self.nstates)
+        Parameters
+        ----------
+        nstates : int, default=1
+            Number of excited roots to compute.
+        remove : bool, optional
+            Whether to project out the redundant :math:`S_-|\\Phi_0\\rangle`
+            component in the OO block. Defaults to ``True`` for restricted
+            references with ``SA > 0`` and ``False`` otherwise.
+        frozen : int, optional
+            Number of leading core orbitals to freeze in dense diagonalization
+            when ``remove=False`` (ignored whenever ``remove=True``; unsupported
+            when ``davidson=True``; passing ``0`` or a non-``int`` defaults to ``1``).
+        foo : float, default=1.0
+            Scaling factor for the OO block of :math:`\\Delta A`.
+        d_lda : float, default=0.3
+            LDA scaling parameter used when ``fglobal`` is inferred automatically.
+        fglobal : float, optional
+            Global scaling factor for :math:`\\Delta A`. Inferred automatically when ``None``.
+        fit : bool, default=True
+            Use fitted empirical scaling for ``fglobal`` when ``fglobal is None``.
+        save : bool, default=False
+            Whether to save results to a compressed ``.npz`` archive.
+        save_file : str or pathlib.Path, optional
+            Destination path when ``save=True``.
+        init_space : array_like, optional
+            Optional initial trial vectors for the iterative solver.
+        hdiag_file : str or pathlib.Path, optional
+            Optional path to cache/load the diagonal preconditioner.
+
+        Returns
+        -------
+        energies_ev : numpy.ndarray
+            Vertical excitation energies in eV of shape ``(nroots,)`` where
+            ``nroots = min(nstates, effective_dim)``.
+        vectors : ndarray
+            Normalized excitation eigenvectors of shape ``(effective_dim, nroots)``.
+        """
+        project = (not self.type_u and self.SA > 0) if remove is None else bool(remove)
+        dimension = self.nocc_a * self.nvir_b - int(project)
+        with self._solving(nstates, dimension) as nroots:
+            self.foo = foo
+            self.re = project
+            if fglobal is None:
+                fglobal = self._default_fglobal(d_lda=d_lda, fit=fit)
+            self.fglobal = fglobal
+            if self.davidson:
+                if frozen is not None:
+                    raise NotImplementedError("frozen orbital truncation is only implemented for dense XSF_TDA_down.")
+                self.davidson_process(
+                    nroots, foo=foo, fglobal=fglobal,
+                    init_space=init_space, hdiag_file=hdiag_file,
+                )
+            else:
+                self._prepare_dense_A(foo=foo, fglobal=fglobal, frozen=frozen)
+                if not self.A.shape[0]:
+                    raise ValueError("No excitation space remains after freezing orbitals")
+                self._diagonalize_dense(self.A, min(nroots, self.A.shape[0]))
         if save:
-            self.save_results(save_file, fglobal=self.fglobal, remove=self.re)
-        return _asnumpy(self.e[:self.nstates] * ha2eV), self.v[:, :self.nstates]
+            self.save_results(save_file)
+        return _asnumpy(self.e * ha2eV), self.v

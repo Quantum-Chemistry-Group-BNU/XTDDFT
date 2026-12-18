@@ -1,8 +1,11 @@
 #!/usr/bin/env python
+"""Numerical finite-difference excited-state gradient helpers."""
+
 import numpy as np
 from typing import List
 from pyscf import gto, dft, __config__
 
+from XTDDFT.XTDDFT.base import _check_solution, _positive_integer
 from XTDDFT.XTDDFT.xsf_tda_down import XSF_TDA_down
 from XTDDFT.XTDDFT.sf_tda_up import SF_TDA_up
 from XTDDFT.XTDDFT.xtda import XTDA
@@ -14,6 +17,7 @@ def excited_energy(atom, spec, state, mk, xc='b3lyp', method=1, cs=20, *,
                    use_gpu=False, with_df=False, auxbasis=None,
                    return_solver=False, davidson_verbose=True, mcol_grad_shift=0.0):
     """excited energy = mf.e_tot + td.e[state-1], unit of td.e is Hartree"""
+    state = _positive_integer(state, "state")
     kind = mk.lower()
     if kind not in ("usf_up", "usf_down", "usc", "xsf_up", "xsf_down", "xsc"):
         raise ValueError("method_kind must be 'usf_up', 'usf_down'," \
@@ -47,10 +51,9 @@ def excited_energy(atom, spec, state, mk, xc='b3lyp', method=1, cs=20, *,
         td = XTDA(mf, **solver_options)
     else:
         raise ValueError
-    # Request +2 extra roots, make davidson itersion more stable
-    td.kernel(nstates=max(state, 1) + 2)
-    if not np.all(asnumpy(td.converged)):
-        raise RuntimeError("Finite-difference response calculation did not converge")
+    # Extra roots stabilize Davidson. Only the requested root enters this energy.
+    td.kernel(nstates=state + 2)
+    _check_solution(td, state, single_root=True)
     energy = float(mf.e_tot + asnumpy(td.e)[state-1])
     return (energy, td) if return_solver else energy
 
@@ -58,7 +61,7 @@ def excited_energy(atom, spec, state, mk, xc='b3lyp', method=1, cs=20, *,
 def fd_gradient(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
                  basis='6-31g', h=1e-5, method=1, cs=20, *, davidson_verbose=True,
                  mcol_grad_shift=0.0):
-    """finite difference truncate to second order, (-3E0+4E+ - E++)/(2h), unit of h is Angstrom"""
+    """Second-order central finite-difference gradient ``(E(+h) - E(-h)) / (2h)`` with ``h`` in Angstrom."""
     assert isinstance(atoms, List) and (len(atoms[0]) == 2)
     print('***** The molecular coordinates of the finite difference input are in angstroms *****')
     print('finite difference gradient is an standalone program,' \
@@ -87,7 +90,7 @@ def fd_gradient(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
 def fd_gradient_forth(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
                        basis='6-31g', h=1e-5, method=1, cs=20, *, davidson_verbose=True,
                        mcol_grad_shift=0.0):
-    """finite difference truncate to second order, (-3E0+4E+ - E++)/(2h), unit of h is Angstrom"""
+    """Fourth-order central finite-difference gradient ``(E(-2h) - 8E(-h) + 8E(+h) - E(+2h)) / (12h)`` with ``h`` in Angstrom."""
     assert isinstance(atoms, List) and (len(atoms[0]) == 2)
     print('***** The molecular coordinates of the finite difference input are in angstroms *****')
     print('finite difference gradient is an standalone program,' \
@@ -125,7 +128,7 @@ def fd_gradient_forth(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
 
 def forward_difference(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
                         basis='6-31g', h=1e-5, method=1, cs=20, *, davidson_verbose=True):
-    """finite difference truncate to second order, (-3E0+4E+ - E++)/(2h), unit of h is Angstrom"""
+    """Second-order forward finite-difference gradient ``(-3E(0) + 4E(+h) - E(+2h)) / (2h)`` with ``h`` in Angstrom."""
     assert isinstance(atoms, List) and (len(atoms[0]) == 2)
     print('***** The molecular coordinates of the finite difference input are in angstroms *****')
     print('finite difference gradient is an standalone program,' \

@@ -38,7 +38,6 @@ def make_gpu_uks_from_chk(chk, xc, use_density_fit=True):
     if use_density_fit:
         uks_mf = uks_mf.density_fit()
     uks_mf.xc = xc
-    uks_mf.converged = True
 
     mf = uks_mf.to_gpu()
     mf.xc = xc
@@ -46,7 +45,8 @@ def make_gpu_uks_from_chk(chk, xc, use_density_fit=True):
     mf.mo_coeff = cp.asarray(scf_rec["mo_coeff"])
     mf.mo_occ = cp.asarray(scf_rec["mo_occ"])
     mf.e_tot = scf_rec.get("e_tot", None)
-    mf.converged = True
+    flag = scf_rec.get("converged")
+    mf.converged = isinstance(flag, (bool, np.bool_)) and bool(flag)
 
     if mf.mo_coeff.ndim != 3 or mf.mo_occ.ndim != 2:
         raise ValueError(
@@ -101,6 +101,8 @@ def main():
     cell, mf = make_gpu_uks_from_chk(chk, xc, use_density_fit=use_density_fit)
 
     load_becke_grids(mf, cell, grid_file, level=grid_level)
+    if not mf.converged:
+        mf.kernel(dm0=mf.make_rdm1())
 
     print("backend:", backend_info())
     print("CUDA device count:", cp.cuda.runtime.getDeviceCount())

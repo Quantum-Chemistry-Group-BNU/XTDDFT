@@ -22,7 +22,7 @@ import numpy as np
 from pyscf import gto, lib, scf
 from pyscf.lib import logger
 
-from ..base import _is_gpu_mf, _is_pbc_mf
+from ..base import _check_solution, _is_gpu_mf, _is_pbc_mf
 from ..grad import _reference_family
 from ..sf_tda_up import SF_TDA_up
 from ..xsf_tda_down import XSF_TDA_down
@@ -452,6 +452,8 @@ def _step_norms(step_vec, natm):
 
 @dataclass
 class MECIState:
+    """Snapshot of energies, gradients, and branching-plane diagnostics at one MECI step."""
+
     step: int
     coords_bohr: np.ndarray
     states: tuple
@@ -478,7 +480,54 @@ class MECIState:
 
 
 class MECI(lib.StreamObject):
-    """Single-ended Minimum Energy Conical Intersection (MECI) optimizer."""
+    """Single-ended Minimum Energy Conical Intersection (MECI) optimizer.
+
+    Uses a two-stage strategy: Levine-Coe-Martinez penalty optimization when
+    the energy gap exceeds ``switch_gap``, followed by composed-step gradient
+    projection in the branching plane using native analytic NACs (with
+    automatic BPU fallback when analytic NACs are unavailable).
+
+    Parameters
+    ----------
+    td : XTDA or SF_TDA_up or XSF_TDA_down
+        Completed molecular CPU response solver after calling ``td.kernel()``.
+    states : tuple of int, default=(1, 2)
+        Pair of distinct physical state labels ``(i, j)`` whose crossing seam
+        is optimized. Spin-flip solvers require excited roots ``>= 1``.
+    track_states : bool, default=True
+        Track target roots across steps using wavefunction overlap.
+    buffer_states : int, default=2
+        Extra roots solved above ``max(states)`` to prevent root-flipping loss.
+    max_steps : int, default=60
+        Maximum number of optimization iterations.
+    max_step : float, default=0.15
+        Trust-radius step cap in Bohr.
+    switch_gap : float, default=0.02
+        Energy gap threshold in Hartree for switching from penalty approach
+        to near-seam gradient projection.
+    conv_gap : float, default=1e-4
+        Convergence threshold on ``|E_high - E_low|`` in Hartree.
+    conv_grms : float, default=3e-4
+        Convergence threshold on seam-space RMS gradient (Hartree/Bohr).
+    conv_gmax : float, default=4.5e-4
+        Convergence threshold on seam-space maximum gradient (Hartree/Bohr).
+    conv_drms : float, default=2.5e-3
+        Convergence threshold on RMS step displacement (Bohr).
+    conv_dmax : float, default=4.0e-3
+        Convergence threshold on maximum atomic displacement (Bohr).
+    reuse_scf_guess : bool, default=True
+        Reuse the previous step's SCF density matrix for small steps.
+    scf_guess_max_step : float, default=0.25
+        Maximum step norm (Bohr) for reusing the prior SCF density guess.
+    nac_gap_tol : float, default=1e-9
+        Minimum gap (Hartree) below which near-seam updates switch to BPU.
+    approach_alpha : float, default=0.02
+        Smoothing parameter :math:`\\alpha` (Hartree) in the penalty objective.
+    approach_sigma : float, default=3.5
+        Penalty weight :math:`\\sigma` in the far-seam objective.
+    trajectory_file : str or pathlib.Path, optional
+        Optional XYZ file path to record optimization geometries.
+    """
 
     def __init__(
         self,
@@ -520,6 +569,7 @@ class MECI(lib.StreamObject):
         if np.iscomplexobj(_asnumpy(mf.mo_coeff)) or np.iscomplexobj(_asnumpy(td.v)):
             raise NotImplementedError("MECI currently requires real orbitals and amplitudes")
 
+        _check_solution(td, max(i, j))
         self.base = td
         self.mol = mf.mol
         self.verbose = self.mol.verbose
@@ -595,8 +645,7 @@ class MECI(lib.StreamObject):
 
         td, kernel_opts = _build_solver_copy(self.base, mf, self._needed_nstates(prev_pair))
         td.kernel(**kernel_opts)
-        if td.converged is not None and not np.all(_asnumpy(td.converged)):
-            raise RuntimeError("Excited-state solver did not converge during MECI step")
+        _check_solution(td, max(prev_pair))
         return td
 
     def _evaluate_geometry(
@@ -838,6 +887,7 @@ class MECI(lib.StreamObject):
         """Run single-ended MECI optimization and return the optimized ``mol``."""
         self.converged = False
         self.history = []
+        _check_solution(self.base, max(self.states))
         self._emit_route_diagnostics()
 
         coords = np.asarray(self.mol.atom_coords(unit="Bohr"), dtype=float).ravel()

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from pyscf import dft, gto
 
-from XTDDFT.XTDDFT.xtda import XTDA, _st2so
+from XTDDFT.XTDDFT.xtda import XTDA, _so2st_matrix, _st2so
 
 
 def test_ro_spin_contamination_matches_uks_orbital_formula():
@@ -46,8 +46,13 @@ def test_ro_spin_contamination_matches_uks_orbital_formula():
 
     # Disable the RO-only Delta A so both references solve the same response matrix.
     ro_as_u = XTDA(mf, davidson=False, so2st=True, use_delta_a=False)
-    uk = XTDA(mf.to_uks(), davidson=False)
-    for td in (ro_as_u, uk):
-        td.kernel(nstates=3)
-    np.testing.assert_allclose(ro_as_u.e, uk.e, atol=1e-9)
-    np.testing.assert_allclose(ro_as_u.deltaS2(), uk.deltaS2(), atol=1e-9)
+    ro_as_u.kernel(nstates=3)
+    # Conversion preserves the RO orbitals but does not solve the UKS SCF equations.
+    # Compare the two matrix representations at fixed orbitals.
+    a_u = u.get_Amat()
+    transform = _so2st_matrix(st.nc, st.no, st.nv)
+    np.testing.assert_allclose(ro_as_u.A, transform @ a_u @ transform.T, atol=1e-9)
+    energies, vectors = np.linalg.eigh(a_u)
+    u.v = vectors[:, :u.nstates]
+    np.testing.assert_allclose(ro_as_u.e, energies[:u.nstates], atol=1e-9)
+    np.testing.assert_allclose(ro_as_u.deltaS2(), u.deltaS2(), atol=1e-9)

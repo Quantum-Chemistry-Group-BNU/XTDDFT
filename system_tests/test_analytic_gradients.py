@@ -483,7 +483,7 @@ def test_cpu_df_aux_response_matches_auxiliary_center_finite_difference(spin_con
         value -= 0.5*(k(pa, pa)+k(pb, pb)) + scale*(k(pa, qa)+k(pb, qb))
         value -= k(xa, xa.T)
         if spin_conserving:
-            value += 2*j(xa+xb, xa+xb) - k(xb, xb.T)
+            value += j(xa+xb, xa+xb) - k(xb, xb.T)
         return value
 
     step = 1e-4  # Bohr, fixed AO centers and fixed AO densities.
@@ -660,3 +660,144 @@ def test_alda0_small_spin_limit_matches_finite_difference(xc, xctype):
     k_bm = alda0_kernel_values(ni, xc, pack(rho_alpha[1:], rho_beta[1:] - step), xctype)[0]
     np.testing.assert_allclose(df_alpha[1:], (k_ap - k_am) / (2 * step), rtol=1e-6, atol=1e-7)
     np.testing.assert_allclose(df_beta[1:], (k_bp - k_bm) / (2 * step), rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("reference", [dft.ROKS, dft.UKS])
+def test_df_spin_conserving_gradient_translation_and_total_energy(reference):
+    # No grid or XC response in the HF limit. The total force must vanish.
+    mol = gto.M(atom=ATOM, spin=2, basis="sto-3g", verbose=0)
+
+    def solve(m):
+        mf = reference(m, xc="HF").density_fit(auxbasis="weigend")
+        mf.run(conv_tol=1e-13, conv_tol_grad=1e-10)
+        assert mf.converged
+        td = XTDA(mf, davidson=False)
+        td.kernel(nstates=3)
+        return td
+
+    td = solve(mol)
+    gradients = np.array([td.nuc_grad_method(state=i).kernel() for i in (1, 2, 3)])
+    np.testing.assert_allclose(gradients.sum(axis=1), 0, atol=1e-8, rtol=0)
+    coords = mol.atom_coords()
+    step = 1e-4
+    for i, j in np.ndindex(coords.shape):
+        delta = np.zeros_like(coords)
+        delta[i, j] = step
+        plus, minus = [solve(mol.set_geom_(coords + d, unit="Bohr", inplace=False))
+                       for d in (delta, -delta)]
+        fd = (plus.mf.e_tot - minus.mf.e_tot + plus.e - minus.e) / (2 * step)
+        np.testing.assert_allclose(gradients[:, i, j], fd, atol=1e-7, rtol=0)
+
+
+@pytest.mark.parametrize("reference", [dft.ROKS, dft.UKS])
+@pytest.mark.parametrize("solver", [SF_TDA_up, XSF_TDA_down])
+def test_dense_alda0_mgga_matches_davidson(reference, solver):
+    mol = gto.M(atom=ATOM, spin=2, basis="sto-3g", verbose=0)
+    mf = reference(mol, xc="tpss")
+    mf.grids.level = 1
+    mf.kernel()
+    assert mf.converged
+    opts = {"SA": 0} if solver is XSF_TDA_down else {}
+    dense = solver(mf, method=0, davidson=False, **opts)
+    dense.kernel(nstates=3)
+    col = solver(mf, method=2, davidson=False, **opts)
+    col.kernel()
+    assert np.max(abs(dense.A - col.A)) > 1e-3
+    iterative = solver(mf, method=0, davidson=True, davidson_verbose=False, **opts)
+    iterative.kernel(nstates=3)
+    vind, _ = iterative.gen_tda_operation_sf()
+    np.testing.assert_allclose(dense.A, vind(np.eye(len(dense.A))).T, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(dense.e, iterative.e, atol=1e-7, rtol=0)
+
+
+@pytest.mark.parametrize("solver", [SF_TDA_up, XSF_TDA_down])
+def test_dense_alda0_mgga_gradient_matches_fixed_grid_difference(solver):
+    mol = gto.M(atom=ATOM, spin=2, basis="sto-3g", verbose=0)
+    opts = {"SA": 0} if solver is XSF_TDA_down else {}
+
+    def solve(m, ref=None):
+        mf = dft.ROKS(m, xc="tpss")
+        mf.grids.level = 1
+        if ref is not None:
+            mf.grids.coords, mf.grids.weights = ref.grids.coords, ref.grids.weights
+            mf.small_rho_cutoff = 0
+        mf.run(conv_tol=1e-13, conv_tol_grad=1e-10)
+        assert mf.converged
+        td = solver(mf, method=0, davidson=False, **opts)
+        td.kernel()
+        return td
+
+    td = solve(mol)
+    step = 1e-4
+    delta = np.zeros_like(mol.atom_coords())
+    delta[1, 1] = step
+    plus, minus = [solve(mol.set_geom_(mol.atom_coords() + d, unit="Bohr", inplace=False), td.mf)
+                   for d in (delta, -delta)]
+    fd = (plus.mf.e_tot - minus.mf.e_tot + plus.e[0] - minus.e[0]) / (2 * step)
+    assert td.nuc_grad_method().kernel()[1, 1] == pytest.approx(fd, abs=1e-6)
+
+
+@pytest.mark.parametrize("omega", [None, 0.11, 0.20])
+@pytest.mark.parametrize("solver", [XSF_TDA_down, SF_TDA_up])
+def test_dense_alda0_hse06_matches_reference_omega(solver, omega):
+    mol = gto.M(atom=ATOM, spin=2, basis="sto-3g", verbose=0)
+    mf = dft.ROKS(mol, xc="hse06")
+    if solver is SF_TDA_up:
+        # Molecular SF-up supports range-separated exchange through DF.
+        mf = mf.density_fit(auxbasis="weigend")
+    if omega is not None:
+        mf.omega = omega
+    mf.grids.level = 1
+    mf.run(conv_tol=1e-12)
+    assert mf.converged
+    opts = {"SA": 0} if solver is XSF_TDA_down else {}
+    dense = solver(mf, method=0, davidson=False, **opts)
+    dense.kernel(nstates=3)
+    iterative = solver(mf, method=0, davidson=True, davidson_verbose=False, **opts)
+    iterative.kernel(nstates=3)
+    vind, _ = iterative.gen_tda_operation_sf()
+    eye = np.eye(len(dense.A))
+    delta = dense.A - vind(eye).T
+    if solver is SF_TDA_up:
+        # Remove the DF difference between short-range K and full K minus long-range K.
+        col = solver(mf, method=2, davidson=False)
+        col.kernel()
+        col_vind, _ = col.gen_tda_operation_sf()
+        delta -= col.A - col_vind(eye).T
+    np.testing.assert_allclose(delta, 0, atol=1e-9, rtol=0)
+    np.testing.assert_allclose(dense.e, iterative.e, atol=1e-7, rtol=0)
+
+
+@pytest.mark.parametrize("xc,df,foo,fglobal", [
+    ("HF", False, 0.4, 0.68),
+    ("HF", True, 0.4, 0.68),
+    ("pbe0", False, 1.0, None),
+])
+def test_unprojected_xsf_gradient_oo_trace(xc, df, foo, fglobal):
+    mol = gto.M(atom=ATOM, spin=2, basis="sto-3g", verbose=0)
+
+    def solve(m, ref=None):
+        mf = dft.ROKS(m, xc=xc)
+        if df:
+            mf = mf.density_fit(auxbasis="weigend")
+        mf.grids.level = 1
+        if ref is not None and xc != "HF":
+            # Hold quadrature points and weights fixed during differentiation.
+            mf.grids.coords, mf.grids.weights = ref.grids.coords, ref.grids.weights
+            mf.small_rho_cutoff = 0
+        mf.run(conv_tol=1e-13, conv_tol_grad=1e-10)
+        assert mf.converged
+        td = XSF_TDA_down(mf, method=2 if xc == "HF" else 0, SA=3, davidson=False)
+        td.kernel(nstates=3, remove=False, foo=foo, fglobal=fglobal)
+        return td
+
+    td = solve(mol)
+    assert abs(np.trace(td._state_analysis_blocks(0)[3])) > 0.1
+    gradients = [td.nuc_grad_method(state=i).kernel()[1, 1] for i in (1, 3)]
+    for step in (2e-4, 5e-5):
+        delta = np.zeros_like(mol.atom_coords())
+        delta[1, 1] = step
+        plus, minus = [solve(mol.set_geom_(mol.atom_coords() + d, unit="Bohr", inplace=False), td.mf)
+                       for d in (delta, -delta)]
+        fd = (plus.mf.e_tot - minus.mf.e_tot + plus.e - minus.e) / (2 * step)
+        np.testing.assert_allclose(gradients, fd[[0, 2]], atol=1e-6, rtol=0)

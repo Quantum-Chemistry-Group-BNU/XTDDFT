@@ -113,7 +113,8 @@ def test_unit_helpers():
     orig_builder = meci_mod._build_solver_copy
     try:
         class DummyTD:
-            converged = True
+            mf = SimpleNamespace(converged=True, e_tot=-1.)
+            converged = np.ones(2, dtype=bool)
             e = np.array([0.1, 0.2])
             v = np.eye(2)
 

@@ -1,3 +1,5 @@
+"""Central finite-difference non-adiabatic coupling (NAC) driver and orbital alignment utilities."""
+
 import copy
 from pathlib import Path
 
@@ -5,7 +7,7 @@ import numpy as np
 from pyscf import dft, gto, lib
 from pyscf.lib import logger
 
-from ..base import _is_gpu_mf, _is_pbc_mf
+from ..base import _check_solution, _is_gpu_mf, _is_pbc_mf
 from ..grad import _reference_family
 from ..sf_tda_up import SF_TDA_up
 from ..xsf_tda_down import XSF_TDA_down
@@ -142,17 +144,6 @@ def displaced_mol(mol, atom, axis, step):
     moved = mol.copy()
     moved.set_geom_(coordinates, unit="Angstrom")
     return moved
-
-
-def _check_solution(td, nstates):
-    if not td.mf.converged:
-        raise RuntimeError("Reference SCF did not converge")
-    if td.e is None or td.v is None:
-        raise RuntimeError("Run td.kernel() before calculating NACs")
-    if td.v.shape[1] < nstates or len(td.e) < nstates:
-        raise ValueError(f"NAC requires at least {nstates} excited-state roots")
-    if td.converged is not None and not np.all(_asnumpy(td.converged)):
-        raise RuntimeError("The excited-state solver did not converge")
 
 
 class NAC(lib.StreamObject):

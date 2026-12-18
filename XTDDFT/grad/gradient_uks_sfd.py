@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+"""Analytic excited-state nuclear gradients for molecular UKS SF-TDA-down."""
+
 from pyscf import __config__
 from pyscf.lib import logger
 from pyscf.dft import numint2c
@@ -12,6 +14,7 @@ from ...utils.hxc_part import (
 )
 
 from ...utils.backend import asnumpy
+from . import _validate_gradient_solution
 from ._backend import (
     array_module, is_gpu_mf, nuclear_gradient, ucphf_module,
     cpu_df_get_jk, cpu_df_td_aux, validate_gradient_backend, df_jk_energies_per_atom,
@@ -47,8 +50,8 @@ def jk_energies_per_atom(
             If True, aggregate all sets of derivatives into a single result.
 
     Returns:
-        An array of shape (*, Natm, 3) if sum_results is False; otherwise,
-        an array of shape (Natm, 3).
+        An array of shape ``(*, Natm, 3)`` if ``sum_results`` is ``False``; otherwise,
+        an array of shape ``(Natm, 3)``.
     """
     if getattr(mf, "with_df", None) is not None:
         validate_gradient_backend(mf)
@@ -347,7 +350,7 @@ def grad_elec(td, atmlst=None, max_memory=2000, verbose=logger.INFO):
 
     mol = td.mol
     mf = td.base._scf
-    validate_gradient_backend(mf)
+    _validate_gradient_solution(td.base, td.state)
     xp = array_module(mf)
     gpu = is_gpu_mf(mf)
     if gpu:

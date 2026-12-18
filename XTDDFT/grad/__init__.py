@@ -1,4 +1,4 @@
-from numbers import Integral
+"""Analytic nuclear gradient drivers for XTDDFT excited states."""
 
 
 def _reference_family(mf):
@@ -14,28 +14,47 @@ def _reference_family(mf):
     )
 
 
-def nuc_grad_method(td, state=1):
+def _validate_gradient_solution(td, state):
     from ._backend import validate_gradient_backend
+    from ..base import _check_solution, _positive_integer
+    from ..xsf_tda_down import XSF_TDA_down
+
+    state = _positive_integer(state, "state")
+    validate_gradient_backend(td.mf)
+    _check_solution(td, state, single_root=True)
+    if isinstance(td, XSF_TDA_down) and not td.type_u and td.SA not in (0, 3):
+        raise NotImplementedError(f"Restricted XSF-TDA gradients do not support SA={td.SA}")
+
+
+def nuc_grad_method(td, state=1):
+    """Dispatch the analytic excited-state nuclear gradient driver for ``td``.
+
+    Supports molecular ROKS and UKS references (conventional or RI-JK density
+    fitting, ``only_dfj=False``) for ``XTDA`` (``method=0``), ``SF_TDA_up``
+    (``method`` in ``{0, 1, 2}``), and ``XSF_TDA_down`` (``method`` in
+    ``{0, 1, 2}``). For restricted ``XSF_TDA_down``, analytic gradients
+    support ``SA=0`` and ``SA=3`` only (``SA=1`` and ``SA=2`` are not
+    implemented).
+
+    Parameters
+    ----------
+    td : XTDA or SF_TDA_up or XSF_TDA_down
+        Completed response solver after calling ``td.kernel()``.
+    state : int, default=1
+        One-based excited-state index.
+
+    Returns
+    -------
+    Gradients
+        Method- and reference-specific analytic gradient object. Call
+        ``.kernel()`` to compute the ``(natm, 3)`` gradient in Hartree/Bohr.
+    """
     from ..sf_tda_up import SF_TDA_up
     from ..xsf_tda_down import XSF_TDA_down
     from ..xtda import XTDA
 
-    if isinstance(state, bool) or not isinstance(state, Integral) or state < 1:
-        raise ValueError("state must be a one-based positive integer")
-
+    _validate_gradient_solution(td, state)
     state = int(state)
-
-    validate_gradient_backend(td.mf)
-
-    if getattr(td, "e", None) is None or getattr(td, "v", None) is None:
-        raise RuntimeError(
-            "Run td.kernel() before calculating gradients"
-        )
-
-    if state > td.v.shape[1]:
-        raise ValueError(
-            f"state={state} requested, but only {td.v.shape[1]} states are available"
-        )
 
     supported = (
         isinstance(td, XTDA) and td.method == 0

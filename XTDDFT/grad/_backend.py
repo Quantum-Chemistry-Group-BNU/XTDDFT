@@ -1,3 +1,5 @@
+"""Backend dispatch and shared integral-derivative utilities for excited-state gradients."""
+
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -143,7 +145,8 @@ def cpu_df_td_aux(vj, vk, response_scale):
         aux -= response_scale * (ka[ground, response] + ka[response, ground]).sum(axis=0)
     if nblock == 4:
         x, xt = ground + 2, ground + 3
-        aux += 4 * ja[np.ix_(x, x)].sum(axis=(0, 1))
+        # X = Xa + Xb enters J(X, X) once. Each .aux term differentiates one side.
+        aux += 2 * ja[np.ix_(x, x)].sum(axis=(0, 1))
         if vk is not None:
             aux -= (ka[x, xt] + ka[xt, x]).sum(axis=0)
     return aux

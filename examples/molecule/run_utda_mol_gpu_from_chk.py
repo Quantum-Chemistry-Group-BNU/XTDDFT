@@ -53,7 +53,8 @@ def make_gpu_uks_from_chk(chk, xc, use_density_fit=True, auxbasis=None):
     mf.mo_coeff = cp.asarray(scf_rec["mo_coeff"])
     mf.mo_occ = cp.asarray(scf_rec["mo_occ"])
     mf.e_tot = scf_rec.get("e_tot", None)
-    mf.converged = True
+    flag = scf_rec.get("converged")
+    mf.converged = isinstance(flag, (bool, np.bool_)) and bool(flag)
     if mf.mo_coeff.ndim != 3 or mf.mo_occ.ndim != 2:
         raise ValueError("UTDA example expects a UKS checkpoint; use UKS.chk.")
     return mf
@@ -88,6 +89,8 @@ def main():
 
     mf = make_gpu_uks_from_chk(chk_path, xc, use_density_fit, auxbasis)
     mf.grids.level = grid_level
+    if not mf.converged:
+        mf.kernel(dm0=mf.make_rdm1())
 
     print("backend:", backend_info())
     print("CUDA device count:", cp.cuda.runtime.getDeviceCount())

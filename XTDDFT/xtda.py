@@ -1,3 +1,5 @@
+"""Spin-conserving open-shell TDA (XTDA / UTDA) response solver."""
+
 import warnings
 
 import numpy as np
@@ -30,7 +32,7 @@ except ModuleNotFoundError:
 
 def _order_pyscf2my(nc, no, nv):
     """Convert alpha|beta TDA order to CVa|OVa|COb|CVb order."""
-    order = np.indices(((nc + no) * nv + nc * (no + nv),)).squeeze()
+    order = np.arange((nc + no) * nv + nc * (no + nv))
     for oi in range(nc):
         for noi in range(no):
             order = np.insert(
@@ -77,12 +79,44 @@ def _st2so_matrix(nc, no, nv):
 
 
 class XTDA(XTDDFT_base):
-    """Spin-conserving open-shell TDA.
+    """Spin-conserving open-shell TDA solver (:math:`S_f = S_i`).
 
-    Davidson still uses PySCF alpha|beta working vectors internally.  For
-    restricted open-shell references, stored eigenvectors and post-processing
-    use the spin-tensor order CV(0)|CO(0)|OV(0)|CV(1).  Unrestricted references
-    keep the spin-orbital order CVa|OVa|COb|CVb.
+    For restricted open-shell references (ROKS/ROHF), stored eigenvectors and
+    post-processing use the spin-tensor order ``CV(0)|CO(0)|OV(0)|CV(1)``
+    with optional spin-adaptation correction :math:`\\Delta A`
+    (``use_delta_a=True``). Unrestricted references (UKS/UHF) keep the
+    spin-orbital order ``CVa|OVa|COb|CVb`` (UTDA).
+
+    Parameters
+    ----------
+    mf : pyscf.scf.hf.SCF
+        Converged molecular or Gamma-point PBC ROKS/ROHF or UKS/UHF object.
+    method : int, default=0
+        Response kernel selector. Only ``method=0`` is implemented for XTDA.
+    davidson : bool, default=True
+        Use iterative eigensolver (``True``) or dense matrix diagonalization.
+    davidson_backend : {'cpu', 'gpu', 'auto'}, default='cpu'
+        Execution backend for the iterative eigensolver.
+    davidson_method : {'davidson', 'krylov'}, default='davidson'
+        Iterative solver implementation (PySCF Davidson or ``pyscf-forge`` Krylov).
+    so2st : bool, default=True
+        Build the dense response matrix in the spin-tensor basis for restricted
+        references (public restricted eigenvectors are always returned in
+        spin-tensor order).
+    dense_batch_size : int, default=64
+        Batch size for dense response matrix construction.
+    jk_batch_size : int, optional
+        Optional batch size for J/K contractions during matrix-vector products.
+    jk_block_split : bool, default=False
+        Split J/K contractions across excitation blocks to reduce peak memory.
+    use_delta_a : bool, default=True
+        Include the spin-adaptation :math:`\\Delta A` correction for ROKS/ROHF.
+    df_cache : DFCderiCacheConfig or dict or str, optional
+        Optional CDERI cache configuration for density-fitted PBC calculations.
+    davidson_matvec_batch_size : int, optional
+        Maximum number of trial vectors contracted simultaneously per matvec.
+    davidson_verbose : bool, default=True
+        Print iterative solver diagnostics.
     """
 
     def __init__(self, mf, method=0, davidson=True, davidson_backend="cpu",
@@ -112,9 +146,7 @@ class XTDA(XTDDFT_base):
         self.jk_block_split = jk_block_split
         self.use_delta_a = bool(use_delta_a)
         self.order = _order_pyscf2my(self.nc, self.no, self.nv)
-        self._raw_v = None
         self.type_u = _asnumpy(self.mf.mo_coeff).ndim == 3
-        self.dS2 = None
 
     def _result_method_label(self):
         return "spin_conserving"
@@ -213,6 +245,7 @@ class XTDA(XTDDFT_base):
             enabled
             and _asnumpy(mf.mo_coeff).ndim != 3
             and ctx.no > 0
+            and ctx.nv > 0
             and _system(mf).spin != 0
         )
 
@@ -1079,6 +1112,13 @@ class XTDA(XTDDFT_base):
         return np.einsum("xd,ds->sx", dip_ordered, vectors[:, :nstates], optimize=True)
 
     def osc_str(self):
+        """Compute ground-to-excited oscillator strengths in atomic units.
+
+        Returns
+        -------
+        numpy.ndarray
+            Dimensionless oscillator strengths of shape ``(nstates,)``.
+        """
         trans_dip = self.transition_dipoles_ground()
         energies = _asnumpy(self.e)[:trans_dip.shape[0]]
         return (2.0 / 3.0) * energies * np.einsum("sx,sx->s", trans_dip, trans_dip)
@@ -1236,15 +1276,35 @@ class XTDA(XTDDFT_base):
     analyze_TDM = calculate_TDM
 
     def kernel(self, nstates=1, save=False, save_file=None, init_space=None):
-        self.nstates = nstates
-        if self.davidson:
-            self.davidson_process(nstates, init_space=init_space)
-        else:
-            self.get_Amat()
-            self._diagonalize_dense(self.A, nstates)
+        """Solve for the lowest ``nstates`` spin-conserving excited states.
+
+        Parameters
+        ----------
+        nstates : int, default=1
+            Number of excited roots to compute.
+        save : bool, default=False
+            Whether to save results to a compressed ``.npz`` archive.
+        save_file : str or pathlib.Path, optional
+            Destination path when ``save=True``.
+        init_space : array_like, optional
+            Optional initial trial vectors for the iterative solver.
+
+        Returns
+        -------
+        energies_ev : numpy.ndarray
+            Vertical excitation energies in eV of shape ``(nroots,)`` where
+            ``nroots = min(nstates, dim)``.
+        vectors : ndarray
+            Normalized excitation eigenvectors of shape ``(dim, nroots)``.
+        """
+        with self._solving(nstates, self.order.size) as nroots:
+            if self.davidson:
+                self.davidson_process(nroots, init_space=init_space)
+            else:
+                self._diagonalize_dense(self.get_Amat(), nroots)
         if save:
             self.save_results(save_file)
-        return _asnumpy(self.e[:nstates] * ha2eV), self.v[:, :nstates]
+        return _asnumpy(self.e * ha2eV), self.v
 
     def analyse(
         self,
@@ -1257,6 +1317,33 @@ class XTDA(XTDDFT_base):
         projection_backend="auto",
         symmetry_kwargs=None,
     ):
+        """Print excitation energies, dominant amplitudes, :math:`\\Delta\\langle S^2\\rangle`, and optional symmetry labels.
+
+        Parameters
+        ----------
+        threshold : float, default=0.1
+            Minimum absolute amplitude printed per excitation component.
+        compute_s2 : bool, default=True
+            Whether to evaluate and print :math:`\\Delta\\langle S^2\\rangle`.
+        analyze_symmetry : bool, default=False
+            Whether to assign irreducible representation labels.
+        point_group : str, optional
+            Explicit point-group override for symmetry analysis.
+        symmetry_tol : float, default=1.0e-3
+            Geometry symmetry detection tolerance.
+        energy_tol : float, default=1.0e-5
+            Degeneracy grouping tolerance in Hartree.
+        projection_backend : {'auto', 'ao_permutation', 'spglib_ao_permutation'}, default='auto'
+            Backend used for AO/MO symmetry projection.
+        symmetry_kwargs : dict, optional
+            Extra keyword arguments forwarded to
+            :func:`XTDDFT.utils.symmetry.analyze_state_symmetry_labels`.
+
+        Returns
+        -------
+        numpy.ndarray or None
+            Array of :math:`\\Delta\\langle S^2\\rangle` values when ``compute_s2=True``.
+        """
         energies = _asnumpy(self.e) * ha2eV
         block0, block1, block2, block3 = self._split_analysis_vectors()
         self.dS2 = _asnumpy(self.deltaS2()) if compute_s2 else None
