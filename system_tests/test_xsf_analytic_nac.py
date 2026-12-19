@@ -19,6 +19,124 @@ def mol():
     )
 
 
+def test_b88_shift_small_gradient_hessian():
+    from XTDDFT.utils.hxc_part import _b88_delta
+
+    eta = 5e-9
+    rho = np.zeros((2, 4, 2))
+    rho[:, 0] = [[1.1e-9, 5.2e-10], [8e-10, 2.1e-10]]
+    rho[:, 1, 1] = [0.7 * eta, -0.5 * eta]
+    v, f = _b88_delta(rho, eta, 2)
+    np.testing.assert_array_equal(v[..., 0], 0)
+    # Density, parallel and perpendicular changes. At g=0 use p^(4/3) as the scale.
+    for component in (0, 1, 2):
+        step = np.zeros_like(rho)
+        step[:, component] = rho[:, 0] if component == 0 else np.maximum(
+            abs(rho[:, 1]), rho[:, 0] ** (4 / 3))
+        step *= 1e-5
+        diff = _b88_delta(rho + step, eta, 1)[0] - _b88_delta(rho - step, eta, 1)[0]
+        np.testing.assert_allclose(diff / 2, np.einsum("axbyg,byg->axg", f, step),
+                                   atol=2e-15, rtol=2e-7)
+
+
+def test_fock_grad_shift_default_and_davidson(mol):
+    mf = dft.ROKS(mol, xc="BLYP")
+    mf.grids.level = 0
+    mf.run(conv_tol=1e-12)
+    ref = XSF_TDA_down(mf, method=0, davidson=False)
+    ref.kernel(nstates=3)
+    assert ref.fock_grad_shift == ref.mcol_grad_shift == 0
+    for eta in (0.0, 5e-10, 5e-9):
+        td = XSF_TDA_down(mf, method=0, davidson=False, fock_grad_shift=eta)
+        td.kernel(nstates=3)
+        if eta == 0:
+            np.testing.assert_array_equal(td.A, ref.A)
+        else:
+            assert np.max(abs(td.e - ref.e)) > 1e-9
+        # Rebuilding the Davidson operator must not accumulate the Fock shift.
+        for _ in range(2):
+            vind, diag = td.gen_tda_operation_sf(fglobal=td.fglobal)
+            np.testing.assert_allclose(vind(np.eye(diag.size)), td.A.T, atol=1e-11, rtol=0)
+    for bad in (-1, np.nan, np.inf, True, "1"):
+        with pytest.raises(ValueError, match="fock_grad_shift"):
+            XSF_TDA_down(mf, method=0, fock_grad_shift=bad)
+    with pytest.raises(ValueError, match="fock_grad_shift"):
+        XSF_TDA_down(mf, method=2, fock_grad_shift=5e-9)
+
+
+def test_mcol_and_fock_shifts_are_independent(mol):
+    pytest.importorskip("mcfun")
+    mf = dft.ROKS(mol, xc="BLYP")
+    mf.grids.level = 0
+    mf.run(conv_tol=1e-12)
+
+    def matrix(method, **shifts):
+        td = XSF_TDA_down(mf, method=method, SA=3, collinear_samples=4,
+                          davidson=False, **shifts)
+        td.kernel(nstates=3)
+        vind, diag = td.gen_tda_operation_sf(fglobal=td.fglobal)
+        np.testing.assert_allclose(vind(np.eye(diag.size)), td.A.T, atol=1e-11, rtol=0)
+        return td.A
+
+    fock, mcol = 5e-9, 5e-10
+    base = matrix(1)
+    np.testing.assert_array_equal(base, matrix(1, fock_grad_shift=0, mcol_grad_shift=0))
+    kernel_only = matrix(1, mcol_grad_shift=mcol)
+    fock_only = matrix(1, fock_grad_shift=fock)
+    both = matrix(1, fock_grad_shift=fock, mcol_grad_shift=mcol)
+    alda0_fock = matrix(0, fock_grad_shift=fock)
+    np.testing.assert_array_equal(alda0_fock, matrix(0, fock_grad_shift=fock, mcol_grad_shift=mcol))
+    delta = alda0_fock - matrix(0)
+    assert np.max(abs(delta)) > 1e-9
+    assert np.max(abs(kernel_only - base)) > 1e-9
+    np.testing.assert_allclose(fock_only - base, delta, atol=1e-11, rtol=0)
+    np.testing.assert_allclose(both - kernel_only, delta, atol=1e-11, rtol=0)
+
+
+@pytest.mark.parametrize("method, sa, eta, mcol", [
+    (0, 3, 5e-9, 0), (0, 3, 1e-3, 0), (0, 0, 1e-3, 0),
+    (1, 3, 1e-3, 0), (1, 3, 1e-3, 2e-4),
+])
+def test_fock_grad_shift_fixed_grid_derivatives(mol, method, sa, eta, mcol):
+    if method == 1:
+        pytest.importorskip("mcfun")
+    from XTDDFT.XTDDFT.nac.MECI import _build_solver_copy
+    from XTDDFT.XTDDFT.nac.nac import align_amplitudes, align_mos, mo_overlap
+
+    # Amplify the shift on this compact basis so missing derivative terms stand out.
+    mf = dft.ROKS(mol, xc="BLYP")
+    mf.grids.level = 0
+    mf.small_rho_cutoff = 0
+    mf.run(conv_tol=1e-13, conv_tol_grad=1e-10)
+    td = XSF_TDA_down(mf, method=method, SA=sa, davidson=False, collinear_samples=4,
+                      fock_grad_shift=eta, mcol_grad_shift=mcol)
+    td.kernel(nstates=4)
+    gamma = td.transition_density_matrix(state_f=1, state_i=2)
+
+    def displaced(h):
+        xyz = mol.atom_coords()
+        xyz[2, 2] += h
+        moved = dft.ROKS(mol.set_geom_(xyz, unit="Bohr", inplace=False), xc=mf.xc)
+        moved.small_rho_cutoff = 0
+        moved.grids.coords, moved.grids.weights = mf.grids.coords, mf.grids.weights
+        moved.run(dm0=mf.make_rdm1(), conv_tol=1e-14, conv_tol_grad=1e-11)
+        assert moved.converged
+        moved = align_mos(mf, moved)
+        other, options = _build_solver_copy(td, moved, td.nstates)
+        assert other.fock_grad_shift == eta
+        assert other.mcol_grad_shift == mcol
+        other.kernel(**options)
+        v = align_amplitudes(td.v, other.v)
+        overlap = np.sum(gamma * mo_overlap(mf, moved)) + td.v[:, 0] @ v[:, 1]
+        return np.array([moved.e_tot + other.e[1], overlap])
+
+    h = 1e-4
+    fd = (displaced(h) - displaced(-h)) / (2 * h)
+    gradient = td.nuc_grad_method(state=2).kernel()[2, 2]
+    nac = AnalyticNAC(td, (1, 2)).kernel()[1, 2][2, 2]
+    np.testing.assert_allclose([gradient, nac], fd, atol=2e-7, rtol=0)
+
+
 def test_mcol_uses_unshifted_density_and_gradients(mol, monkeypatch):
     mcfun = pytest.importorskip("mcfun")
     mf = dft.ROKS(mol, xc="pbe")

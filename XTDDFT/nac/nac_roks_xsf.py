@@ -9,6 +9,7 @@ from pyscf import lib, scf
 from ..base import _get_hf_mo_fock, _get_jk, _get_mo_fock, _is_gpu_mf, mf_info
 from ..grad._backend import validate_gradient_backend
 from ..xsf_tda_down import XSF_TDA_down
+from ...utils.hxc_part import b88_excitation_fock
 from ...utils.nac_tools import (
     _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
     _contract_xc_derivative, _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
@@ -231,7 +232,11 @@ class AnalyticNAC(lib.StreamObject):
             # 式 (38) 求 𝓜_A 的基础部分对 MO 列 p 的偏导并投影到列 q。
             # 基础 Fock 取式 (26a)，横向 XC 的参考密度项取式 (30b) 第二行。
             # 第一行求 (T^σ F^σ)_pq + n_p^σ [C^T (𝒢^σ[T_AO] + 𝒥_⊥^σ) C]_pq。
-            matrix_q = t @ fock + occ[:, :, None] * (
+            # Δf[T] 与横向核的密度导数共用收缩，Z 方程左端仍用原参考态。
+            exc_fock, delta_v1, delta_ft = b88_excitation_fock(td, fock, t_ao)
+            if delta_ft is not None:
+                kxc = kxc + delta_ft
+            matrix_q = t @ exc_fock + occ[:, :, None] * (
                 coeff.T @ (response(t_ao) + kxc[:, 0]) @ coeff
             )
             # 乘 2 合并对称权重下参考密度与 Fock 变换各自的两侧导数。
@@ -288,6 +293,8 @@ class AnalyticNAC(lib.StreamObject):
                 hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
                 relaxed, vxc, density_xc,
             )
+            if delta_v1 is not None:
+                de += _contract_xc_derivative(delta_v1, t_ao, rows_by_atom) / gap
             # 式 (57) 收缩式 (55) 的前两项，核位移微分 ρ_L 配 fr，微分 ρ_R 配 fl。
             # d_⊥,LR = (2 / Δ_IJ) Σ_{μ∈A,ν} [sym(D_R)[μ,ν] fl[k,μ,ν] + sym(D_L)[μ,ν] fr[k,μ,ν]]。
             left_sym, right_sym = _sym(left_ao)[None], _sym(right_ao)[None]

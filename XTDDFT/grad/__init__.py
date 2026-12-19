@@ -4,7 +4,7 @@
 def _reference_family(mf):
     names = {cls.__name__.upper() for cls in type(mf).__mro__}
 
-    if "ROKS" in names:
+    if "ROKS" in names or "SYMADAPTEDROKS" in names:
         return "roks"
     if "UKS" in names:
         return "uks"

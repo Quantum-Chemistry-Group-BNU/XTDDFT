@@ -13,7 +13,7 @@ from pyscf.grad import tdrks as tdrks_grad
 from pyscf.grad import tduks as tduks_grad
 # from pyscf.sftda.numint2c_sftd import mcfun_eval_xc_adapter_sf
 from ...utils.hxc_part import (
-    alda0_weighted_potentials, cpu_tda_gga_eval_mat, mcfun_eval_xc_adapter_sf,
+    b88_excitation_fock, alda0_weighted_potentials, cpu_tda_gga_eval_mat, mcfun_eval_xc_adapter_sf,
     normalize_mcol_grad_shift,
 )
 
@@ -514,6 +514,11 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
     # and their derivative respect to coordinate
     f1vo, f1oo, vxc1, k1ao = _contract_xc_kernel(
         td, mf.xc, dmt, (dmzooa, dmzvvb), True, True, max_memory)
+    (exc_fock_a, exc_fock_b), delta_v1, delta_ft = b88_excitation_fock(
+        sftda, (fockamo, fockbmo), (dmzooa, dmzvvb),
+    )
+    if delta_ft is not None:
+        f1oo += delta_ft
     time1 = log.timer("construct xc kernel", *time1)
 
     # 3.1 construct Q matrix
@@ -534,9 +539,9 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
         wvob = orbv_b.T @ veff0doo[1] @ orbo_b  # 1/2 Q_{ia}^{\beta}
         veff0mo = mo_coeff[1].T @ (f1vo[0] - vk1) @ mo_coeff[0]  # collinear f1vo[0]=0
         wvoa += xp.einsum('ba,bi->ai', veff0mo[nc:, ni:], v)
-        wvoa += xp.einsum('ij,aj->ai', dooa, fockamo[ni:, :ni])
+        wvoa += xp.einsum('ij,aj->ai', dooa, exc_fock_a[ni:, :ni])
         wvob -= xp.einsum('ij,aj->ai', veff0mo[:nc, :ni], v)
-        wvob -= xp.einsum('ab,ib->ai', dvvb, fockbmo[:nc, nc:])
+        wvob -= xp.einsum('ab,ib->ai', dvvb, exc_fock_b[:nc, nc:])
     else:
         vj = xp.asarray(mf.get_j(
             mol, xp.stack((dmzooa, dmzvvb)), hermi=1
@@ -546,18 +551,18 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
         wvob = orbv_b.T @ veff0doo[1] @ orbo_b
         veff0mo = mo_coeff[1].T @ f1vo[0] @ mo_coeff[0]
         wvoa += xp.einsum('ba,bi->ai', veff0mo[nc:, ni:], v)
-        wvoa += xp.einsum('ij,aj->ai', dooa, fockamo[ni:, :ni])
+        wvoa += xp.einsum('ij,aj->ai', dooa, exc_fock_a[ni:, :ni])
         wvob -= xp.einsum('ij,aj->ai', veff0mo[:nc, :ni], v)
-        wvob -= xp.einsum('ab,ib->ai', dvvb, fockbmo[:nc, nc:])
+        wvob -= xp.einsum('ab,ib->ai', dvvb, exc_fock_b[:nc, nc:])
 
     wvc = wvoa[:, :nc] + wvob[no:, :]  # 1/2 (Q_{ia} - Q_{ai})
     wvo = wvoa[:, nc:]  # 1/2 (Q_{ta} - Q_{at})
     woc = wvob[:no, :]  # 1/2 (Q_{it} - Q_{ti})
     if uda:
         wcca = orbo_a.T @ veff0doo[0] @ orbo_a
-        wcca += xp.einsum('ik,jk->ij', dooa, fockamo[:ni, :ni])
+        wcca += xp.einsum('ik,jk->ij', dooa, exc_fock_a[:ni, :ni])
         wcca += xp.einsum('aj,ai->ij', veff0mo[nc:, :ni], v)
-        wvvb = xp.einsum('ac,bc->ab', dvvb, fockbmo[nc:, nc:])
+        wvvb = xp.einsum('ac,bc->ab', dvvb, exc_fock_b[nc:, nc:])
         wvvb += xp.einsum('bi,ai->ab', veff0mo[nc:, :ni], v)
         wvo -= (wvvb - wvvb.T)[no:, :no]  # 1/2 (Q_{ta} - Q_{at})
         woc -= (wcca - wcca.T)[nc:, :nc]  # 1/2 (Q_{it} - Q_{ti})
@@ -746,15 +751,15 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
     im0b[:nc, :nc] += fockbmo[:nc, :nc]  # ground state
     im0a[:ni, :ni] += orbo_a.T @ veff0doo[0] @ orbo_a
     im0a[:ni, :ni] += xp.einsum('aj,ai->ij', veff0mo[nc:, :ni], v)
-    im0a[:ni, :ni] += xp.einsum('ik,jk->ij', dooa, fockamo[:ni, :ni])
+    im0a[:ni, :ni] += xp.einsum('ik,jk->ij', dooa, exc_fock_a[:ni, :ni])
     im0a[:ni, ni:] = orbo_a.T @ veff0doo[0] @ orbv_a
     im0a[:ni, ni:] += xp.einsum('ba,bi->ia', veff0mo[nc:, ni:], v)
-    im0a[:ni, ni:] += xp.einsum('ij,aj->ia', dooa, fockamo[ni:, :ni])
+    im0a[:ni, ni:] += xp.einsum('ij,aj->ia', dooa, exc_fock_a[ni:, :ni])
     im0b[:nc, :nc] += orbo_b.T @ veff0doo[1] @ orbo_b
     im0b[:nc, nc:] = orbo_b.T @ veff0doo[1] @ orbv_b
-    im0b[nc:, nc:] = xp.einsum('ac,bc->ab', dvvb, fockbmo[nc:, nc:])
+    im0b[nc:, nc:] = xp.einsum('ac,bc->ab', dvvb, exc_fock_b[nc:, nc:])
     im0b[nc:, nc:] += xp.einsum('bi,ai->ab', veff0mo[nc:, :ni], v)
-    im0b[nc:, :nc] += xp.einsum('ab,ib->ai', dvvb, fockbmo[:nc, nc:])  # ROKS particle term
+    im0b[nc:, :nc] += xp.einsum('ab,ib->ai', dvvb, exc_fock_b[:nc, nc:])  # ROKS particle term
     im0b[nc:, :nc] += xp.einsum('ij,aj->ai', veff0mo[:nc, :ni], v)
     im0 = im0a + im0b
 
@@ -956,6 +961,9 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
             de[k] += lib.einsum('xpq,pq->x', veff1b[0, :, p0:p1], dmz1dvvb[p0:p1])
             de[k] += lib.einsum('xpq,qp->x', veff1a[0, :, p0:p1], dmz1dooa[:, p0:p1])
             de[k] += lib.einsum('xpq,qp->x', veff1b[0, :, p0:p1], dmz1dvvb[:, p0:p1])
+            if delta_v1 is not None:
+                de[k] += 2 * lib.einsum('xpq,pq->x', delta_v1[0, :, p0:p1], dmzooa[p0:p1])
+                de[k] += 2 * lib.einsum('xpq,pq->x', delta_v1[1, :, p0:p1], dmzvvb[p0:p1])
             de[k] += lib.einsum('xij,ij->x', veff1a[1, :, p0:p1], oo0a[p0:p1])*2
             de[k] += lib.einsum('xij,ij->x', veff1b[1, :, p0:p1], oo0b[p0:p1])*2
             if with_k:

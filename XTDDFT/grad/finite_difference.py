@@ -15,7 +15,8 @@ from XTDDFT.utils.backend import asnumpy
 
 def excited_energy(atom, spec, state, mk, xc='b3lyp', method=1, cs=20, *,
                    use_gpu=False, with_df=False, auxbasis=None,
-                   return_solver=False, davidson_verbose=True, mcol_grad_shift=0.0):
+                   return_solver=False, davidson_verbose=True, mcol_grad_shift=0.0,
+                   fock_grad_shift=0.0):
     """excited energy = mf.e_tot + td.e[state-1], unit of td.e is Hartree"""
     state = _positive_integer(state, "state")
     kind = mk.lower()
@@ -23,6 +24,8 @@ def excited_energy(atom, spec, state, mk, xc='b3lyp', method=1, cs=20, *,
         raise ValueError("method_kind must be 'usf_up', 'usf_down'," \
         " 'usc', 'xsf_up', 'xsf_down', 'xsc'")
     
+    if fock_grad_shift and kind != "xsf_down":
+        raise ValueError("fock_grad_shift requires xsf_down")
     mol = gto.M(atom=atom, verbose=3, **spec)
     if kind[0] == 'u':
         mf = dft.UKS(mol)
@@ -43,7 +46,8 @@ def excited_energy(atom, spec, state, mk, xc='b3lyp', method=1, cs=20, *,
     solver_options = dict(davidson=True, davidson_verbose=davidson_verbose)
     if 'sf_down' in mk.lower():
         td = XSF_TDA_down(mf, method=method, collinear_samples=cs,
-                          mcol_grad_shift=mcol_grad_shift, **solver_options)
+                          mcol_grad_shift=mcol_grad_shift, fock_grad_shift=fock_grad_shift,
+                          **solver_options)
     elif 'sf_up' in mk.lower():
         td = SF_TDA_up(mf, method=method, collinear_samples=cs,
                        mcol_grad_shift=mcol_grad_shift, **solver_options)
@@ -60,7 +64,7 @@ def excited_energy(atom, spec, state, mk, xc='b3lyp', method=1, cs=20, *,
 
 def fd_gradient(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
                  basis='6-31g', h=1e-5, method=1, cs=20, *, davidson_verbose=True,
-                 mcol_grad_shift=0.0):
+                 mcol_grad_shift=0.0, fock_grad_shift=0.0):
     """Second-order central finite-difference gradient ``(E(+h) - E(-h)) / (2h)`` with ``h`` in Angstrom."""
     assert isinstance(atoms, List) and (len(atoms[0]) == 2)
     print('***** The molecular coordinates of the finite difference input are in angstroms *****')
@@ -70,26 +74,24 @@ def fd_gradient(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
     spec = dict(charge=charge, spin=spin, basis=basis)
     g = np.zeros((natm, 3))
     h_au = h / unit.bohr
+    options = dict(davidson_verbose=davidson_verbose, mcol_grad_shift=mcol_grad_shift,
+                   fock_grad_shift=fock_grad_shift)
 
     for i in range(natm):
         for d in range(3):
             atoms_ph = [(atom, coord.copy()) for atom, coord in atoms]
             atoms_ph[i][1][d] += h
-            Eph = excited_energy(atoms_ph, spec, state, mk, xc, method, cs,
-                                 davidson_verbose=davidson_verbose,
-                                 mcol_grad_shift=mcol_grad_shift)
+            Eph = excited_energy(atoms_ph, spec, state, mk, xc, method, cs, **options)
             atoms_mh = [(atom, coord.copy()) for atom, coord in atoms]
             atoms_mh[i][1][d] -= h
-            Emh = excited_energy(atoms_mh, spec, state, mk, xc, method, cs,
-                                 davidson_verbose=davidson_verbose,
-                                 mcol_grad_shift=mcol_grad_shift)
+            Emh = excited_energy(atoms_mh, spec, state, mk, xc, method, cs, **options)
             g[i, d] = (Eph - Emh) / (2*h_au)  # energy unit is Hartree/bohr
     return g
 
 
 def fd_gradient_forth(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
                        basis='6-31g', h=1e-5, method=1, cs=20, *, davidson_verbose=True,
-                       mcol_grad_shift=0.0):
+                       mcol_grad_shift=0.0, fock_grad_shift=0.0):
     """Fourth-order central finite-difference gradient ``(E(-2h) - 8E(-h) + 8E(+h) - E(+2h)) / (12h)`` with ``h`` in Angstrom."""
     assert isinstance(atoms, List) and (len(atoms[0]) == 2)
     print('***** The molecular coordinates of the finite difference input are in angstroms *****')
@@ -99,35 +101,30 @@ def fd_gradient_forth(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
     spec = dict(charge=charge, spin=spin, basis=basis)
     g = np.zeros((natm, 3))
     h_au = h / unit.bohr
+    options = dict(davidson_verbose=davidson_verbose, mcol_grad_shift=mcol_grad_shift,
+                   fock_grad_shift=fock_grad_shift)
 
     for i in range(natm):
         for d in range(3):
             atoms_mh = [(atom, coord.copy()) for atom, coord in atoms]
             atoms_mh[i][1][d] -= h
-            Emh = excited_energy(atoms_mh, spec, state, mk, xc, method, cs,
-                                 davidson_verbose=davidson_verbose,
-                                 mcol_grad_shift=mcol_grad_shift)
+            Emh = excited_energy(atoms_mh, spec, state, mk, xc, method, cs, **options)
             atoms_m2h = [(atom, coord.copy()) for atom, coord in atoms]
             atoms_m2h[i][1][d] -= 2 * h
-            Emhh = excited_energy(atoms_m2h, spec, state, mk, xc, method, cs,
-                                  davidson_verbose=davidson_verbose,
-                                  mcol_grad_shift=mcol_grad_shift)
+            Emhh = excited_energy(atoms_m2h, spec, state, mk, xc, method, cs, **options)
             atoms_ph = [(atom, coord.copy()) for atom, coord in atoms]
             atoms_ph[i][1][d] += h
-            Eph = excited_energy(atoms_ph, spec, state, mk, xc, method, cs,
-                                 davidson_verbose=davidson_verbose,
-                                 mcol_grad_shift=mcol_grad_shift)
+            Eph = excited_energy(atoms_ph, spec, state, mk, xc, method, cs, **options)
             atoms_p2h = [(atom, coord.copy()) for atom, coord in atoms]
             atoms_p2h[i][1][d] += 2 * h
-            Ephh = excited_energy(atoms_p2h, spec, state, mk, xc, method, cs,
-                                  davidson_verbose=davidson_verbose,
-                                  mcol_grad_shift=mcol_grad_shift)
+            Ephh = excited_energy(atoms_p2h, spec, state, mk, xc, method, cs, **options)
             g[i, d] = (Emhh - 8*Emh + 8*Eph - Ephh) / (12*h_au)  # energy unit is Hartree/bohr
     return g
 
 
 def forward_difference(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
-                        basis='6-31g', h=1e-5, method=1, cs=20, *, davidson_verbose=True):
+                        basis='6-31g', h=1e-5, method=1, cs=20, *, davidson_verbose=True,
+                        mcol_grad_shift=0.0, fock_grad_shift=0.0):
     """Second-order forward finite-difference gradient ``(-3E(0) + 4E(+h) - E(+2h)) / (2h)`` with ``h`` in Angstrom."""
     assert isinstance(atoms, List) and (len(atoms[0]) == 2)
     print('***** The molecular coordinates of the finite difference input are in angstroms *****')
@@ -137,19 +134,18 @@ def forward_difference(atoms, state, mk, xc='b3lyp', charge=0, spin=2,
     spec = dict(charge=charge, spin=spin, basis=basis)
     g = np.zeros((natm, 3))
     h_au = h / unit.bohr
+    options = dict(davidson_verbose=davidson_verbose, mcol_grad_shift=mcol_grad_shift,
+                   fock_grad_shift=fock_grad_shift)
 
-    E0 = excited_energy(atoms, spec, state, mk, xc, method, cs,
-                        davidson_verbose=davidson_verbose)
+    E0 = excited_energy(atoms, spec, state, mk, xc, method, cs, **options)
     for i in range(natm):
         for d in range(3):
             atoms_h = [(atom, coord.copy()) for atom, coord in atoms]
             atoms_h[i][1][d] += h
-            Eh = excited_energy(atoms_h, spec, state, mk, xc, method, cs,
-                                davidson_verbose=davidson_verbose)
+            Eh = excited_energy(atoms_h, spec, state, mk, xc, method, cs, **options)
             atoms_2h = [(atom, coord.copy()) for atom, coord in atoms]
             atoms_2h[i][1][d] += 2 * h
-            Ehh = excited_energy(atoms_2h, spec, state, mk, xc, method, cs,
-                                 davidson_verbose=davidson_verbose)
+            Ehh = excited_energy(atoms_2h, spec, state, mk, xc, method, cs, **options)
             g[i, d] = (-3*E0 + 4*Eh - Ehh) / (2*h_au)  # energy unit is Hartree/bohr
     return g
 

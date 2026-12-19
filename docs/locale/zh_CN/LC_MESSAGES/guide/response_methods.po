@@ -181,7 +181,35 @@ msgstr ""
 msgid "`XSF_TDA_down`: Spin-Flip-Down Response ($S_f = S_i - 1$)"
 msgstr "`XSF_TDA_down`：向下自旋翻转响应（$S_f = S_i - 1$）"
 
-#: ../../source/guide/response_methods.md:97
+#: ../../source/guide/response_methods.md:98
+msgid "Independent Fock and MCOL gradient shifts"
+msgstr "独立控制 Fock 和 MCOL 的梯度正则化"
+
+#: ../../source/guide/response_methods.md:100
+msgid "Both shifts default to zero and use units of bohr$^{-4}$. Set either one independently or use both with MCOL."
+msgstr "两个参数的单位均为 bohr$^{-4}$，默认值均为零。MCOL 可以单独开启其中一项，也可以同时开启两项。"
+
+#: ../../source/guide/response_methods.md:102
+msgid "`fock_grad_shift` regularizes the B88 exchange contribution to the excitation Fock matrix for ALDA0 (`method=0`) and MCOL (`method=1`). It requires real molecular CPU ROKS and a Libxc GGA with an explicit B88 exchange component, such as BLYP."
+msgstr "`fock_grad_shift` 对 ALDA0（`method=0`）和 MCOL（`method=1`）的激发 Fock 矩阵中的 B88 交换项做正则化。该功能适用于 CPU 上的实轨道分子 ROKS 计算，要求 Libxc 的 GGA 泛函显式包含 B88 交换项，例如 BLYP。"
+
+#: ../../source/guide/response_methods.md:103
+msgid "`mcol_grad_shift` regularizes the projected GGA or MGGA kernel for MCOL only. It has no effect on ALDA0."
+msgstr "`mcol_grad_shift` 仅对 MCOL 自旋投影中的 GGA 或 MGGA 核做正则化，对 ALDA0 无影响。"
+
+#: ../../source/guide/response_methods.md:110
+msgid "For each spin density $p=\\rho_\\sigma$ and $g=|\\nabla p|$, the Fock shift $\\eta$ gives"
+msgstr "对每个自旋分量，令 $p=\\rho_\\sigma$、$g=|\\nabla p|$，使用参数 $\\eta$ 对 Fock 项做正则化后，B88 交换能密度为"
+
+#: ../../source/guide/response_methods.md:116
+msgid "Dense and Davidson solvers use the same correction. Gradients and NACs differentiate all three terms. The Fock shift leaves the ROKS reference and its orbital response, Libxc density thresholds, correlation, transverse spin kernel and spin-adaptation terms unchanged."
+msgstr "显式矩阵和 Davidson 求解器使用相同的修正。解析梯度和 NAC 对上式三项均求导。Fock 正则化保留原有的 ROKS 参考态及其轨道响应、Libxc 密度阈值、相关项、横向自旋核和自旋匹配项。"
+
+#: ../../source/guide/response_methods.md:118
+msgid "The intended regime has small $g$ and large $g/p^{4/3}$, with the component of $K_{\\nabla,\\nabla}$ perpendicular to $\\nabla p$ dominating the parallel component. The shift acts smoothly on all grid points. Check energies and derivatives against $\\eta=0$ over the full geometry range, especially near dissociation. Use a separate `hdiag_file` for each shift if caching the Davidson diagonal."
+msgstr "该方法适用于 $g$ 小而 $g/p^{4/3}$ 大、$K_{\\nabla,\\nabla}$ 垂直于 $\\nabla p$ 的分量占主导的情形。正则化平滑地作用于所有格点。请在整个构型范围内与 $\\eta=0$ 的能量和导数比较，尤其注意解离区。缓存 Davidson 对角元时，请为每组正则化参数使用独立的 `hdiag_file`。"
+
+#: ../../source/guide/response_methods.md:120
 msgid "Spin-Adaptation Levels (`SA`), `remove`, and `frozen`"
 msgstr "自旋匹配级别（`SA`）、`remove` 与 `frozen`"
 

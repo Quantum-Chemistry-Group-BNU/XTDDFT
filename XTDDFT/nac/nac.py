@@ -219,7 +219,7 @@ class NAC(lib.StreamObject):
                 "SA", "collinear_samples", "delta_a_jk_batch_size",
                 "delta_a_diag_j_batch_size", "delta_a_diag_method",
                 "delta_a_diag_df_aux_batch_size", "delta_a_diag_df_backend",
-                "mcol_grad_shift",
+                "mcol_grad_shift", "fock_grad_shift",
             )
             # 两侧位移沿用同一个有限自旋模型和 OO 投影。
             kernel_options.update(

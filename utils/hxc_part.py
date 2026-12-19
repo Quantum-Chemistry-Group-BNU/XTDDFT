@@ -6,7 +6,7 @@ import itertools
 import os
 import sys
 import threading
-from pyscf.dft import numint, xc_deriv
+from pyscf.dft import libxc, numint, xc_deriv
 from pyscf import lib
 from pyscf.dft import numint2c, roks
 from pyscf.grad import rks as rks_grad
@@ -244,6 +244,16 @@ def alda0_weighted_potentials(ni, xc_code, rho, rho1, weight, xctype,
     )
     return wv, array_api.stack((wv_alpha, wv_beta))
 
+
+def normalize_grad_shift(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite non-negative float")
+    shift = float(value)
+    if not np.isfinite(shift) or shift < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative float")
+    return shift
+
+
 def normalize_mcol_grad_shift(mcol_grad_shift=0.0):
     """Validate and convert the MCOL gradient regularization shift ``mcol_grad_shift``.
 
@@ -258,12 +268,7 @@ def normalize_mcol_grad_shift(mcol_grad_shift=0.0):
     float
         Validated non-negative float value.
     """
-    if isinstance(mcol_grad_shift, bool) or not isinstance(mcol_grad_shift, (int, float, np.number)):
-        raise ValueError("mcol_grad_shift must be a finite non-negative float")
-    shift = float(mcol_grad_shift)
-    if not np.isfinite(shift) or shift < 0.0:
-        raise ValueError("mcol_grad_shift must be a finite non-negative float")
-    return shift
+    return normalize_grad_shift(mcol_grad_shift, "mcol_grad_shift")
 
 
 @functools.lru_cache(maxsize=16)
@@ -279,6 +284,69 @@ def _mcol_pure_indices(xctype, max_order):
                 idx.append(offset + k)
         offset += len(combos)
     return np.asarray(idx, dtype=int)
+
+
+def _b88_delta(rho, eta, deriv):
+    """Libxc derivatives of e(p, sqrt(g²+η²)) - e(p, η) + e(p, 0) - e(p, g)."""
+    # B88 exchange is spin separable. Only the pure density derivatives
+    # receive the two constant-gradient compensation terms.
+    pure = _mcol_pure_indices("GGA", deriv)
+    shifted = np.zeros_like(rho)
+    shifted[:, 0] = rho[:, 0]
+    zero = libxc.eval_xc1("B88,", shifted, 1, deriv)[pure]
+    shifted[:, 1] = eta
+    base = libxc.eval_xc1("B88,", shifted, 1, deriv)[pure]
+    shifted[:, 1] = np.sqrt(np.sum(rho[:, 1:] ** 2, axis=1) + eta ** 2)
+    delta = libxc.eval_xc1("B88,", shifted, 1, deriv)
+    delta[pure] = (delta[pure] - base) + zero
+    delta -= libxc.eval_xc1("B88,", rho, 1, deriv)
+    # d(g²+η²)/d∇p = 2∇p. The original vector gives both Hessian projections.
+    v = xc_deriv.transform_xc(rho, delta, "GGA", 1, 1)
+    f = xc_deriv.transform_xc(rho, delta, "GGA", 1, 2) if deriv == 2 else None
+    return v, f
+
+
+def b88_excitation_fock(td, fock, t_ao=None):
+    """Excitation Fock and optional one-sided ΔV derivatives and Δf[T] matrices.
+
+    T is the unrelaxed hole/particle weight. The SCF Fock and its response
+    to orbital relaxation must remain unshifted.
+    """
+    eta = getattr(td, "fock_grad_shift", 0.0)
+    if not eta:
+        return fock, None, None
+    mf = td.mf
+    mol, ni = mf.mol, mf._numint
+    if td.xctype != "GGA" or ni.libxc is not libxc:
+        raise ValueError("fock_grad_shift requires a Libxc GGA with B88 exchange")
+    components = dict(libxc.parse_xc(mf.xc)[1])
+    factor = components.get(libxc.XC_CODES["GGA_X_B88"], 0.0)
+    if not factor:
+        raise ValueError("fock_grad_shift requires explicit B88 exchange, e.g. BLYP")
+    coeff, occ = td.mo_coeff, td.mo_occ
+    with_deriv = t_ao is not None
+    order = 2 if with_deriv else 1
+    dv = np.zeros((2, 4 if with_deriv else 1, mol.nao, mol.nao))
+    df = np.zeros_like(dv) if with_deriv else None
+    shls_slice, ao_loc = (0, mol.nbas), mol.ao_loc_nr()
+    for ao, mask, weight, _ in ni.block_loop(
+            mol, mf.grids, mol.nao, order, _response_max_memory(mf, None)):
+        rho = np.stack([ni.eval_rho2(mol, ao, c, n, mask, "GGA") for c, n in zip(coeff, occ)])
+        v, f = _b88_delta(rho, eta, order)
+        weight = weight * factor
+        if with_deriv:
+            t = np.stack([ni.eval_rho(mol, ao, dm, mask, "GGA", hermi=1) for dm in t_ao])
+            ft = np.einsum("axbyg,byg->axg", f, t)
+        for s in range(2):
+            cpu_tda_gga_eval_mat(mol, dv[s], ao, v[s] * weight, mask, shls_slice, ao_loc,
+                                 with_derivative=with_deriv)
+            if with_deriv:
+                cpu_tda_gga_eval_mat(mol, df[s], ao, ft[s] * weight, mask, shls_slice, ao_loc)
+    exc_fock = fock + mf.mo_coeff.T @ dv[:, 0] @ mf.mo_coeff
+    if not with_deriv:
+        return exc_fock, None, None
+    df[:, 1:] *= -1
+    return exc_fock, -dv[:, 1:], df
 
 
 def __mcfun_fn_eval_xc(ni, xc_code, xctype, rho, deriv, mcol_grad_shift=0.0):

@@ -6,10 +6,12 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import numpy as np
-from pyscf import ao2mo, df, lib
+from pyscf import ao2mo, df, lib, scf
 from pyscf.dft import numint2c, roks
 from pyscf.pbc.dft import numint2c as pbc_numint2c
 from ..utils.hxc_part import (
+    b88_excitation_fock,
+    normalize_grad_shift,
     normalize_mcol_grad_shift,
     cache_xc_kernel_sf_mc,
     gen_response_sf,
@@ -227,6 +229,10 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         Print iterative solver diagnostics.
     mcol_grad_shift : float, default=0.0
         Non-negative gradient regularization shift :math:`\\eta` for MCOL GGA/MGGA kernels.
+    fock_grad_shift : float, default=0.0
+        Non-negative B88 shift in bohr^-4 for the excitation Fock terms and
+        their derivatives in molecular CPU ROKS with ALDA0 or MCOL.
+        Independent of ``mcol_grad_shift``. Zero disables the shift.
     """
     def __init__(self, mf, method, davidson=True, SA = None, davidson_backend="cpu",
                  davidson_method="davidson",
@@ -234,7 +240,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                  delta_a_diag_j_batch_size=None, df_cache=None,
                  delta_a_diag_method="response", delta_a_diag_df_aux_batch_size=256,
                  delta_a_diag_df_backend="auto", davidson_matvec_batch_size=None,
-                 *, davidson_verbose=True, mcol_grad_shift=0.0):
+                 *, davidson_verbose=True, mcol_grad_shift=0.0, fock_grad_shift=0.0):
         """SA=0: SF-TDA
            SA=1: only add diagonal block for dA
            SA=2: add all dA except for OO block
@@ -261,6 +267,13 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         self.davidson_method = davidson_method
         self.collinear_samples = collinear_samples
         self.mcol_grad_shift = mcol_grad_shift
+        self.fock_grad_shift = normalize_grad_shift(fock_grad_shift, "fock_grad_shift")
+        if self.fock_grad_shift:
+            if method not in (0, 1):
+                raise ValueError("fock_grad_shift requires method=0 (ALDA0) or method=1 (MCOL)")
+            if (_is_gpu_mf(self.mf) or _is_pbc_mf(self.mf) or self.mfxctype is None
+                    or not isinstance(self.mf, scf.rohf.ROHF) or np.iscomplexobj(self.mo_coeff)):
+                raise NotImplementedError("fock_grad_shift requires real molecular CPU ROKS")
         if delta_a_jk_batch_size is not None and delta_a_jk_batch_size < 1:
             # construct the jk matrix according to the batch sizes
             raise ValueError("delta_a_jk_batch_size must be a positive integer or None")
@@ -344,7 +357,10 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         else:
             a_a2b = add_hf_a_a2b(a_a2b, mf, ctx.orbo_a, ctx.orbv_b, ctx.nocc_a, ctx.nvir_b, hyb=1)
 
-        focka_mo, fockb_mo = _get_mo_fock(mf, ctx.mo_coeff, ctx.mo_occ, force_cpu=True)
+        fock = _get_mo_fock(mf, ctx.mo_coeff, ctx.mo_occ, force_cpu=True)
+        if with_xc:
+            fock, _, _ = b88_excitation_fock(self, fock)
+        focka_mo, fockb_mo = fock
 
         nc = self.nc
         no = self.no
@@ -457,7 +473,8 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         else:
             a_a2b = add_hf_a_a2b(a_a2b, mf, ctx.orbo_a, ctx.orbv_b, ctx.nocc_a, ctx.nvir_b, hyb=1)
 
-        focka_mo, fockb_mo = _get_mo_fock(mf, ctx.mo_coeff, ctx.mo_occ, force_cpu=True)
+        fock = _get_mo_fock(mf, ctx.mo_coeff, ctx.mo_occ, force_cpu=True)
+        (focka_mo, fockb_mo), _, _ = b88_excitation_fock(self, fock)
         dim = (self.nc + self.no) * (self.nv + self.no)
         amat = _pair_hessian_block_a2b(
             focka_mo[:ctx.nocc_a, :ctx.nocc_a],
@@ -1174,7 +1191,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         mo_occ = _asarray(self.mo_occ)
         orboa = mo_coeff[0][:, self.occidx_a]
         orbvb = mo_coeff[1][:, self.viridx_b]
-        fockA, fockB = self._get_fock_mo()
+        (fockA, fockB), _, _ = b88_excitation_fock(self, self._get_fock_mo())
 
         # 基础自旋翻转响应：method=0/1/2 分别对应 ALDA0/MCOL/COL。
         if self.method == 1:

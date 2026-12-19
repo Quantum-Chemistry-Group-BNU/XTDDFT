@@ -11,6 +11,8 @@ repository root.
 - `molecule/calc_analytic_nac.py`: CPU ROKS XTDA analytic couplings for
   ground–excited and excited–excited state pairs of CH2.
 - `molecule/run_xsf_tda_down_cpu_simple.py`: complete CPU XSF-TDA workflow.
+- `molecule/bh_mcol_spin_quadrature.py`: composite spin quadrature for the
+  BLYP transverse kernel and its derivative at a BH grid point.
 - `molecule/run_xsf_tda_down_gpu_simple.py`: GPU counterpart; requires CUDA,
   CuPy and GPU4PySCF.
 

@@ -81,7 +81,8 @@ td = XSF_TDA_down(
     method=1,                # 0: ALDA0, 1: MCOL, 2: COL
     SA=3,                    # default: 3 for ROKS, 0 for UKS
     collinear_samples=60,
-    mcol_grad_shift=0.0,
+    fock_grad_shift=0.0,     # B88 excitation Fock, ALDA0 or MCOL
+    mcol_grad_shift=0.0,     # MCOL transverse kernel
     davidson=True,
     davidson_backend="cpu",
 )
@@ -93,6 +94,28 @@ energies_ev, vectors = td.kernel(
 )
 td.analyse()
 ```
+
+### Independent Fock and MCOL gradient shifts
+
+Both shifts default to zero and use units of bohr$^{-4}$. Set either one independently or use both with MCOL.
+
+- `fock_grad_shift` regularizes the B88 exchange contribution to the excitation Fock matrix for ALDA0 (`method=0`) and MCOL (`method=1`). It requires real molecular CPU ROKS and a Libxc GGA with an explicit B88 exchange component, such as BLYP.
+- `mcol_grad_shift` regularizes the projected GGA or MGGA kernel for MCOL only. It has no effect on ALDA0.
+
+```python
+alda0 = XSF_TDA_down(mf, method=0, SA=3, fock_grad_shift=5e-9)
+mcol = XSF_TDA_down(mf, method=1, SA=3, fock_grad_shift=5e-9, mcol_grad_shift=5e-9)
+```
+
+For each spin density $p=\rho_\sigma$ and $g=|\nabla p|$, the Fock shift $\eta$ gives
+
+$$
+e_\eta(p,g)=e_{\rm B88}(p,\sqrt{g^2+\eta^2})-e_{\rm B88}(p,\eta)+e_{\rm B88}(p,0).
+$$
+
+Dense and Davidson solvers use the same correction. Gradients and NACs differentiate all three terms. The Fock shift leaves the ROKS reference and its orbital response, Libxc density thresholds, correlation, transverse spin kernel and spin-adaptation terms unchanged.
+
+The intended regime has small $g$ and large $g/p^{4/3}$, with the component of $K_{\nabla,\nabla}$ perpendicular to $\nabla p$ dominating the parallel component. The shift acts smoothly on all grid points. Check energies and derivatives against $\eta=0$ over the full geometry range, especially near dissociation. Use a separate `hdiag_file` for each shift if caching the Davidson diagonal.
 
 ### Spin-Adaptation Levels (`SA`), `remove`, and `frozen`
 
