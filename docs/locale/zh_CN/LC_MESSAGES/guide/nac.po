@@ -126,6 +126,15 @@ msgstr ""
 " pairs=...)`，并调用 `.kernel()`："
 
 #: ../../source/guide/nac.md:42
+msgid ""
+"All five analytic drivers accept `kernel(use_etfs=True)` to apply electron translation factors "
+"(ETFs) for that call. This removes the antisymmetric AO overlap contribution and preserves the "
+"orbital response. Keep the default `use_etfs=False` when comparing with finite differences."
+msgstr ""
+"五个解析 NAC 驱动都支持 `kernel(use_etfs=True)`，仅在本次调用中启用电子平移因子（ETF）。"
+"该修正去除 AO 重叠导数的反对称贡献，保留轨道响应。与有限差分结果对照时，请使用默认值 `use_etfs=False`。"
+
+#: ../../source/guide/nac.md:44
 msgid "Analytic NAC Route Table"
 msgstr "解析 NAC 路由表"
 

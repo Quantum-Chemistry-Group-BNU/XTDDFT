@@ -39,6 +39,8 @@ couplings = AnalyticNAC(td, pairs=[(0, 1), (1, 2)]).kernel()
 d01 = couplings[(0, 1)]  # shape: (mol.natm, 3), unit: bohr^-1
 ```
 
+All five analytic drivers accept `kernel(use_etfs=True)` to apply electron translation factors (ETFs) for that call. This removes the antisymmetric AO overlap contribution and preserves the orbital response. Keep the default `use_etfs=False` when comparing with finite differences.
+
 ### Analytic NAC Route Table
 
 | Module | Reference | Response Solver | Specific Requirements |

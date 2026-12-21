@@ -132,8 +132,11 @@ class AnalyticNAC(lib.StreamObject):
         self.pairs = _state_pairs(pairs)
         self.de = None
 
-    def kernel(self):
-        """Return {(state_i, state_j): array(natm, 3)} for the requested pairs."""
+    def kernel(self, *, use_etfs=False):
+        """Return {(state_i, state_j): array(natm, 3)} for the requested pairs.
+
+        Set use_etfs=True to apply electron translation factors for this call.
+        """
         self.de = None
         td, mol = self.base, self.mol
         mf = td.mf
@@ -291,7 +294,7 @@ class AnalyticNAC(lib.StreamObject):
             # 式 (50)–(51) 中 B 是未求导的 AO 积，b 只微分左 AO 中心，2 合并左右两侧。
             de = _contract_one_electron(
                 hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
-                relaxed, vxc, density_xc,
+                relaxed, vxc, density_xc, use_etfs=use_etfs,
             )
             if delta_v1 is not None:
                 de += _contract_xc_derivative(delta_v1, t_ao, rows_by_atom) / gap

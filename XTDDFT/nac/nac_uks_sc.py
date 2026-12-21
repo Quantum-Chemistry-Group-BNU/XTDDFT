@@ -49,8 +49,11 @@ class AnalyticNAC(lib.StreamObject):
         self.pairs = _state_pairs(pairs)
         self.de = None
 
-    def kernel(self):
-        """Return {(state_i, state_j): array(natm, 3)} for the requested pairs."""
+    def kernel(self, *, use_etfs=False):
+        """Return {(state_i, state_j): array(natm, 3)} for the requested pairs.
+
+        Set use_etfs=True to apply electron translation factors for this call.
+        """
         self.de = None
         td, mol = self.base, self.mol
         mf = td.mf
@@ -184,7 +187,7 @@ class AnalyticNAC(lib.StreamObject):
             de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
             de += _contract_one_electron(
                 hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
-                relaxed, vxc, density_xc,
+                relaxed, vxc, density_xc, use_etfs=use_etfs,
             )
             if i:
                 # 式 (41) 的其余两项只对左右跃迁密度的 AO 积求导，固定 XC 核。

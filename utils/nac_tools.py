@@ -508,7 +508,7 @@ def _contract_xc_derivative(xc, density, rows_by_atom):
 
 
 def _contract_one_electron(hcore_deriv, s1, rows_by_atom, metric, reference, relaxed,
-                          vxc, density_xc):
+                          vxc, density_xc, *, use_etfs=False):
     """汇总式 (43a)、(45) 及式 (55) 括号内的两项 XC 收缩。
 
     relaxed = P_rel^σ，reference = D^σ，metric = C((γ^{IJ})^T - 2W)C^T。
@@ -523,6 +523,9 @@ def _contract_one_electron(hcore_deriv, s1, rows_by_atom, metric, reference, rel
     后合入，分别见 SF-up 的式 (53) 和 XSF-TDA 的式 (58)。
     返回 d_h^ξ + d_S^ξ 和以上两项 XC 贡献，形状为 (natm, 3)。
     """
+    if use_etfs:
+        # W 已对称，ETF 只去掉显式 AO 重叠项中 γ 的反对称部分，保留轨道响应。
+        metric = _sym(metric)
     charge = relaxed.sum(axis=0)
     result = np.asarray([
         np.einsum("xpq,pq->x", hcore_deriv(atom), charge)

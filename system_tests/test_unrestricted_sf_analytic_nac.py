@@ -220,7 +220,7 @@ def test_native_nac_batches_match_single_pairs():
         np.testing.assert_allclose(batch[pair], single, atol=1e-9, rtol=0)
 
 
-def _direct_forge_nac(td, pairs, samples):
+def _direct_forge_nac(td, pairs, samples, *, use_etfs=False):
     """Build a PySCF-forge NAC driver directly from the converged XTDDFT amplitudes."""
     from pyscf.nac.tduks_sf import NonAdiabaticCouplings
     from pyscf.sftda.uks_sf import TDA_SF
@@ -238,7 +238,7 @@ def _direct_forge_nac(td, pairs, samples):
     for pair_i, pair_j in pairs:
         i, j = sorted((int(pair_i), int(pair_j)))
         driver.reset_phase()
-        value = driver.kernel(state_I=i, state_J=j, ediff=True, use_etfs=False)
+        value = driver.kernel(state_I=i, state_J=j, ediff=True, use_etfs=use_etfs)
         result[int(pair_i), int(pair_j)] = value if pair_i <= pair_j else -value
     return result
 
@@ -272,5 +272,16 @@ def test_native_path_matches_forge(solver, xc, method, samples):
     pairs = [(1, 2), (2, 1), (2, 3)]
     forge = _direct_forge_nac(td, pairs, samples)
     native = AnalyticNAC(td, pairs).kernel()
+    for pair in pairs:
+        np.testing.assert_allclose(native[pair], forge[pair], atol=5e-8, rtol=0)
+
+
+@pytest.mark.parametrize("solver", [SF_TDA_up, XSF_TDA_down])
+def test_etfs_match_forge(solver):
+    pytest.importorskip("pyscf.nac.tduks_sf")
+    td = _solve(solver, "pbe", method=2, davidson=False, fitted=False)
+    pairs = [(1, 2), (2, 3)]
+    forge = _direct_forge_nac(td, pairs, samples=-1, use_etfs=True)
+    native = AnalyticNAC(td, pairs).kernel(use_etfs=True)
     for pair in pairs:
         np.testing.assert_allclose(native[pair], forge[pair], atol=5e-8, rtol=0)
