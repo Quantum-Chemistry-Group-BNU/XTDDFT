@@ -57,7 +57,7 @@ docs = [
 
 [tool.setuptools]
 include-package-data = true
-packages = ["XTDDFT", "XTDDFT.XTDDFT", "XTDDFT.XTDDFT.soc", "XTDDFT.utils", "XTDDFT.experiment", "XTDDFT.experiment.MECI_op", "XTDDFT.XTDDFT.grad", "XTDDFT.XTDDFT.nac"]
+packages = ["XTDDFT", "XTDDFT.XTDDFT", "XTDDFT.XTDDFT.soc", "XTDDFT.utils", "XTDDFT.experiment", "XTDDFT.experiment.MECI_op", "XTDDFT.experiment.nac", "XTDDFT.XTDDFT.grad", "XTDDFT.XTDDFT.nac"]
 
 [tool.setuptools.package-dir]
 "XTDDFT" = "."
@@ -65,6 +65,7 @@ packages = ["XTDDFT", "XTDDFT.XTDDFT", "XTDDFT.XTDDFT.soc", "XTDDFT.utils", "XTD
 "XTDDFT.utils" = "utils"
 "XTDDFT.experiment" = "experiment"
 "XTDDFT.experiment.MECI_op" = "experiment/MECI_op"
+"XTDDFT.experiment.nac" = "experiment/nac"
 
 [tool.pytest.ini_options]
 testpaths = ["system_tests"]
