@@ -180,18 +180,25 @@ def cpu_td_full_range_jk_derivatives(mol, dm, extra_k=()):
     return j, k[:len(dm)], k[len(dm):]
 
 
-def reference_xc_derivatives(cache, key, rho, evaluate):
+def reference_xc_derivatives(cache, key, rho, evaluate, *, coords=None):
     if cache is None:
         return evaluate()
     entry = cache["blocks"].get(key)
-    if entry is not None and np.array_equal(rho, entry[0]):
+    # 梯度与 NAC 的内存预算可能不同，同一块号未必覆盖同一批格点。
+    # 三阶核对密度敏感，坐标顺序、密度值和精度都一致时才能复用。
+    if (entry is not None and rho.dtype == entry[0].dtype and np.array_equal(rho, entry[0])
+            and np.array_equal(coords, entry[1])):
         cache["hits"] += 1
-        return entry[1:]
+        return entry[2:]
 
     values = evaluate()
     cache["misses"] += 1
+    # 格点循环可能复用输入缓冲区。为下次核对保留独立快照，并把快照也计入预算。
     size = rho.nbytes + sum(value.nbytes for value in values if value is not None)
-    if entry is None and cache["bytes"] + size <= 128 * 1024**2:
-        cache["blocks"][key] = (rho.copy(), *values)
+    if coords is not None:
+        size += coords.nbytes
+    # 同一键下的格点或密度有变化时保留原条目。超预算时照常求值，跳过存储。
+    if entry is None and cache["bytes"] + size <= min(128 * 1024**2, cache.get("budget", np.inf)):
+        cache["blocks"][key] = (rho.copy(), None if coords is None else coords.copy(), *values)
         cache["bytes"] += size
     return values

@@ -305,7 +305,8 @@ def test_rejected_meci_trial_skips_derivatives():
         def accept(e_mean, gap):
             evaluated.append((e_mean, gap))
             return rule(e_mean, gap)
-        with patch.object(mod, "_state_gradient_pair", side_effect=AssertionError("unexpected gradients")):
+        # 直接检查单态梯度入口，这样即使双梯度由缓存上下文触发，也能发现拒绝步的多余计算。
+        with patch.object(mod, "_state_gradient", side_effect=AssertionError("unexpected gradients")):
             got = solver._evaluate_geometry(
                 1, np.zeros(6), None, None, (1, 2), None, None, accept_trial=accept,
             )

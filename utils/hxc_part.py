@@ -8,7 +8,7 @@ import sys
 import threading
 from pyscf.dft import libxc, numint, xc_deriv
 from pyscf import lib
-from pyscf.dft import numint2c, roks
+from pyscf.dft import numint2c
 from pyscf.grad import rks as rks_grad
 from pyscf.dft.gen_grid import NBINS
 from pyscf.dft.numint import _dot_ao_ao_sparse,_scale_ao_sparse,_tau_dot_sparse
@@ -537,45 +537,46 @@ def _cpu_xc_weighted_density(xctype, rho1sf, kernel_block, weight, method):
         return rho1sf * kernel_block[0, 0] * 2.0 * weight
     return contract("bg,abg->ag", rho1sf, kernel_block * 2.0) * weight
 
-def cache_xc_kernel_sf(mf, mo_coeff, mo_occ, spin=1,max_memory=2000): # for ALDA0
-    '''Compute the fxc_sf, which can be used in SF-TDDFT/TDA
-    '''
-    MGGA_DENSITY_LAPL = False
-    with_lapl = MGGA_DENSITY_LAPL
+def _alda0_density_only(mf, xctype, dtype):
+    # 构造参考核和施加响应要使用一致的密度布局。仅分子 CPU 的实双精度分支
+    # 已与全导数公式逐项核对，周期及 GPU 路径仍按各自的 AO 排列和权重约定处理。
+    return (xctype in ("GGA", "MGGA") and dtype == np.double
+            and not _is_pbc_mf(mf) and not _is_gpu_mf(mf))
+
+
+def cache_xc_kernel_sf(mf, mo_coeff, mo_occ, spin=1, max_memory=2000):
+    """Build the grid-weighted ALDA0 kernel for spin-flip response."""
     ni = mf._numint
     xctype = ni._xc_type(mf.xc)
     if mo_coeff is None or mo_occ is None:
         _, mo_occ, mo_coeff = mf_info(mf)
-
-    ao_deriv = _xc_ao_deriv(xctype, MGGA_DENSITY_LAPL)
 
     if mo_coeff[0].ndim != 2:
         raise ValueError("mo_coeff spin blocks must be two-dimensional")
     if spin != 1:
         raise ValueError("spin must be 1 for the spin-flip XC kernel")
 
-    nao = mo_coeff[0].shape[0]
     dm0 = _make_reference_dm(mf, mo_occ)
     make_rho = ni._gen_rho_evaluator(_system(mf), dm0, hermi=0, with_lapl=False)[0]
-
+    scalar = _alda0_density_only(mf, xctype, np.asarray(dm0).dtype)
+    ao_deriv = 0 if scalar else _xc_ao_deriv(xctype)
     fxc_abs = []
     for ao, mask, weight, coords in _iter_block_data(mf, ni, ao_deriv, max_memory):
-        rhoa = make_rho(0, ao, mask, xctype)
-        rhob = make_rho(1, ao, mask, xctype)
-        if xctype == 'LDA':
-            rho = (rhoa,rhob)
-        else: # GGA
-            rha = np.zeros_like(rhoa)
-            rhb = np.zeros_like(rhob)
-            rha[0] = rhoa[0]
-            rhb[0] = rhob[0]
-            rho = (rha,rhb)
-            rhoa = rhoa[0]
-            rhob = rhob[0]
-        fxc_ab = AldA0(ni, mf, rho, weight, xctype)
-        fxc_abs += list(fxc_ab)
-    fxc_abs = np.asarray(fxc_abs)
-    return fxc_abs
+        if scalar:
+            # ALDA0 将密度梯度和动能密度置零，算出 AO 导数再丢弃没有收益。
+            # "LDA" 仅指定如何取 ρ，求核仍用原泛函，所以要保留 GGA 的 4 行或 MGGA 的 5 行。
+            rho = np.zeros((2, _rks_fxc_ncomp(xctype), weight.size))
+            rho[0, 0] = make_rho(0, ao, mask, "LDA")
+            rho[1, 0] = make_rho(1, ao, mask, "LDA")
+        else:
+            rhoa = make_rho(0, ao, mask, xctype)
+            rhob = make_rho(1, ao, mask, xctype)
+            rho, _ = _alda0_rho_and_denom(np, rhoa, rhob, xctype)
+        # 按网格顺序保留整块，避免逐点创建 Python 对象。响应端按格点偏移切片，
+        # 因此即使两次遍历的块大小不同，权重仍与原格点一一对应。
+        fxc_abs.append(AldA0(ni, mf, rho, weight, xctype))
+    return np.concatenate(fxc_abs) if fxc_abs else np.empty(0)
+
 
 def cache_xc_kernel_sf_mc(self, mf, mol, grids, xc_code, mo_coeff, mo_occ, deriv=2,
                            spin=1, max_memory=2000, *, parallel=False, mcol_grad_shift=0.0):
@@ -610,7 +611,8 @@ def cache_xc_kernel_sf_mc(self, mf, mol, grids, xc_code, mo_coeff, mo_occ, deriv
     return fxc_sf
 
 def _rks_fxc_ncomp(xctype):
-    """Component count used by ``gpu4pyscf.dft.numint.nr_rks_fxc``."""
+    """Density components for ALDA0 and GPU ``nr_rks_fxc``, without Laplacian."""
+    # 此处 with_lapl=False，MGGA 的第五个分量是 τ，不能额外插入拉普拉斯分量。
     return {"LDA": 1, "HF": 1, "GGA": 4, "MGGA": 5}.get(xctype, 4)
 
 
@@ -792,9 +794,9 @@ def _nr_uks_fxc_sf_tda_cpu_common(ni, mf, grids, xc_code, dms, hermi=0,
         raise NotImplementedError('complex density matrix')
 
     xctype = ni._xc_type(xc_code)
-    if (method == "alda0" and xctype == "GGA" and dtype == np.double
-            and isinstance(mf, roks.ROKS) and not _is_pbc_mf(mf)):
-        # ALDA0 depends only on the density component of a GGA transition.
+    if method == "alda0" and _alda0_density_only(mf, xctype, dtype):
+        # 此时核已由原泛函算好并含一次网格权重。只收缩标量跃迁密度，
+        # AO 乘积本身已对称，无需 GGA 的半权重与转置相加，也没有 MGGA 的 τ 项。
         xctype = "LDA"
 
     nao = dms.shape[-1]

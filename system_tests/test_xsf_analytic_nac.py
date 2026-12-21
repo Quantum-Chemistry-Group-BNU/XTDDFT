@@ -216,24 +216,68 @@ def test_xsf_sa0_skips_finite_spin_correction(mol, monkeypatch):
     assert np.isfinite(coupling).all()
 
 
-@pytest.mark.parametrize("fitted", [False, True])
-def test_xsf_davidson_alda0_density_only_matches_gga_response(mol, monkeypatch, fitted):
-    from XTDDFT.utils import hxc_part
+def _full_ao_alda0_response(ni, mf, dms, hermi, vxc, max_memory):
+    """使用原始 AO 导数独立构造参考核与响应，避免两次调用同一标量路径。"""
+    from pyscf.dft import numint
+    from XTDDFT.utils import hxc_part as hxc
 
-    mf = dft.ROKS(mol, xc="PBE0")
+    mol, grids = mf.mol, mf.grids
+    xctype = ni._xc_type(mf.xc)
+    dm0 = hxc._make_reference_dm(mf, hxc.mf_info(mf)[1])
+    ground = ni._gen_rho_evaluator(mol, dm0, hermi=0, with_lapl=False)[0]
+    trial = ni._gen_rho_evaluator(mol, dms, hermi, False, grids)[0]
+    deriv = int(xctype != "LDA")
+    ref = np.zeros_like(dms)
+    start = 0
+    for ao, mask, weight, _ in ni.block_loop(mol, grids, mol.nao, deriv, max_memory):
+        ra, rb = (ground(i, ao, mask, xctype) for i in range(2))
+        rho, _ = hxc._alda0_rho_and_denom(np, ra, rb, xctype)
+        kernel = hxc.AldA0(ni, mf, rho, weight, xctype)
+        # 省去 AO 导数可能改变网格分块，按全局格点偏移核对带权核，避免依赖块边界。
+        np.testing.assert_allclose(vxc[start:start + weight.size], kernel, rtol=0, atol=1e-10)
+        start += weight.size
+        for i in range(len(dms)):
+            tr = trial(i, ao, mask, xctype)
+            if xctype == "LDA":
+                ref[i] += ao.T @ numint._scale_ao(ao, tr * kernel)
+            else:
+                # 原 GGA/MGGA 公式对称化前取半权重，ALDA0 的梯度和 tau 权重为零。
+                wv = np.zeros_like(tr)
+                wv[0] = 0.5 * tr[0] * kernel
+                mat = ao[0].T @ numint._scale_ao(ao, wv[:4])
+                ref[i] += mat + mat.T
+    assert start == vxc.size > 0
+    return ref
+
+
+@pytest.mark.parametrize("reference", [dft.ROKS, dft.UKS])
+@pytest.mark.parametrize("xc", ["svwn", "pbe0", "tpss", "hse06"])
+@pytest.mark.parametrize("fitted", [False, True])
+def test_alda0_density_only_matches_full_ao(reference, xc, fitted):
+    from unittest.mock import patch
+    from XTDDFT.XTDDFT.sf_tda_up import SF_TDA_up
+    from XTDDFT.utils import hxc_part as hxc
+
+    mol = gto.M(atom="C 0 0 0; H 0 0.95 0.15; H 0.1 -0.75 0.65",
+                spin=2, basis="sto-3g", verbose=0)
+    mf = reference(mol, xc=xc)
     if fitted:
-        mf = mf.density_fit()
+        mf = mf.density_fit(auxbasis="weigend")
     mf.grids.level = 1
     mf.run(conv_tol=1e-12)
     assert mf.converged
-    td = XSF_TDA_down(mf, method=0, SA=3, davidson=True, davidson_verbose=False)
-    vind, hdiag = td.gen_tda_operation_sf()
-    trials = np.random.default_rng(73).normal(size=(3, hdiag.size))
-    actual = vind(trials)
-    monkeypatch.setattr(hxc_part.roks, "ROKS", type("UnusedROKS", (), {}))
-    reference = vind(trials)
-    np.testing.assert_allclose(actual, reference, atol=1e-10, rtol=0)
-    assert td.A is None
+    for solver in (XSF_TDA_down, SF_TDA_up):
+        td = solver(mf, method=0, davidson=True, davidson_verbose=False)
+        with patch.object(hxc, "_iter_block_data", wraps=hxc._iter_block_data) as blocks:
+            vind, hdiag = td.gen_tda_operation_sf()
+            trials = np.random.default_rng(73).normal(size=(3, hdiag.size))
+            actual = vind(trials)
+        with patch.object(hxc, "_make_response_vxc", _full_ao_alda0_response):
+            expected = vind(trials)
+        np.testing.assert_allclose(actual, expected, atol=1e-10, rtol=0)
+        # 数值相同无法证明省掉了求导，分别检查参考核与算符响应两次 AO 求值的阶数。
+        assert [call.args[2] for call in blocks.call_args_list] == [0, 0]
+        assert td.A is None
 
 
 def test_xsf_davidson_df_low_rank_delta_a_matches_native_jk(mol, monkeypatch):

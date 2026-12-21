@@ -140,6 +140,9 @@ class AnalyticNAC(lib.StreamObject):
                 # fock_xc 合并 T_ao 和混合核的三个单侧 AO 中心导数。
                 fl, fr, fock_xc, vxc, mixed_xc = _contract_mixed_xc_kernel(
                     mf, spin_coeff, occ, left_ao, right_ao, t_ao, xctype, xc_cache,
+                    # 同一 MECI 构型的三阶参考核与态对无关。传入该缓存后，仍用本态对
+                    # 的 left_ao、right_ao 和 t_ao 收缩，避免复用其他态的响应。
+                    reference_cache=getattr(td, "_meci_xc_blocks", None),
                 )
                 # 对 S = L、R，给 f_xc[D_S] 的 AO 矩阵值加总电荷 J，减同自旋 K_hyb。
                 # V_S^sigma = C^T (f_xc[D_S]^sigma + J[D_S^alpha + D_S^beta]

@@ -19,6 +19,7 @@ from scipy.sparse.linalg import LinearOperator, gmres
 from ..XTDDFT.base import _get_j, _get_jk, _get_k, _is_ks_mf
 from ..XTDDFT.grad._backend import (
     cpu_df_get_jk, cpu_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
+    reference_xc_derivatives,
 )
 from ..XTDDFT.grad.gradient_roks_sc import SC_gradient, _RO2U, _contract_xc_kernel
 from .hxc_part import (
@@ -94,7 +95,8 @@ def _sym(matrix):
     return (matrix + matrix.swapaxes(-1, -2)) * 0.5
 
 
-def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xctype, xc_cache):
+def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xctype, xc_cache,
+                              *, reference_cache=None):
     """在同一次格点循环构造 SC 的 fl、fr、ft、vxc 和 kxc。
 
     对 Y = D_L、D_R、T_AO，二阶核的收缩权重为
@@ -111,8 +113,14 @@ def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xc
 
     mol, ni = mf.mol, mf._numint
 
-    def evaluate(rho):
-        return ni.eval_xc_eff(mf.xc, rho, deriv=3, xctype=xctype)[1:]
+    def evaluate(rho, block, coords):
+        # 与 SC 梯度一样，跳过能量项并按 vxc、fxc、kxc 的顺序取未加权导数。
+        # 只有这些参考量可共享，后续收缩用的左右跃迁密度随态对改变。
+        key = ("longitudinal", block, mf.xc, xctype, 3)
+        return reference_xc_derivatives(
+            reference_cache, key, rho,
+            lambda: ni.eval_xc_eff(mf.xc, rho, deriv=3, xctype=xctype)[1:], coords=coords,
+        )
 
     densities = (_sym(left), _sym(right), fock_density)
     blocks = _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, "spin_conserving", evaluate)
@@ -472,7 +480,8 @@ def _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, channel, evaluate, *, density
     shls_slice, ao_loc = (0, mol.nbas), mol.ao_loc_nr()
     ao_deriv = 1 if xctype == "LDA" else 2
     blocks = ni.block_loop(mol, mf.grids, nao, ao_deriv, mf.max_memory)
-    for block, (ao, mask, weight, _) in enumerate(blocks):
+    # 梯度和 NAC 各自划分网格。传入实际坐标，防止两个同编号的块对应不同格点。
+    for block, (ao, mask, weight, coords) in enumerate(blocks):
         ao_value = ao[0] if xctype == "LDA" else ao
 
         def reference_xc():
@@ -480,8 +489,10 @@ def _xc_grid_blocks(mf, spin_coeff, occ, xc_cache, channel, evaluate, *, density
                 ni.eval_rho2(mol, ao_value, coeff, occupation, mask, xctype, with_lapl=False)
                 for coeff, occupation in zip(spin_coeff, occ)
             ])
-            return evaluate(rho)
+            return evaluate(rho, block, coords)
 
+        # 先查同一次 NAC 的多态对缓存。命中时连参考密度都无需重算，
+        # 未命中才由 evaluate 核对同构型梯度留下的参考块。
         xc = xc_cache.get((channel, block), reference_xc)
 
         def integrate(matrix, field, **kwargs):
@@ -508,11 +519,11 @@ def _contract_xc_derivative(xc, density, rows_by_atom):
 
 
 def _contract_one_electron(hcore_deriv, s1, rows_by_atom, metric, reference, relaxed,
-                          vxc, density_xc, *, use_etfs=False):
+                          vxc, density_xc, *, use_etfs=False, hcore_charge=None):
     """汇总式 (43a)、(45) 及式 (55) 括号内的两项 XC 收缩。
 
     relaxed = P_rel^σ，reference = D^σ，metric = C((γ^{IJ})^T - 2W)C^T。
-    d_h^ξ = Σ_{μν} ḣ_{μν}(P_rel^ch)_{μν}，其中 P_rel^ch = Σ_σ P_rel^σ。
+    d_h^ξ = Σ_{μν} ḣ_{μν}(P_rel^ch)_{μν}，默认 P_rel^ch = Σ_σ P_rel^σ，XSF 可传入含修正的 hcore_charge。
     d_S^ξ = Σ_{μ∈A,ν} s^L_{k,μν} metric[μ,ν]，其中 s1[k,μ,ν] = s^L_{k,μν}。
 
     写 ρ^σ_{rel,z} = Σ_{μν} (P_rel^σ)_{μν} B^z_{μν}。纵向 XC 的两类格点权重为
@@ -526,7 +537,9 @@ def _contract_one_electron(hcore_deriv, s1, rows_by_atom, metric, reference, rel
     if use_etfs:
         # W 已对称，ETF 只去掉显式 AO 重叠项中 γ 的反对称部分，保留轨道响应。
         metric = _sym(metric)
-    charge = relaxed.sum(axis=0)
+    # 仅 ḣ 使用 XSF 合并后的电荷。XC 仍按自旋收缩 relaxed，ETF 仍作用于 metric，
+    # 所以不能把额外的 HF 权重直接加到 relaxed 上。
+    charge = relaxed.sum(axis=0) if hcore_charge is None else hcore_charge
     result = np.asarray([
         np.einsum("xpq,pq->x", hcore_deriv(atom), charge)
         + np.einsum("xpq,pq->x", s1[:, rows], metric[rows])
@@ -574,8 +587,8 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
     ni, mol = mf._numint, mf.mol
     density_only = td.method == 0 and xctype == "GGA"
     if td.method == 0:
-        def evaluate(rho):
-            # ALDA0 在梯度和动能密度分量置零后求值。
+        def evaluate(rho, block, coords):
+            # ALDA0 的梯度和动能密度分量置零，与 MCOL 的三阶核不同，不能共用其缓存。
             if density_only:
                 rho_alda = np.zeros((2, 4, rho.shape[-1]), dtype=rho.dtype)
                 rho_alda[:, 0] = rho
@@ -593,9 +606,15 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
             ni_mc, mf.xc, parallel=parallel, mcol_grad_shift=shift,
         )
 
-        def evaluate(rho):
+        def evaluate(rho, block, coords):
+            # 梯度用总密度和磁化密度求 MCOL 横向核，须先把 (ρα, ρβ) 转到同一表示。
+            # 只复用未加权的 fxc、kxc，跃迁密度和格点权重在本态对的收缩中再引入。
             rho_tmz = np.stack((rho[0] + rho[1], rho[0] - rho[1]))
-            return eval_mc(mf.xc, rho_tmz, deriv=3, xctype=xctype)[2:4]
+            key = ("spin_flip", block, mf.xc, xctype, 3, td.collinear_samples, shift)
+            return reference_xc_derivatives(
+                getattr(td, "_meci_xc_blocks", None), key, rho_tmz,
+                lambda: eval_mc(mf.xc, rho_tmz, deriv=3, xctype=xctype)[2:4], coords=coords,
+            )
 
     left, right = _sym(left), _sym(right)
     transition_xctype = "LDA" if density_only else xctype

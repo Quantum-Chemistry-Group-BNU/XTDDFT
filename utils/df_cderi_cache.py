@@ -373,6 +373,27 @@ def attach_pbc_gamma_cderi_cache(gdf, path, group="pbc_gamma", *, omega=None) ->
         raise
 
 
+def _uninstall_streaming_df_jk(gdf):
+    if not hasattr(gdf, "_xtddft_streaming_original_get_jk"):
+        return
+    original = gdf._xtddft_streaming_original_get_jk
+    paths = gdf._xtddft_streaming_cache_paths
+    # 类方法应由实例重新绑定。直接写回已绑定的 original，会让后续短程浅拷贝
+    # 仍在全程对象上求 J/K。调用方原先在实例上设置的自定义方法则要原样恢复。
+    if getattr(original, "__func__", None) is getattr(type(gdf), "get_jk", False):
+        del gdf.get_jk
+    else:
+        gdf.get_jk = original
+    del gdf._xtddft_streaming_original_get_jk
+    del gdf._xtddft_streaming_cache_paths
+    del gdf._xtddft_streaming_aux_block_size
+    # 继承钩子的短程副本与父对象共享同一个路径字典。按对象身份判断，
+    # 避免误卸载路径相同但由调用者独立安装的接口。
+    for child in getattr(gdf, "_rsh_df", {}).values():
+        if getattr(child, "_xtddft_streaming_cache_paths", None) is paths:
+            _uninstall_streaming_df_jk(child)
+
+
 def prepare_pbc_gamma_df_cderi_cache(gdf, config=None, omega=None, group="pbc_gamma",
                                     *, reuse_build=False):
     """Validate before reuse. A TD solve may reuse its own explicit build across matvecs."""
@@ -383,11 +404,8 @@ def prepare_pbc_gamma_df_cderi_cache(gdf, config=None, omega=None, group="pbc_ga
     if cfg.mode == "off":
         if active is not None:
             active.close()
-        if hasattr(gdf, "_xtddft_streaming_original_get_jk"):
-            gdf.get_jk = gdf._xtddft_streaming_original_get_jk
-            del gdf._xtddft_streaming_original_get_jk
-            del gdf._xtddft_streaming_cache_paths
-            del gdf._xtddft_streaming_aux_block_size
+        # 流式读取每次自行打开文件，即使没有常驻句柄，也要移除钩子及其 Ewald 缓存。
+        _uninstall_streaming_df_jk(gdf)
         return None
     if not getattr(gdf, "is_gamma_point", False):
         return None

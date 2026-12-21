@@ -292,9 +292,15 @@ class AnalyticNAC(lib.StreamObject):
             # 式 (60) 加入 d_h、d_S 及两个格点收缩。
             # 2Σ_{σ,μ∈A,ν} [P_rel^σ[μ,ν] vxc[σ,k,μ,ν] + D^σ[μ,ν] 𝓕_den^L[σ,k,μ,ν]]。
             # 式 (50)–(51) 中 B 是未求导的 AO 积，b 只微分左 AO 中心，2 合并左右两侧。
+            # 同一态对的两项对 ḣ 都是线性收缩，合并权重后每个原子只生成一次 ḣ。
+            # 单独构造 hcore_charge，避免把这项修正带入上面已组装的 J 项或分自旋 XC 项。
+            hcore_charge = relaxed_charge
+            if hf_fock is not None:
+                hf_charge = hf_ao.sum(axis=0) / gap
+                hcore_charge = relaxed_charge + hf_charge
             de = _contract_one_electron(
                 hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
-                relaxed, vxc, density_xc, use_etfs=use_etfs,
+                relaxed, vxc, density_xc, use_etfs=use_etfs, hcore_charge=hcore_charge,
             )
             if delta_v1 is not None:
                 de += _contract_xc_derivative(delta_v1, t_ao, rows_by_atom) / gap
@@ -306,13 +312,10 @@ class AnalyticNAC(lib.StreamObject):
                 + _contract_xc_derivative(fr[None, 1:], left_sym, rows_by_atom)
             ) / gap
 
-            # 固定 C、振幅和表系数，只对修正项 h、J_0、K_0 的 AO 积分求 ∂_ξ。
-            # 式 (59) 以 P_f^σ = U_AO^σ / Δ_IJ 乘全程 HF Fock 的核导数。
+            # 式 (59) 中的 ḣ 已在上方计入。J_0 用已除过一次 Δ_IJ 的总电荷，
+            # K_0 只在同自旋间交换，仍需保留 U_AO^σ / Δ_IJ 的两个自旋分量。
             if hf_fock is not None:
-                hf_charge = hf_ao.sum(axis=0)
-                de += np.asarray([np.einsum("xpq,pq->x", hcore_deriv(a), hf_charge)
-                                  for a in range(mol.natm)]) / gap
-                eri_terms.append((reference_charge[None], hf_charge[None] / gap, None, 1.0))
+                eri_terms.append((reference_charge[None], hf_charge[None], None, 1.0))
                 eri_terms.append((reference_spin_density, hf_ao / gap, _FULL_EXCHANGE, -1.0))
                 # 式 (48) 的独立 ERI 项以 j_BD、k_BD 的非零分块系数乘全程积分导数。
                 for weights, exchange in ((j_weights, None), (k_weights, _FULL_EXCHANGE)):

@@ -229,9 +229,12 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
         )
         if td_grad.base.collinear_samples > 0:
             rho_z = xp.asarray([rho[0] + rho[1], rho[0] - rho[1]])
-            key = (block, xc_code, xctype, deriv, td_grad.base.collinear_samples, shift)
+            # SF-up 与 NAC 共用 (ρα+ρβ, ρα−ρβ) 的参考核。采样和正则化也会改变核值，
+            # 而下方 rho1 依赖具体激发态，只能在各态的梯度中单独计算。
+            key = ("spin_flip", block, xc_code, xctype, deriv, td_grad.base.collinear_samples, shift)
             fxc_sf, kxc_sf = reference_xc_derivatives(
                 cache, key, rho_z, lambda: eval_xc_eff(xc_code, rho_z, deriv, xctype=xctype)[2:4],
+                coords=coords,
             )
             rho1 = ni.eval_rho(eval_mol, ao0, dmvo_block, mask, xctype, hermi=1, with_lapl=False)
             if xctype == 'LDA':

@@ -232,9 +232,12 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
         )
         if td_grad.base.collinear_samples > 0:
             rho_z = xp.asarray([rho[0] + rho[1], rho[0] - rho[1]])
-            key = (block, xc_code, xctype, deriv, td_grad.base.collinear_samples, shift)
+            # 与 NAC 统一使用 (ρα+ρβ, ρα−ρβ)。相同密度在不同采样数或正则化参数下
+            # 仍可能得到不同的 MCOL 导数，所以两项参数都必须进入缓存键。
+            key = ("spin_flip", block, xc_code, xctype, deriv, td_grad.base.collinear_samples, shift)
             fxc_sf, kxc_sf = reference_xc_derivatives(
                 cache, key, rho_z, lambda: eval_xc_eff(xc_code, rho_z, deriv, xctype=xctype)[2:4],
+                coords=coords,
             )
             rho1 = ni.eval_rho(eval_mol, ao0, dmvo_block, mask, xctype, hermi=1, with_lapl=False)
             if xctype == 'LDA':
@@ -588,10 +591,11 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
         vjcao, vkcao = hfc.get_jk(mol, dm, hermi=0)
         vjcao = xp.asarray(vjcao)
         vkcao = xp.asarray(vkcao)
-        vjc = mo_coeff[0].T @ vjcao @ mo_coeff[0]
-        vkc = mo_coeff[0].T @ vkcao @ mo_coeff[0]
+        # 只有 dmS @ vk0 要用完整的 MO 矩阵，且第 0 项对应 scorrao。
+        # 其余 J/K 在下方只投影到指定轨道子块，整批变换会重复计算并占用额外内存。
+        vk0 = mo_coeff[0].T @ vkcao[0] @ mo_coeff[0]
         # T_{pq}^{X}F_{pq}^{S} + T_{pq}^{Y,\sigma}F_{pq}^{HF,\sigma}, X\in {CC,VV,CV}, Y\in {CO,OV}
-        dq = dmS @ vkc[0] + dmHFa @ fockacmo + dmHFb @ fockbcmo
+        dq = dmS @ vk0 + dmHFa @ fockacmo + dmHFb @ fockbcmo
         # next 2 lines use double count dmHFa, dmHFb
         dq[:ni, :] += orbo_a.T @ (vjcao[2] + vjcao[3] - vkcao[2]) @ mo_coeff[0]
         dq[:nc, :] += orbo_b.T @ (vjcao[2] + vjcao[3] - vkcao[3]) @ mo_coeff[0]

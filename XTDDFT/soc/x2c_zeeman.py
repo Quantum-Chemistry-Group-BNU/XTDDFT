@@ -119,8 +119,10 @@ def get_zeeman(myhf, mol, c, origin, backend="auto", debug=False):
             )
 
     coeff = xp.asarray(contr_coeff)
-    h10 = xp.einsum("pi,xpq,qj->xij", coeff, h10, coeff)
-    h11 = xp.einsum("pi,xypq,qj->xyij", coeff, h11, coeff)
+    # 解收缩后 nb 可大于原基组维数 nc。先右乘把一个 AO 轴缩到 nc，再左乘，
+    # 中间矩阵只需 nb×nc，h10 的磁场轴和 h11 的磁场、自旋轴都保持原顺序。
+    h10 = coeff.T @ (h10 @ coeff)
+    h11 = coeff.T @ (h11 @ coeff)
 
     if debug:
         h10_cpu = asnumpy(h10)

@@ -102,7 +102,7 @@ def _estimate_full_mf2e_memory_bytes(nb, dtype=np.float64):
 def _estimate_block_mf2e_memory_bytes(nb,
                                       max_block_ao=_DEFAULT_BLOCK_AO,
                                       nproc=1,
-                                      dtype=np.float64):
+                                      dtype=np.float64, use_1c=False):
     '''
     Estimate the peak memory for block-par. The dominant cost is the temporary
     block integral tensor plus one set of accumulated Gso matrices per worker.
@@ -112,7 +112,11 @@ def _estimate_block_mf2e_memory_bytes(nb,
     block_dominant = (9 + 3) * (block_ao ** 4) * itemsize
     worker_gso = 9 * nb * nb * itemsize
     shared = (12 * nb * nb + 3 * nb * nb * nb) * itemsize
-    workers = max(1, int(nproc))
+    workers = max(1, int(nproc or 1))
+    if use_1c:
+        # 每个进程都会同时持有 ddblk 的 9 个分量和 kblk 的 3 个分量。
+        # 只计一份会低估单中心并行收缩的峰值，导致 auto 选中放不下的块。
+        block_dominant *= workers
     return int((block_dominant + shared + (workers + 1) * worker_gso) * 1.35)
 
 def _estimate_direct_mf2e_memory_bytes(nb,
@@ -129,21 +133,29 @@ def _estimate_direct_mf2e_memory_bytes(nb,
     shared = (21 * nb * nb + 3 * nb * nb * nb) * itemsize
     return int((block_dominant + shared) * 1.35)
 
-def _resolve_mf2e_impl(mf2e_impl, mol, nb, nproc=1, max_block_ao=_DEFAULT_BLOCK_AO):
+def _resolve_mf2e_impl(mf2e_impl, mol, nb, nproc=1, max_block_ao=_DEFAULT_BLOCK_AO, use_1c=False):
     if mf2e_impl != 'auto':
         return mf2e_impl, None, None, None, None
     ao_loc = mol.ao_loc_nr()
     max_shell_ao = int((ao_loc[1:] - ao_loc[:-1]).max())
     estimated = _estimate_full_mf2e_memory_bytes(nb)
-    block_estimated = _estimate_block_mf2e_memory_bytes(nb, max_block_ao, nproc)
+    if use_1c:
+        # 积分器按整壳层取数，单个大壳层就可能超过目标宽度。按实际最宽块估算，
+        # 同时只计有首指标块可分配的进程，避免虚高的内存估计触发串行回退。
+        blocks = _partition_shell_blocks_by_ao(mol, max_block_ao, True)
+        max_block_ao = max(int(ao_loc[j] - ao_loc[i]) for i, j in blocks)
+        nproc = min(nproc or 1, len(blocks))
+    block_estimated = _estimate_block_mf2e_memory_bytes(nb, max_block_ao, nproc, use_1c=use_1c)
     direct_estimated = _estimate_direct_mf2e_memory_bytes(nb, max_shell_ao)
     available = _get_available_memory_bytes()
     if available is None:
         return 'block-par', estimated, block_estimated, direct_estimated, available
-    if estimated < 0.7 * available:
+    # 单中心近似会丢弃全部跨原子项。即使能存下全分子张量，也只算原子内的块。
+    if not use_1c and estimated < 0.7 * available:
         return 'full', estimated, block_estimated, direct_estimated, available
     if block_estimated < 0.7 * available:
         return 'block-par', estimated, block_estimated, direct_estimated, available
+    # 大块放不下时逐组计算四个壳层的积分，缩小工作区并保留调用者的 use_1c 设置。
     if direct_estimated < 0.7 * available:
         return 'direct', estimated, block_estimated, direct_estimated, available
     raise MemoryError(
@@ -195,7 +207,8 @@ def sfx2c1e(t, v, w, s, c):
     x = cs.dot(cl.T.dot(np.linalg.inv(cl.dot(cl.T)))) # ref.(40)
     stilde = s + x.T.dot(m[nao:,nao:].dot(x)) # ref.(39) and here m[nao:,nao:] = t * (.5/c**2) is t·a^2/2
     sih = inv12(s) # s^{-1/2}
-    sh = np.linalg.inv(inv12(s)) # s^{1/2}
+    # 式 (38) 同时需要 S 的正、负半次幂。二者互逆，复用 sih 可省去一次本征分解。
+    sh = np.linalg.inv(sih) # s^{1/2}
     rp = sih.dot(inv12(sih.dot(stilde.dot(sih))).dot(sh)) # ref.(38)
     # ref.(48) of JCP 137, 154114 (2012) 
     l1e = h[:nao,:nao] + h[:nao,nao:].dot(x) + x.T.dot(h[nao:,:nao]) + x.T.dot(h[nao:,nao:].dot(x))
@@ -410,36 +423,25 @@ def get_fso2e_direct(mol,x,rp,pLL,pLS,pSS,use_1c=False,xp=None):
 def _partition_shell_blocks_by_ao(mol,max_block_ao,use_1c=False):
     ao_loc = mol.ao_loc_nr()
     blocks = []
-    sh0 = 0
-    ao0 = ao_loc[0]
-    atom0 = mol.bas_atom(sh0) if use_1c and mol.nbas > 0 else None
-    
     if use_1c:
-        shells = []
-        atoms = []
-        for ia in range(mol.natm): # [i,j] i:atoms, j:shells
-            tmp_shell = [ish for ish in range(mol.nbas) if mol.bas_atom(ish) == ia]
-            tmp_atom = mol.elements[ia]
-            if tmp_atom not in atoms:
-                atoms.append(mol.elements[ia])
-                shells = shells + tmp_shell 
-    else:
-        shells = list(range(mol.nbas))
-    for sh1 in shells:
-        if use_1c and sh1 < shells[-1]+1 and mol.bas_atom(sh1) != atom0: # mol.bas_atom(sh1)!=atom0: can't split same atom shell in different blcok
-            sh1_id = shells.index(sh1)
-            blocks.append((sh0, shells[sh1_id-1]+1)) # next atom, not include sh1
-            sh0 = sh1
-            ao0 = ao_loc[sh0]
-            atom0 = mol.bas_atom(sh0)
-            continue
-        aocur = ao_loc[sh1] - ao0 # how many AO have store
-        if aocur > max_block_ao and sh1 - 1 > sh0 and sh1 < shells[-1]+1: # up to max_block_ao
+        # 同元素也可能使用不同基组。逐原子读取壳层边界，避免套用首个原子的
+        # 分块后漏掉较大基组的尾部，或把相邻原子的壳层并入同一个块。
+        for sh0, end, _, _ in mol.aoslice_by_atom():
+            for sh in range(sh0 + 1, end):
+                if ao_loc[sh + 1] - ao_loc[sh0] > max_block_ao:
+                    blocks.append((sh0, sh))
+                    sh0 = sh
+            # 超宽的单个壳层也要完整保留，空壳层区间则不产生积分任务。
+            if sh0 < end:
+                blocks.append((sh0, end))
+        return blocks
+
+    sh0 = 0
+    for sh1 in range(mol.nbas):
+        if ao_loc[sh1] - ao_loc[sh0] > max_block_ao and sh1 - 1 > sh0:
             blocks.append((sh0, sh1 - 1))
             sh0 = sh1 - 1
-            ao0 = ao_loc[sh0]
-            atom0 = mol.bas_atom(sh0) if use_1c else None
-    blocks.append((sh0, shells[-1] + 1))
+    blocks.append((sh0, mol.nbas))
     return blocks
 
 def _accumulate_gso_block_range(mol,pLL,pLS,pSS,ib0,ib1,max_block_ao,use_1c=False):
@@ -459,20 +461,8 @@ def _accumulate_gso_block_range(mol,pLL,pLS,pSS,ib0,ib1,max_block_ao,use_1c=Fals
             ish0, ish1 = blocks[ib]
             i0, i1 = ao_loc[ish0], ao_loc[ish1]
             di = i1 - i0
-            atom_id = mol.bas_atom(ish0) # find atom id base on ish0
-            atom_name = mol.elements[atom_id] # atom name, and shell id in atom
-            ref_shells = [ish for ish in range(mol.nbas) if mol.bas_atom(ish) == atom_id]
-            atom_shell_id = ref_shells.index(ish0)
-            if use_1c:
-                shifts = []
-                for ia in range(mol.natm): # all atoms
-                    if mol.elements[ia] != atom_name:
-                        continue
-                    atom_shells = [ish for ish in range(mol.nbas) if mol.bas_atom(ish) == ia]
-                    shift = ao_loc[atom_shells[atom_shell_id]] - i0
-                    shifts.append(shift)
-            else:
-                shifts = [0]
+            # 并行任务只划分 i。j、k、l 要遍历同一原子的所有块，否则会漏掉
+            # 分属不同进程的同中心交叉项，例如同一原子上 s 壳层与 p 壳层的耦合。
             for jb in block_ids:
                 jsh0, jsh1 = blocks[jb]
                 j0, j1 = ao_loc[jsh0], ao_loc[jsh1]
@@ -494,26 +484,27 @@ def _accumulate_gso_block_range(mol,pLL,pLS,pSS,ib0,ib1,max_block_ao,use_1c=Fals
                         kblk[0] = ddblk[1,2] - ddblk[2,1]
                         kblk[1] = ddblk[2,0] - ddblk[0,2]
                         kblk[2] = ddblk[0,1] - ddblk[1,0]
-                        for shift in shifts: 
-                            for ic in range(3):
-                                gsoLL[ic, j0+shift:j1+shift, l0+shift:l1+shift] += -2. * np.einsum(
-                                    'lmkn,lk->mn', kblk[ic], pSS[i0+shift:i1+shift,k0+shift:k1+shift]
-                                )
-                                gsoLS[ic, i0+shift:i1+shift, l0+shift:l1+shift] += -np.einsum(
-                                    'mlkn,lk->mn', kblk[ic], pLS[j0+shift:j1+shift,k0+shift:k1+shift]
-                                )
-                                gsoLS[ic, j0+shift:j1+shift, l0+shift:l1+shift] += -np.einsum(
-                                    'lmkn,lk->mn', kblk[ic], pLS[i0+shift:i1+shift,k0+shift:k1+shift]
-                                )
-                                gsoSS[ic, i0+shift:i1+shift, j0+shift:j1+shift] += -2. * np.einsum(
-                                    'mnkl,lk->mn', kblk[ic], pLL[l0+shift:l1+shift,k0+shift:k1+shift]
-                                )
-                                gsoSS[ic, i0+shift:i1+shift, j0+shift:j1+shift] += -2. * np.einsum(
-                                    'mnlk,lk->mn', kblk[ic], pLL[k0+shift:k1+shift,l0+shift:l1+shift]
-                                )
-                                gsoSS[ic, i0+shift:i1+shift, k0+shift:k1+shift] += 2. * np.einsum(
-                                    'mlnk,lk->mn', kblk[ic], pLL[j0+shift:j1+shift,l0+shift:l1+shift]
-                                )
+                        # 同一积分块对 LL、LS、SS 的输出轴不同，切片要跟随各自的自由指标。
+                        # 同一输出块会收到多个壳层组合的贡献，必须累加。
+                        for ic in range(3):
+                            gsoLL[ic, j0:j1, l0:l1] += -2. * np.einsum(
+                                'lmkn,lk->mn', kblk[ic], pSS[i0:i1,k0:k1]
+                            )
+                            gsoLS[ic, i0:i1, l0:l1] += -np.einsum(
+                                'mlkn,lk->mn', kblk[ic], pLS[j0:j1,k0:k1]
+                            )
+                            gsoLS[ic, j0:j1, l0:l1] += -np.einsum(
+                                'lmkn,lk->mn', kblk[ic], pLS[i0:i1,k0:k1]
+                            )
+                            gsoSS[ic, i0:i1, j0:j1] += -2. * np.einsum(
+                                'mnkl,lk->mn', kblk[ic], pLL[l0:l1,k0:k1]
+                            )
+                            gsoSS[ic, i0:i1, j0:j1] += -2. * np.einsum(
+                                'mnlk,lk->mn', kblk[ic], pLL[k0:k1,l0:l1]
+                            )
+                            gsoSS[ic, i0:i1, k0:k1] += 2. * np.einsum(
+                                'mlnk,lk->mn', kblk[ic], pLL[j0:j1,l0:l1]
+                            )
     return gsoLL,gsoLS,gsoSS
 
 def _init_gso_direct_par_worker(mol,pLL,pLS,pSS,use_1c=False,num_threads=1):
@@ -721,7 +712,8 @@ def get_soDKH1_somf(myhf,
     include_mf2e : bool, default=True
         Include two-electron spin-orbit mean-field (SOMF) terms.
     mf2e_impl : {'auto', 'full', 'direct', 'direct-par', 'block-par'}, default='auto'
-        Two-electron SOMF contraction strategy.
+        Two-electron SOMF contraction strategy. CPU one-center auto mode
+        uses per-atom blocks or falls back to direct under memory pressure.
     nproc : int, default=1
         Number of worker processes for parallel CPU SOMF modes.
     use_1c : bool, default=True
@@ -758,8 +750,9 @@ def get_soDKH1_somf(myhf,
                 "multiprocessing impls (direct-par/block-par) are CPU-only"
             )
         else:
+            # X2C 解收缩会改变各原子的 AO 数，选路和实际积分都要用 xmol 的壳层布局。
             resolved_impl, est_full_mem, est_block_mem, est_direct_mem, avail_mem = _resolve_mf2e_impl(
-                mf2e_impl, xmol, nb, nproc
+                mf2e_impl, xmol, nb, nproc, use_1c=use_1c
             )
     logger.info(
         f"get_soDKH1_somf with iop={iop}, SOMF={include_mf2e}, "

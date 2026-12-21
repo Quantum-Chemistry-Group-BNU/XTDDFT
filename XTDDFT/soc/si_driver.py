@@ -412,6 +412,10 @@ class SI_driver():
         count = 0
         n_sum = int((self.dim_hso**2+self.dim_hso)//2)
         progress_stride = max(1, n_sum // 10)
+        # 不同激发根可有相同的 (S, M)。本次构造只缓存与激发态序号无关的 w，
+        # 每个态对的电子矩阵元 h 和跃迁偶极 d 仍须分别计算。
+        factors = {}
+        twice_spin = {label: int(2 * _to_halfint(s)) for label, s in self.str2S.items()}
         for L_index in States_list: # [L_index]: |S->, |GS>, |So>, |S+> Different [SL]
             SL = self.str2S[L_index]
             for Li, L_value in enumerate(self.states[L_index]): # [L_value]: Different eigenvecter for fixed SL
@@ -424,8 +428,13 @@ class SI_driver():
                         h, exitcode = self.make_hso_local(SL,SR,L,R) # <Phi|hm|Phi> without geo-factor w(SL,ML,SR,MR)
                         if self.cal_osc:
                             d = self.make_dm_local(SL,SR,Li,Ri,L,R) # <Phi|Ol|Phi>
-                        for ML in self.xp.arange(-SL,SL+1,1): # Different [ML] for fixed SL
-                            for MR in self.xp.arange(-SR,SR+1,1): # Different [MR] for fixed SR
+                        # 用整数枚举 2M，步长 2 对应 ΔM=1。整数和半整数自旋共用同一循环，
+                        # 计算矩阵位置、选择定则和 Wigner 因子时再换回实际的 M 值。
+                        sl2, sr2 = twice_spin[L_index], twice_spin[R_index]
+                        for ml2 in range(-sl2, sl2 + 1, 2):
+                            ML = ml2 * 0.5
+                            for mr2 in range(-sr2, sr2 + 1, 2):
+                                MR = mr2 * 0.5
                                 igsL, igsR = 0, 0
                                 if L[0] == '|GS>': igsL = 1
                                 if R[0] == '|GS>': igsR = 1
@@ -442,8 +451,11 @@ class SI_driver():
                                         logger.warning(f"exitcode={exitcode}, check hso!")
                                     # check out |M'-M|<=1 condition
                                     if abs(MR-ML)<=1 and abs(SR-SL)<=1:
-                                        # Calculate h*w
-                                        hso[Lpos, Rpos] = h[int(MR-ML)+1]*w(SL,ML,SR,MR)
+                                        # w 含左态相位 (-1)^(S_L-M_L)，交换左右态可能变号，键须保留顺序。
+                                        key = (sl2, ml2, sr2, mr2)
+                                        if key not in factors:
+                                            factors[key] = w(SL, ML, SR, MR)
+                                        hso[Lpos, Rpos] = h[int(MR-ML)+1] * factors[key]
                                     # else:
                                         # hso[Lpos, Rpos] = 0.0
                                     if self.cal_osc:

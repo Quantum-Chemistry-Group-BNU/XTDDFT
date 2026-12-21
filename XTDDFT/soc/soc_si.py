@@ -229,7 +229,9 @@ class SOCSI:
             self.mf,
         )
         mo = self.xp.asarray(_asnumpy(mf_states.mo_coeff))
-        self.Vso_mo = self.xp.einsum("nij,ik,jl->nkl", self.Vso, mo, mo)
+        # 态间跃迁密度沿用 TD 的轨道顺序。用同一组 MO 系数分两次做 Cᵀ Vso C，
+        # 让三个 SOC 分量共用矩阵乘法，截取部分轨道后也无需假设 C 是方阵。
+        self.Vso_mo = mo.T @ (self.Vso @ mo)
 
         tdm_blocks = None
         if self.cal_osc:

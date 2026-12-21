@@ -98,6 +98,10 @@ msgid "**Dense ALDA0** supports LDA, GGA and MGGA spin-flip response. The GGA an
 msgstr "**稠密 ALDA0** 支持 LDA、GGA 和 MGGA 自旋翻转响应。GGA 和 MGGA 路径保留所选泛函，并用密度分量完成横向收缩。对于 HSE06 等屏蔽杂化泛函，稠密和迭代路径传入相同的范围分离参数。"
 
 #: ../../source/guide/performance.md:37
+msgid "**Iterative ALDA0** uses only AO values to build GGA and MGGA spin-flip kernels and responses in real double-precision molecular calculations on CPU. It preserves the chosen functional. Analytic gradients and NACs still evaluate the required AO derivatives."
+msgstr "**迭代 ALDA0** 在分子 CPU 实双精度计算中仅用 AO 函数值构造 GGA 和 MGGA 自旋翻转核与响应，保留所选泛函。解析梯度和 NAC 仍计算所需的 AO 导数。"
+
+#: ../../source/guide/performance.md:38
 msgid ""
 "**MCOL gradient regularization (`mcol_grad_shift`)**: Pass `mcol_grad_shift > 0` (e.g., `1e-6`) "
 "to `SF_TDA_up` or `XSF_TDA_down` on **CPU** paths to regularize vanishing GGA/MGGA density-"
@@ -108,88 +112,114 @@ msgstr ""
 " > 0`（例如 `1e-6`），可在稳定有限差分或解析导数对比时对趋零的 GGA/MGGA 密度梯度不变量进行正则化（GPU MCOL 响应与梯度拒绝 `mcol_grad_shift > "
 "0`）。"
 
-#: ../../source/guide/performance.md:39
+#: ../../source/guide/performance.md:40
 msgid "RI-JK, $\\Delta A$, and XC Derivative Caching"
 msgstr "RI-JK、$\\Delta A$ 与 XC 导数缓存"
 
-#: ../../source/guide/performance.md:41
+#: ../../source/guide/performance.md:42
 msgid "Optimization"
 msgstr "优化项"
 
-#: ../../source/guide/performance.md:41
+#: ../../source/guide/performance.md:42
 msgid "Trigger Conditions"
 msgstr "触发条件"
 
-#: ../../source/guide/performance.md:41
+#: ../../source/guide/performance.md:42
 msgid "Controls / Budget"
 msgstr "控制参数 / 内存预算"
 
-#: ../../source/guide/performance.md:43
+#: ../../source/guide/performance.md:44
 msgid "Occupied-factor RI-JK $\\Delta A$ exchange"
 msgstr "占据因子 RI-JK $\\Delta A$ 交换项"
 
-#: ../../source/guide/performance.md:43
+#: ../../source/guide/performance.md:44
 msgid ""
 "Molecular CPU ROKS `XSF_TDA_down(SA=3)` with in-memory `df.DF` (`only_dfj=False`), double "
 "precision, and zero range separation (`omega == 0`)"
 msgstr "分子 CPU ROKS `XSF_TDA_down(SA=3)`，配合内存态 `df.DF`（`only_dfj=False`）、双精度以及零范围分离参数（`omega == 0`）"
 
-#: ../../source/guide/performance.md:43
+#: ../../source/guide/performance.md:44
 msgid ""
 "Capped at $\\min(128\\,\\mathrm{MiB}, \\text{spare}/4)$; overridden if `delta_a_jk_batch_size` is"
 " set explicitly"
 msgstr "上限为 $\\min(128\\,\\mathrm{MiB}, \\text{spare}/4)$；若显式设置了 `delta_a_jk_batch_size` 则覆盖该上限"
 
-#: ../../source/guide/performance.md:44
+#: ../../source/guide/performance.md:45
 msgid "Screened full-range J/K derivative traversal"
 msgstr "带筛选的全程 J/K 导数遍历"
 
-#: ../../source/guide/performance.md:44
+#: ../../source/guide/performance.md:45
 msgid "Molecular CPU conventional hybrid gradients & native analytic NACs"
 msgstr "分子体系 CPU 常规杂化泛函梯度与原生解析 NAC"
 
-#: ../../source/guide/performance.md:44
+#: ../../source/guide/performance.md:45
 msgid "Automatically used when the density batch fits memory budget"
 msgstr "当密度批次满足内存预算时自动启用"
 
-#: ../../source/guide/performance.md:45
+#: ../../source/guide/performance.md:46
 msgid "MECI reference XC block cache"
 msgstr "MECI 参考态 XC 分块缓存"
 
-#: ../../source/guide/performance.md:45
+#: ../../source/guide/performance.md:46
 msgid "Molecular CPU MECI for `XTDA`, `UTDA`, and MCOL spin-flip pairs"
 msgstr "面向 `XTDA`、`UTDA` 及 MCOL 自旋翻转态对的分子体系 CPU MECI"
 
-#: ../../source/guide/performance.md:45
-msgid ""
-"Shares exact reference XC derivatives between the two state gradients at one geometry (128 MiB "
-"cap)"
-msgstr "在同一几何构型的两个态梯度之间共享精确的参考态 XC 导数（上限 128 MiB）"
-
 #: ../../source/guide/performance.md:46
+msgid "Two excited-state gradients share matching XC blocks at one geometry (up to 128 MiB). ROKS also reuses them in the immediately following analytic NAC."
+msgstr "同一构型的两个激发态梯度共享匹配的 XC 分块（上限 128 MiB）。ROKS 在紧接着的解析 NAC 计算中也会复用这些分块。"
+
+#: ../../source/guide/performance.md:47
 msgid "Analytic NAC XC cache (`_NACXCCache`)"
 msgstr "解析 NAC XC 缓存（`_NACXCCache`）"
 
-#: ../../source/guide/performance.md:46
+#: ../../source/guide/performance.md:47
 msgid "Multi-pair native analytic NAC calls"
 msgstr "多态对原生解析 NAC 调用"
 
-#: ../../source/guide/performance.md:46
+#: ../../source/guide/performance.md:47
 msgid "Reuses reference XC blocks across state pairs"
 msgstr "在多个态对之间复用参考态 XC 分块"
 
-#: ../../source/guide/performance.md:47
+#: ../../source/guide/performance.md:48
 msgid "Davidson matvec & J/K batching"
 msgstr "Davidson 矩阵-向量乘与 J/K 分批"
 
-#: ../../source/guide/performance.md:47
+#: ../../source/guide/performance.md:48
 msgid "Large molecular or PBC Davidson solves"
 msgstr "大型分子或 PBC 体系的 Davidson 求解"
 
-#: ../../source/guide/performance.md:47
+#: ../../source/guide/performance.md:48
 msgid ""
 "`davidson_matvec_batch_size`, `jk_batch_size`, `jk_block_split`, `delta_a_diag_method`, "
 "`delta_a_diag_df_aux_batch_size`"
 msgstr ""
 "`davidson_matvec_batch_size`, `jk_batch_size`, `jk_block_split`, `delta_a_diag_method`, "
 "`delta_a_diag_df_aux_batch_size`"
+
+#: ../../source/guide/performance.md:49
+msgid "Open-shell DF half-transformation"
+msgstr "开壳层 DF 半变换"
+
+#: ../../source/guide/performance.md:49
+msgid "Molecular CPU `XSF_TDA_down` with real double-precision DF integrals in packed lower-triangular form"
+msgstr "分子 CPU 上的 `XSF_TDA_down`，使用按下三角压缩的实双精度 DF 积分"
+
+#: ../../source/guide/performance.md:49
+msgid "`delta_a_diag_method=\"df\"` or `\"auto\"` can build the CO and OV Coulomb diagonals in one pass when memory permits. The default remains `\"response\"`."
+msgstr "内存允许时，`delta_a_diag_method=\"df\"` 或 `\"auto\"` 可一次遍历构造 CO 和 OV 库仑对角元。默认值仍为 `\"response\"`。"
+
+#: ../../source/guide/performance.md:50
+msgid "Streaming DF J/K"
+msgstr "流式 DF J/K"
+
+#: ../../source/guide/performance.md:50
+msgid "Gamma-point HDF5 integral caches"
+msgstr "Γ 点 HDF5 积分缓存"
+
+#: ../../source/guide/performance.md:50
+msgid "With `aux_block_size=None`, each call selects a block size based on the density batch, available RAM and, on GPU, free device memory. The default is one auxiliary row."
+msgstr "`aux_block_size=None` 按本次调用的密度批量、可用主存及 GPU 路径的可用显存确定块大小。默认每块一行辅助积分。"
+
+#: ../../source/guide/performance.md:52
+msgid "CPU one-center SOMF uses per-atom blocks in `auto` mode and falls back to `direct` if the blocks exceed the memory budget."
+msgstr "CPU 单中心 SOMF 的 `auto` 模式按原子分块。分块超出内存预算时改用 `direct`。"

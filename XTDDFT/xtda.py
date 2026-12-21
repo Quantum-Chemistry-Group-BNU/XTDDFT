@@ -284,6 +284,11 @@ class XTDA(XTDDFT_base):
                 apply_delta_a = False
             else:
                 focka_hf, fockb_hf = _get_hf_mo_fock(mf, mo_coeff, mo_occ)
+                # 固定参考态时 ΔF = Fβ−Fα 与 Davidson 试探向量无关。ΔA 只作用在 C→V，
+                # 因而在 vind 外取一次闭壳层 CC 和虚轨道 VV 块即可，开壳层 O 不参与。
+                v0, nc = ctx.nocc_a, ctx.nc
+                delta_vv = fockb_hf[v0:, v0:] - focka_hf[v0:, v0:]
+                delta_cc = fockb_hf[:nc, :nc] - focka_hf[:nc, :nc]
                 # the coefficient \delta A for the Spin-orbital basis
                 factor_a = 0.5 * (1 - xp.sqrt((si + 1) / si) + 1 / (2 * si))
                 factor_b = 0.5 * (-1 + xp.sqrt((si + 1) / si) + 1 / (2 * si))
@@ -360,47 +365,19 @@ class XTDA(XTDDFT_base):
             # 以下仅添加 Delta A：只改 CVa/CVb 的 2x2 通道子矩阵，
             # CO、OV 及其耦合已由上方处理。A[P,Q] 表示输出 P、输入 Q。
             if apply_delta_a:
-                nc, no, nv = ctx.nc, ctx.no, ctx.nv
+                nc, nv = ctx.nc, ctx.nv
+                # α 的占据轨道按 C、O 排列，β 的虚轨道按 O、V 排列。
+                # 从不同轴截出相同的 C→V 空间，才能在两个自旋通道间相加。
                 cv_a = za[:, :nc, :]
                 cv_b = zb[:, :, -nv:]
-                # Delta A[CVa,CVa]
-                v1a[:, :nc, :] += (
-                    factor_a * (
-                        contract("xib,ab->xia", cv_a, fockb_hf[ctx.nocc_a:, ctx.nocc_a:])
-                        - contract("xib,ab->xia", cv_a, focka_hf[ctx.nocc_a:, ctx.nocc_a:])
-                    )
-                    + factor_b * (
-                        contract("xja,ij->xia", cv_a, fockb_hf[:nc, :nc])
-                        - contract("xja,ij->xia", cv_a, focka_hf[:nc, :nc])
-                    )
-                )
-                # Delta A[CVa,CVb]
-                cv_coupling = (
-                    contract("xib,ab->xia", cv_b, fockb_hf[ctx.nocc_a:, ctx.nocc_a:])
-                    - contract("xib,ab->xia", cv_b, focka_hf[ctx.nocc_a:, ctx.nocc_a:])
-                    + contract("xja,ij->xia", cv_b, fockb_hf[:nc, :nc])
-                    - contract("xja,ij->xia", cv_b, focka_hf[:nc, :nc])
-                )
-                v1a[:, :nc, :] -= factor_ab * cv_coupling
-
-                # Delta A[CVb,CVa]
-                v1b[:, :, -nv:] -= factor_ab * (
-                    contract("xib,ab->xia", cv_a, fockb_hf[ctx.nocc_a:, ctx.nocc_a:])
-                    - contract("xib,ab->xia", cv_a, focka_hf[ctx.nocc_a:, ctx.nocc_a:])
-                    + contract("xja,ij->xia", cv_a, fockb_hf[:nc, :nc])
-                    - contract("xja,ij->xia", cv_a, focka_hf[:nc, :nc])
-                )
-                # Delta A[CVb,CVb]
-                v1b[:, :, -nv:] += (
-                    factor_b * (
-                        contract("xib,ab->xia", cv_b, fockb_hf[ctx.nocc_a:, ctx.nocc_a:])
-                        - contract("xib,ab->xia", cv_b, focka_hf[ctx.nocc_a:, ctx.nocc_a:])
-                    )
-                    + factor_a * (
-                        contract("xja,ij->xia", cv_b, fockb_hf[:nc, :nc])
-                        - contract("xja,ij->xia", cv_b, focka_hf[:nc, :nc])
-                    )
-                )
+                # 对每个 Z 只求一次 Z ΔF_VVᵀ 和 ΔF_CC Z。自通道与交叉通道
+                # 只改变系数，先作 Fock 差再收缩可将每批 16 次收缩减到 4 次。
+                va = contract("xib,ab->xia", cv_a, delta_vv)
+                ca = contract("xja,ij->xia", cv_a, delta_cc)
+                vb = contract("xib,ab->xia", cv_b, delta_vv)
+                cb = contract("xja,ij->xia", cv_b, delta_cc)
+                v1a[:, :nc, :] += factor_a * va + factor_b * ca - factor_ab * (vb + cb)
+                v1b[:, :, -nv:] += factor_b * vb + factor_a * cb - factor_ab * (va + ca)
             return xp.hstack([v1a.reshape(nz, -1), v1b.reshape(nz, -1)])
 
         return vind, hdiag

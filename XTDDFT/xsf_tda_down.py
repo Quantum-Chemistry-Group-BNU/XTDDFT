@@ -1,6 +1,8 @@
 """Spin-adapted spin-flip-down TDA (XSF-TDA-down) response solver."""
 
 import math
+from functools import reduce
+from operator import add
 from numbers import Integral
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +30,7 @@ from .base import (
     _get_hf_mo_fock,
     _get_j,
     _get_jk,
+    _get_k,
     _get_mo_fock,
     _get_ovlp,
     _is_gpu4pyscf_df,
@@ -212,7 +215,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         Number of Gauss-Legendre quadrature points used by the MCOL spin-flip
         projection (``method=1`` via ``mcfun``).
     delta_a_jk_batch_size : int, optional
-        Batch size for full-range :math:`\\Delta A` J/K contractions.
+        Maximum densities per call for full-range :math:`\\Delta A` J/K contractions.
     delta_a_diag_j_batch_size : int, optional
         Batch size for diagonal Coulomb contractions in :math:`\\Delta A`.
     df_cache : DFCderiCacheConfig or dict or str, optional
@@ -816,8 +819,9 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                         raise ValueError("Molecular DF loop did not return a CDERI block")
                 return block
 
-            def iter_blocks():
-                kwargs = {} if aux_batch_size is None else {"blksize": aux_batch_size}
+            # 半变换解包后每行需要 nao² 个元素，必须在后端读入前就能缩小批长。
+            def iter_blocks(blksize=aux_batch_size):
+                kwargs = {} if blksize is None else {"blksize": blksize}
                 try:
                     blocks = with_df.loop(**kwargs, unpack=False)
                 except TypeError:
@@ -837,15 +841,18 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             if aux_batch_size is None:
                 aux_batch_size = naux
 
-            def iter_blocks():
-                for l0 in range(0, naux, aux_batch_size):
-                    yield cderi0[l0:min(l0 + aux_batch_size, naux)], 1
+            # 直接读取数组时也遵守同一批长，避免一次解包全部辅助行。
+            def iter_blocks(blksize=aux_batch_size):
+                for l0 in range(0, naux, blksize):
+                    yield cderi0[l0:min(l0 + blksize, naux)], 1
 
             return SimpleNamespace(
                 mo_coeff=mo_coeff,
                 pair_p=tri_p.astype(np.int64, copy=False),
                 pair_q=tri_q.astype(np.int64, copy=False),
                 symmetric_pairs=symmetric_pairs,
+                # 完整 AO² 布局已含两个方向，再按下三角镜像会重复计数。
+                packed_tril=symmetric_pairs,
                 iter_blocks=iter_blocks,
             )
         else:
@@ -858,8 +865,54 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             pair_p=pair_p.astype(np.int64, copy=False),
             pair_q=pair_q.astype(np.int64, copy=False),
             symmetric_pairs=True,
+            # 显式 AO 对表可能稀疏或乱序，即使列数碰巧相同也不能按标准下三角解包。
+            packed_tril=sparse_pair_p is None,
             iter_blocks=iter_blocks,
         )
+
+    def _packed_j_diagonals(self, data, core, open_a, open_b, virtual, pair_limit, aux_limit):
+        # 每次至少投影一个 C 或 V 轨道对应的整组 O。更窄的限制交回原逐对算法。
+        nao, no = open_a.shape
+        if not no or (pair_limit is not None and pair_limit < no):
+            return None
+        width = max(self.nc, self.nv, 1)
+        if pair_limit is not None:
+            width = min(width, pair_limit // no)
+
+        # 半变换只占部分剩余内存，给响应势和 Davidson 子空间留出余量。
+        spare = max(0, getattr(self.mf, "max_memory", 0) - lib.current_memory()[0]) * 1e6
+        budget = min(128 * 1024**2, spare / 4)
+        # 每个辅助行按双精度估算，计入两份压缩行、解包矩阵及新旧半变换和投影的重叠开销。
+        row_bytes = 8 * (nao * (nao + 1) + nao**2 + 2 * nao * no + 2 * width * no)
+        blksize = min(aux_limit or 256, int(budget // row_bytes))
+        if not blksize:
+            return None
+
+        co = np.zeros((self.nc, no))
+        ov = np.zeros((no, self.nv))
+        same_open = np.array_equal(open_a, open_b)
+        for packed, sign in data.iter_blocks(blksize):
+            if not isinstance(packed, np.ndarray) or packed.dtype != np.double:
+                return None
+            # 解包函数会从列数推断维数，必须先排除截断块或多余列。
+            if packed.ndim != 2 or packed.shape[1] != nao * (nao + 1) // 2:
+                raise ValueError("Unexpected packed molecular CDERI shape")
+            # J 对角元只需沿 L 累加带度量符号的投影平方。先算 B_L Oβ，
+            # 再算 Q_CO = Cαᵀ (B_L Oβ)，无需构造每个 MO 对的 AO 系数矩阵。
+            b = lib.unpack_tril(packed)
+            bo = b @ open_b
+            for i in range(0, self.nc, width):
+                q = core[:, i:i+width].T @ bo
+                co[i:i+width] += sign * np.einsum("Liu,Liu->iu", q, q)
+            # 实对称性给出 Q_OV = (B_L Oα)ᵀ Vβ。只有 Oα 与 Oβ 完全相同才能沿用上面的乘积。
+            if not same_open:
+                bo = b @ open_a
+            for a in range(0, self.nv, width):
+                q = bo.transpose(0, 2, 1) @ virtual[:, a:a+width]
+                ov[:, a:a+width] += sign * np.einsum("Lua,Lua->ua", q, q)
+            # 下一块解包时会先分配新矩阵，提前释放本块以免同时驻留两份 nao² 张量。
+            del b, bo
+        return co, ov
 
     def _response_j_diagonals_from_df(
         self, mo_pair_batch_size=None, aux_batch_size=None, _single_device=False
@@ -901,6 +954,15 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         orboa_open = mo_coeff[0][:, _asnumpy(self.occidx_a[nc:nc + no], dtype=np.int64)]
         orbbo = mo_coeff[1][:, _asnumpy(self.viridx_b[:no], dtype=np.int64)]
         orbvv = mo_coeff[1][:, _asnumpy(self.viridx_b[no:], dtype=np.int64)]
+
+        # 仅分子 CPU 的标准压缩下三角能直接解包。周期、稀疏、复数和多设备保留原布局。
+        if (not use_gpu and not _is_gpu_mf(self.mf) and not _is_gpu4pyscf_df(with_df)
+                and mo_coeff.dtype == np.double and getattr(data, "packed_tril", False)):
+            result = self._packed_j_diagonals(
+                data, orbca, orboa_open, orbbo, orbvv, mo_pair_batch_size, aux_batch_size,
+            )
+            if result is not None:
+                return result
 
         total = nc * no + no * nv
         if mo_pair_batch_size is None:
@@ -967,9 +1029,11 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                     aux_batch_size=getattr(self, "delta_a_diag_df_aux_batch_size", 256),
                 )
             except (NotImplementedError, ValueError, AttributeError) as err:
+                # 只有 auto 允许换算法。显式指定 DF 时应让调用者看到积分缺失或布局错误。
                 if method in ("df", "pbc_df"):
                     raise
-                logger.warning("Falling back to response-J diagonal path: {}", err)
+                # 预先格式化异常，确保 loguru 和标准 logging 都能显示回退原因。
+                logger.warning(f"Falling back to response-J diagonal path: {err}")
 
         mo_coeff = _asarray(self.mo_coeff)
         nc, no, nv = self.nc, self.no, self.nv
@@ -1120,26 +1184,33 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
 
         return vind
 
-    def _apply_delta_a_jk_response(self, vresp_hf, dm_hf):
-        batch_size = self.delta_a_jk_batch_size
-        if batch_size is None or dm_hf.shape[0] <= batch_size:
-            return vresp_hf(dm_hf)
+    def _apply_delta_a_jk_response_blocks(self, dm_blocks):
+        # ΔA 来自全程 HF，不能沿用基础响应中按泛函缩放或程分离的交换势。
+        nvec = len(dm_blocks[0])
+        limit = self.delta_a_jk_batch_size
 
-        vj_blocks = []
-        vk_blocks = []
-        for start in range(0, dm_hf.shape[0], batch_size):
-            stop = min(start + batch_size, dm_hf.shape[0])
-            vj_block, vk_block = vresp_hf(dm_hf[start:stop])
-            vj_blocks.append(vj_block)
-            vk_blocks.append(vk_block)
-        arr = get_array_module(vj_blocks[0], vk_blocks[0])
-        return arr.concatenate(vj_blocks, axis=0), arr.concatenate(vk_blocks, axis=0)
+        def apply(get_v, blocks):
+            # 每个来源块都有 nvec 个密度。整批放得下时合并调用，省去重复遍历积分，
+            # 否则按块或按向量切分，确保每次交给 J/K 后端的密度数不超过 limit。
+            if limit is None or limit >= len(blocks) * nvec:
+                v = get_v(self.mf, xp.concatenate(blocks), hermi=0)
+                return xp.split(v, len(blocks))
+            if nvec <= limit:
+                return [get_v(self.mf, dm, hermi=0) for dm in blocks]
+            return [xp.concatenate([
+                get_v(self.mf, dm[i:i + limit], hermi=0)
+                for i in range(0, nvec, limit)
+            ]) for dm in blocks]
 
-    def _apply_delta_a_jk_response_blocks(self, vresp_hf, dm_blocks):
-        return [
-            self._apply_delta_a_jk_response(vresp_hf, dm_block)
-            for dm_block in dm_blocks
-        ]
+        # 来源顺序固定为 CV、CO、OV、OO。表 3 的 J 只用 CO 和 OV，
+        # SA=1 无交换耦合，SA=2 也无需 OO 的交换势。保留空位让各级 SA 共用解包顺序。
+        jco, jov = apply(_get_j, dm_blocks[1:3])
+        kcv = kco = kov = koo = None
+        if self.SA == 2:
+            kcv, kco, kov = apply(_get_k, dm_blocks[:3])
+        elif self.SA == 3:
+            kcv, kco, kov, koo = apply(_get_k, dm_blocks)
+        return ((None, kcv), (jco, kco), (jov, kov), (None, koo))
 
     def _apply_davidson_matvec_batch(self, vind, zs, batch_size=None):
         if batch_size is None:
@@ -1209,7 +1280,6 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         # Delta-A 只用于受限开壳层参考态；UHF/UKS 路径使用基础响应。
         use_delta_a = self.SA > 0 and _asnumpy(self.mf.mo_coeff).ndim != 3
         if use_delta_a:
-            vresp_hf = self.gen_response_sf_delta_A(hermi=0)
             fockA_hf, fockB_hf = _get_hf_mo_fock(self.mf, mo_coeff, mo_occ)
             fockS_hf = (fockB_hf - fockA_hf) * 0.5
             factor1 = xp.sqrt((2 * si + 1) / (2 * si)) - 1
@@ -1272,21 +1342,27 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             # 试探向量从 MO 激发空间变换到 AO transition density。
             use_df_delta = df_delta is not None and zs0.dtype == np.double
             if not use_df_delta:
-                dmov = (
-                    contract("xia,qa,pi->xpq", cv, orbvv.conj(), orbca)
-                    + contract("xiu,qu,pi->xpq", co, orbbo.conj(), orbca)
-                    + contract("xua,qa,pu->xpq", ov, orbvv.conj(), orboa_open)
-                    + contract("xuv,qv,pu->xpq", oo, orbbo.conj(), orboa_open)
-                )
+                # 基础响应只需要密度之和，生成器可逐块释放。ΔA 还要按来源分别求 J/K，
+                # 因此仅在启用修正时保留各块，避免第二次从 MO 变换到 AO。
+                pairs = ((cv, orbca, orbvv), (co, orbca, orbbo),
+                         (ov, orboa_open, orbvv), (oo, orboa_open, orbbo))
+                densities = (contract("xia,qa,pi->xpq", z, right_mo.conj(), left_mo)
+                             for z, left_mo, right_mo in pairs)
+                if use_delta_a:
+                    densities = tuple(densities)
             else:
                 right = (orbvv @ cv.swapaxes(1, 2), orbbo @ co.swapaxes(1, 2),
                          orbvv @ ov.swapaxes(1, 2), orbbo @ oo.swapaxes(1, 2))
                 densities = (orbca @ right[0].swapaxes(1, 2), orbca @ right[1].swapaxes(1, 2),
                              orboa_open @ right[2].swapaxes(1, 2), orboa_open @ right[3].swapaxes(1, 2))
-                dmov = densities[0] + densities[1] + densities[2] + densities[3]
+            # 原位累加会覆盖后面求 K 所需的 CV 密度。即使 SA=2 的 ΔA 不用 OO，
+            # 基础响应仍要包含 OO，所以这里对四块做非原位求和。
+            dmov = reduce(add, densities)
             # 应用 Hartree-Fock/XC 响应势，并投影回四个 MO 激发块。
             v1ao = vresp(dmov)
             vs_cv, vs_co, vs_ov, vs_oo = project_response_blocks(v1ao)
+            # ΔA 打包前释放已投影的整批 AO 密度与势，降低同时驻留的内存。
+            del dmov, v1ao
             # 加入左右作用的 Fock 项，完成基础 TDA 的 A @ x。
             vs_cv += (
                 contract("xiu,ua->xia", co, fb_ov)
@@ -1320,31 +1396,17 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                 dov = xp.zeros_like(ov)
                 doo = xp.zeros_like(oo)
 
-                if use_df_delta:
-                    jk = df_delta(right, densities)
-                else:
-                    densities = (
-                        contract("xia,qa,pi->xpq", cv, orbvv.conj(), orbca),
-                        contract("xiu,qu,pi->xpq", co, orbbo.conj(), orbca),
-                        contract("xua,qa,pu->xpq", ov, orbvv.conj(), orboa_open),
-                        contract("xuv,qv,pu->xpq", oo, orbbo.conj(), orboa_open),
-                    )
-                    jk = None
+                # 低秩 DF 的工作区随向量数增长，积分被替换后原因子也会失效。
+                # 两种情况都用已生成的密度走通用 J/K，避免重新变换或沿用旧积分。
+                jk = df_delta(right, densities) if use_df_delta else None
                 if jk is None:
-                    jk = self._apply_delta_a_jk_response_blocks(vresp_hf, densities)
-                (
-                    (_v1_cv_j, v1_cv_k),
-                    (v1_co_j, v1_co_k),
-                    (v1_ov_j, v1_ov_k),
-                    (_v1_oo_j, v1_oo_k),
-                ) = jk
+                    jk = self._apply_delta_a_jk_response_blocks(densities)
+                (_, kcv), (jco, kco), (jov, kov), (_, koo) = jk
 
-                cv_co_j, co_co_j, ov_co_j, oo_co_j = project_response_blocks(v1_co_j)
-                cv_ov_j, co_ov_j, ov_ov_j, oo_ov_j = project_response_blocks(v1_ov_j)
-                cv_cv_k, co_cv_k, ov_cv_k, oo_cv_k = project_response_blocks(v1_cv_k)
-                cv_co_k, co_co_k, ov_co_k, oo_co_k = project_response_blocks(v1_co_k)
-                cv_ov_k, co_ov_k, ov_ov_k, oo_ov_k = project_response_blocks(v1_ov_k)
-                cv_oo_k, co_oo_k, ov_oo_k, oo_oo_k = project_response_blocks(v1_oo_k)
+                # SA=1 只读 J 的两个同块投影。高阶项按需取交叉块，复用相同的左投影。
+                c_left, o_left = orbca.conj().T, orboa_open.conj().T
+                co_co_j = c_left @ jco @ orbbo
+                ov_ov_j = o_left @ jov @ orbvv
 
                 dcv += (
                     contract("ab,xib->xia", fs_vv, cv)
@@ -1358,6 +1420,17 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                 ) / (2 * si - 1)
 
                 if self.SA > 1:
+                    # 名称按输出块、密度来源块排列。跃迁密度可非对称，反向耦合
+                    # 不能直接转置得到，先保留 K 的左投影供不同右轨道复用。
+                    co_ov_j = c_left @ jov @ orbbo
+                    ov_co_j = o_left @ jco @ orbvv
+                    o_cv, o_co, c_ov = o_left @ kcv, o_left @ kco, c_left @ kov
+                    co_cv_k = c_left @ kcv @ orbbo
+                    ov_cv_k = o_cv @ orbvv
+                    cv_co_k = c_left @ kco @ orbvv
+                    ov_co_k = o_co @ orbvv
+                    cv_ov_k = c_ov @ orbvv
+                    co_ov_k = c_ov @ orbbo
                     dcv += factor1 * (
                         -cv_co_k
                         + contract("av,xiv->xia", fockB_hf[nc + no:, nc:nc + no], co)
@@ -1378,6 +1451,15 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                     dov += (ov_co_j - ov_co_k) / (2 * si - 1)
 
                 if self.SA > 2:
+                    # SA=3 才有 OO 双向耦合。由 OO 出发的项共用 K[OO]，
+                    # 投影到 OO 的项则复用上面 K[CV]、K[CO] 的左投影。
+                    c_oo = c_left @ koo
+                    cv_oo_k = c_oo @ orbvv
+                    co_oo_k = c_oo @ orbbo
+                    ov_oo_k = o_left @ koo @ orbvv
+                    oo_cv_k = o_cv @ orbbo
+                    oo_co_k = o_co @ orbbo
+                    oo_ov_k = o_left @ kov @ orbbo
                     dcv += foo * (
                         -(factor2 - 1) * cv_oo_k
                         + (factor2 / si) * contract("ia,xvv->xia", fs_cv, oo)

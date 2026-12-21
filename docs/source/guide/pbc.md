@@ -63,11 +63,13 @@ install_streaming_df_jk(
     cache_dir="./cderi_cache",
     tag="uks_hse06_ccpvdz",
     omegas=(0.0, -0.11),
-    aux_block_size=1,
+    aux_block_size=None,
     build_cache=True,
     use_gpu=True,
 )
 ```
+
+Use `aux_block_size=None` to size each call from the density batch, available host memory and, on GPU, free device memory. The estimate reserves half the available bytes for scratch space and copies. Unknown capacity selects one row. If a single row exceeds a known budget, reduce the density batch. The default remains one row. Positive integers select a fixed block size. HSE06 short-range exchange uses the `-0.11` file when installed. Missing ranges use the native backend. Ewald overlap and Madelung values are reused only after the current file passes validation.
 
 Cache reuse checks the cell geometry, lattice, basis sets, fitting parameters and signed `omega`. Matching filenames or matrix dimensions alone are insufficient. Pass the following configuration as `df_cache=cache` when constructing a GPU response solver.
 

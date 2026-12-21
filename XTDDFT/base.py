@@ -538,6 +538,12 @@ def _get_k(mf, dm, hermi=0, omega=None):
         gamma_df = bool(getattr(with_df, "is_gamma_point", False))
         if omega is not None and abs(omega) > 1e-14 and gamma_df:
             _ensure_gamma_df(mf, prepare_cache=False)
+            if hasattr(with_df, "_xtddft_streaming_cache_paths"):
+                # 让安装了流式接口的原对象按带符号的 omega 选文件。提前进入 range_coulomb
+                # 会让已有副本绕过接口，或让新副本因收不到 omega 而把短程 K 算成全程 K。
+                out = with_df.get_jk(dm, hermi=hermi, kpts=None, with_j=False, with_k=True,
+                                     omega=omega, exxdiv=getattr(mf, "exxdiv", None))
+                return out[1] if isinstance(out, tuple) else out
             with _cached_range_coulomb(with_df, omega, _get_df_cache_config(mf)) as rsh_df:
                 out = rsh_df.get_jk(
                     dm, hermi=hermi, kpts=None, with_j=False, with_k=True,

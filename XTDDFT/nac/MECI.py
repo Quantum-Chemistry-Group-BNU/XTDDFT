@@ -15,7 +15,8 @@ Implements a two-stage hybrid single-ended MECI strategy for XTDDFT:
 """
 
 import copy
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -119,23 +120,47 @@ def _state_gradient(td, state):
     return np.asarray(_asnumpy(td.nuc_grad_method(state=state).kernel()), dtype=float)
 
 
-def _state_gradient_pair(td, states, *, xc_stats=None, reuse_xc=True):
-    # Share reference-only XC blocks within a single pair of gradients.
+@contextmanager
+def _gradient_pair_scope(td, states, *, xc_stats=None, reuse_xc=True):
+    # 同一构型的两个激发态共享参考密度。只有自旋守恒和正采样 MCOL
+    # 这两条分子 CPU 路径在此处提供可复用的参考 XC 导数。
     spin_conserving = isinstance(td, XTDA) and td.method == 0
     mcol = (isinstance(td, (SF_TDA_up, XSF_TDA_down))
             and td.method == 1 and td.collinear_samples > 0)
     if (not reuse_xc or not (spin_conserving or mcol)
             or min(states) <= 0 or _is_gpu_mf(td.mf) or _is_pbc_mf(td.mf)):
-        return tuple(_state_gradient(td, s) for s in states)
+        yield tuple(_state_gradient(td, s) for s in states)
+        return
 
-    cache = dict(blocks={}, hits=0, misses=0, bytes=0)
+    # 缓存会与轨道响应及 NAC 的临时数组同时驻留，预算最多取剩余内存的四分之一。
+    free = max(0, td.mf.max_memory - lib.current_memory()[0])
+    cache = dict(blocks={}, hits=0, misses=0, bytes=0, budget=free * 1e6 / 4)
+    # 嵌套调用也必须恢复进入本构型前的绑定，避免异常或回退时串用格点。
+    missing = object()
+    previous = getattr(td, "_meci_xc_blocks", missing)
     td._meci_xc_blocks = cache
     try:
-        return tuple(_state_gradient(td, s) for s in states)
+        gradients = tuple(_state_gradient(td, s) for s in states)
+        # 受限参考的梯度和 NAC 采用相同的参考核布局。在 try 内 yield，
+        # 使调用者计算 NAC 时仍能读到缓存。UKS 在 finally 清理后才交回梯度。
+        if isinstance(td.mf, scf.rohf.ROHF):
+            yield gradients
+            return
     finally:
-        del td._meci_xc_blocks
+        if previous is missing:
+            del td._meci_xc_blocks
+        else:
+            td._meci_xc_blocks = previous
+        cache["blocks"].clear()
         if xc_stats is not None:
             xc_stats.update((k, cache[k]) for k in ("hits", "misses", "bytes"))
+    yield gradients
+
+
+def _state_gradient_pair(td, states, *, xc_stats=None, reuse_xc=True):
+    # 单独请求梯度时保持原来的缓存范围和统计接口。
+    with _gradient_pair_scope(td, states, xc_stats=xc_stats, reuse_xc=reuse_xc) as pair:
+        return pair
 
 
 def _state_ds2(td, state):
@@ -479,6 +504,73 @@ class MECIState:
     has_analytic_h: bool = False
 
 
+def _project_geometry(solver, td, rec, P_int, prev_x, prev_y, *, force_gp):
+    """在同一已接受构型上重建分支平面，保留原有能量、跟踪顺序与投影梯度。"""
+    # 正常接受和原地切换 GP 共用投影逻辑，保证两条路径在小能隙或
+    # 缺少解析 NAC 时采用相同的降秩和分支平面更新规则。
+    s_low, s_high = rec.states
+    gap, e_mean = rec.gap, rec.e_mean
+    g_diff_int, g_mean_int = rec.g_diff, rec.g_mean
+    near_seam = force_gp or (gap <= solver.switch_gap)
+    rec.phase = "gp" if near_seam else "approach"
+    h_vec = None
+    has_analytic_h = False
+    bp_source = "penalty"
+
+    if near_seam:
+        if s_low == 0 or s_high == 0:
+            bp_source = "rank1-ref"
+        else:
+            # 分支平面使用能隙加权的 NAC (ΔE·d)。能隙过小时求 d 本身就要除以小量，
+            # 此时跳过解析计算，优先用相邻步的方向更新分支平面。
+            if solver._nac_cls is not None and gap >= solver.nac_gap_tol:
+                try:
+                    d_vec = solver._nac_cls(td, pairs=[(s_low, s_high)]).kernel()[s_low, s_high]
+                    cand_h = P_int @ (gap * np.asarray(d_vec, dtype=float)).ravel()
+                    if np.isfinite(cand_h).all():
+                        # 去掉沿梯度差的分量后仍有独立方向，才能得到秩为 2 的分支平面。
+                        g_norm = float(np.linalg.norm(g_diff_int))
+                        h_perp = (
+                            cand_h - float(np.dot(g_diff_int / g_norm, cand_h)) * (g_diff_int / g_norm)
+                            if g_norm > 1e-12
+                            else cand_h
+                        )
+                        if float(np.linalg.norm(h_perp)) > 1e-8:
+                            h_vec = cand_h
+                            has_analytic_h = True
+                            bp_source = "analytic"
+                except (ValueError, NotImplementedError):
+                    h_vec = None
+            if h_vec is None:
+                h_bpu = _bpu_update(g_diff_int, prev_x, prev_y)
+                if h_bpu is None and prev_y is not None and float(np.linalg.norm(g_diff_int)) > 1e-12:
+                    x_tmp = g_diff_int / float(np.linalg.norm(g_diff_int))
+                    cand = prev_y - float(np.dot(x_tmp, prev_y)) * x_tmp
+                    if float(np.linalg.norm(cand)) > 1e-8:
+                        h_bpu = cand / float(np.linalg.norm(cand))
+                h_vec = h_bpu
+                bp_source = "bpu" if h_vec is not None else "gdv-only"
+
+    h_int = (P_int @ h_vec) if h_vec is not None else None
+    x_hat, y_hat, _, P_IS, bp_rank = _branching_plane_basis(g_diff_int, h_int, P_int)
+
+    # 原地切换也要重新计算收敛指标，approach 的惩罚梯度不能替代 GP 的接缝梯度。
+    if near_seam:
+        g_seam = P_IS @ g_mean_int
+    else:
+        _, g_pen = solver._approach_value_grad(e_mean, gap, g_mean_int, g_diff_int)
+        g_seam = P_int @ g_pen
+
+    rec.g_seam_rms = float(np.sqrt(np.mean(g_seam ** 2)))
+    rec.g_seam_max = float(np.linalg.norm(g_seam.reshape(-1, 3), axis=1).max())
+
+    rec.h_vec = h_int
+    rec.bp_source = bp_source
+    rec.bp_rank = bp_rank
+    rec.has_analytic_h = has_analytic_h
+    return td, rec, x_hat, y_hat, P_int, P_IS
+
+
 class MECI(lib.StreamObject):
     """Single-ended Minimum Energy Conical Intersection (MECI) optimizer.
 
@@ -685,92 +777,41 @@ class MECI(lib.StreamObject):
 
         gap = e_high - e_low
         e_mean = 0.5 * (e_low + e_high)
-        # Trial acceptance only needs the energies; save derivatives for accepted geometries.
+        # 回溯只按能量判定是否接受，拒绝的试探点无需计算梯度或创建参考核缓存。
         if accept_trial is not None and not accept_trial(e_mean, gap):
             return None
-        g_low, g_high = (g.ravel() for g in _state_gradient_pair(td, (s_low, s_high)))
-        g_diff = g_high - g_low
-        g_mean = 0.5 * (g_low + g_high)
+        with _gradient_pair_scope(td, (s_low, s_high)) as pair:
+            g_low, g_high = (g.ravel() for g in pair)
+            g_diff = g_high - g_low
+            g_mean = 0.5 * (g_low + g_high)
 
-        P_int, int_rank = _tr_projector(coords_bohr.reshape(natm, 3))
-        g_diff_int = P_int @ g_diff
-        g_mean_int = P_int @ g_mean
+            P_int, int_rank = _tr_projector(coords_bohr.reshape(natm, 3))
+            g_diff_int = P_int @ g_diff
+            g_mean_int = P_int @ g_mean
 
-        near_seam = force_gp or (gap <= self.switch_gap)
-        phase = "gp" if near_seam else "approach"
-        h_vec = None
-        has_analytic_h = False
-        bp_source = "penalty"
-
-        if near_seam:
-            if s_low == 0 or s_high == 0:
-                bp_source = "rank1-ref"
-            else:
-                if self._nac_cls is not None and gap >= self.nac_gap_tol:
-                    try:
-                        d_vec = self._nac_cls(td, pairs=[(s_low, s_high)]).kernel()[s_low, s_high]
-                        cand_h = P_int @ (gap * np.asarray(d_vec, dtype=float)).ravel()
-                        if np.isfinite(cand_h).all():
-                            g_norm = float(np.linalg.norm(g_diff_int))
-                            h_perp = (
-                                cand_h - float(np.dot(g_diff_int / g_norm, cand_h)) * (g_diff_int / g_norm)
-                                if g_norm > 1e-12
-                                else cand_h
-                            )
-                            if float(np.linalg.norm(h_perp)) > 1e-8:
-                                h_vec = cand_h
-                                has_analytic_h = True
-                                bp_source = "analytic"
-                    except (ValueError, NotImplementedError):
-                        h_vec = None
-                if h_vec is None:
-                    h_bpu = _bpu_update(g_diff_int, prev_x, prev_y)
-                    if h_bpu is None and prev_y is not None and float(np.linalg.norm(g_diff_int)) > 1e-12:
-                        x_tmp = g_diff_int / float(np.linalg.norm(g_diff_int))
-                        cand = prev_y - float(np.dot(x_tmp, prev_y)) * x_tmp
-                        if float(np.linalg.norm(cand)) > 1e-8:
-                            h_bpu = cand / float(np.linalg.norm(cand))
-                    h_vec = h_bpu
-                    bp_source = "bpu" if h_vec is not None else "gdv-only"
-
-        h_int = (P_int @ h_vec) if h_vec is not None else None
-        x_hat, y_hat, _, P_IS, bp_rank = _branching_plane_basis(g_diff_int, h_int, P_int)
-
-        if near_seam:
-            g_seam = P_IS @ g_mean_int
-        else:
-            _, g_pen = self._approach_value_grad(e_mean, gap, g_mean_int, g_diff_int)
-            g_seam = P_int @ g_pen
-
-        g_seam_rms = float(np.sqrt(np.mean(g_seam ** 2)))
-        g_seam_max = float(np.linalg.norm(g_seam.reshape(natm, 3), axis=1).max())
-
-        rec = MECIState(
-            step=step,
-            coords_bohr=coords_bohr.copy(),
-            states=(s_low, s_high),
-            e_low=e_low,
-            e_high=e_high,
-            gap=gap,
-            e_mean=e_mean,
-            g_low=g_low,
-            g_high=g_high,
-            g_diff=g_diff_int,
-            g_mean=g_mean_int,
-            h_vec=h_int,
-            g_seam_rms=g_seam_rms,
-            g_seam_max=g_seam_max,
-            step_rms=step_rms,
-            step_max=step_max,
-            ds2_low=_state_ds2(td, s_low),
-            ds2_high=_state_ds2(td, s_high),
-            phase=phase,
-            bp_source=bp_source,
-            bp_rank=bp_rank,
-            int_rank=int_rank,
-            has_analytic_h=has_analytic_h,
-        )
-        return td, rec, x_hat, y_hat, P_int, P_IS
+            rec = MECIState(
+                step=step,
+                coords_bohr=coords_bohr.copy(),
+                states=(s_low, s_high),
+                e_low=e_low,
+                e_high=e_high,
+                gap=gap,
+                e_mean=e_mean,
+                g_low=g_low,
+                g_high=g_high,
+                g_diff=g_diff_int,
+                g_mean=g_mean_int,
+                h_vec=None,
+                g_seam_rms=np.nan,
+                g_seam_max=np.nan,
+                step_rms=step_rms,
+                step_max=step_max,
+                ds2_low=_state_ds2(td, s_low),
+                ds2_high=_state_ds2(td, s_high),
+                int_rank=int_rank,
+            )
+            # 投影可能触发解析 NAC，须在退出双梯度的缓存作用域之前完成。
+            return _project_geometry(self, td, rec, P_int, prev_x, prev_y, force_gp=force_gp)
 
     def _approach_value(self, e_mean, gap, sigma):
         return e_mean + sigma * (gap ** 2) / (gap + self.approach_alpha)
@@ -1000,9 +1041,11 @@ class MECI(lib.StreamObject):
                 if not in_gp:
                     force_gp = True
                     logger.note(self, "Switching stalled approach phase to GP at step %d", step)
-                    _, prev_rec, prev_x, prev_y, P_int, prev_P_IS = self._evaluate_geometry(
-                        step - 1, coords, prev_td, prev_dm, prev_rec.states, prev_x, prev_y,
-                        force_gp=True,
+                    # 六次试探都被拒绝，当前坐标、态序和双梯度仍属于上一个接受点。
+                    # 投影会写回收敛指标，需复制记录以保留历史。沿用无位移时的步长标记。
+                    stalled = replace(prev_rec, step=step - 1, step_rms=np.inf, step_max=np.inf)
+                    _, prev_rec, prev_x, prev_y, P_int, prev_P_IS = _project_geometry(
+                        self, prev_td, stalled, P_int, prev_x, prev_y, force_gp=True,
                     )
                     B = _initial_model_hessian(self.mol, coords)
                     trust_radius = self.max_step

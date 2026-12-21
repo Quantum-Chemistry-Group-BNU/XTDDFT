@@ -3,13 +3,14 @@
 This module is intentionally narrow: it targets gamma-point GPU4PySCF PBC GDF
 objects whose compressed CDERI tensor has been written by
 XTDDFT.utils.df_cderi_cache.  The J/K contraction reads auxiliary-function
-blocks from HDF5 and never materializes the full CDERI tensor in host memory.
+blocks from HDF5, optionally sized to fit the current density batch and memory.
 """
 
 from __future__ import annotations
 
 from contextlib import nullcontext
 from functools import reduce
+from numbers import Integral
 from pathlib import Path
 from types import MethodType
 
@@ -121,20 +122,83 @@ def _gamma_ewald_terms(
 ):
     """Return gamma-point overlap and Madelung in the requested range context."""
 
-    actual_omega = _omega_key(omega)
-    if actual_omega == 0.0:
+    # 计算 Ewald 常量只需切换晶胞的程分离参数。若在 GDF 上切换，
+    # 后端可能缓存继承流式钩子的短程副本，干扰后续原生 J/K 调用。
+    cell = dfobj.cell
+    with cell.with_range_coulomb(_omega_key(omega)):
         overlap = _gamma_overlap(
-            dfobj.cell, kpts=kpts, use_gpu=use_gpu, int1e_module=int1e_module
+            cell, kpts=kpts, use_gpu=use_gpu, int1e_module=int1e_module
         )
-        madelung = _gamma_madelung(dfobj.cell, tools_module=tools_module)
+        madelung = _gamma_madelung(cell, tools_module=tools_module)
         return overlap, madelung
 
-    with dfobj.range_coulomb(actual_omega) as rsh_df:
-        overlap = _gamma_overlap(
-            rsh_df.cell, kpts=kpts, use_gpu=use_gpu, int1e_module=int1e_module
-        )
-        madelung = _gamma_madelung(rsh_df.cell, tools_module=tools_module)
-        return overlap, madelung
+
+def _validate_aux_block_size(size):
+    # None 由每次收缩按实际负载选批长。bool 虽是整数子类，却不能用来表示行数。
+    if size is not None and (not isinstance(size, Integral) or isinstance(size, bool) or size <= 0):
+        raise ValueError("aux_block_size must be a positive integer or None")
+
+
+def _free_bytes(gdf, xp):
+    host = None
+    try:
+        import psutil
+    except ImportError:
+        pass
+    else:
+        try:
+            host = psutil.virtual_memory().available
+            limit = getattr(gdf, "max_memory", None)
+            if limit is not None:
+                # max_memory 是整个进程的 MB 上限。扣掉已驻留内存后还要受系统可用量约束。
+                host = min(host, int(limit * 1e6) - psutil.Process().memory_info().rss)
+        except (psutil.Error, OSError, RuntimeError):
+            host = None
+    device = None
+    if xp is not np:
+        try:
+            device = xp.cuda.runtime.memGetInfo()[0]
+        except RuntimeError:
+            pass
+    return host, device
+
+
+def _auto_aux_block_size(h5d, dm, with_j, with_k, xp, gdf):
+    # 每个辅助行都要保留压缩积分和展开的 AO 矩阵。对每个密度，J 只需一个投影值，
+    # K 却要一个 nao×nao 中间矩阵，所以相同文件在不同密度批量下能读的行数不同。
+    naux, npair = h5d.shape
+    nset, nao, _ = dm.shape
+    item = np.result_type(h5d.dtype, dm.dtype).itemsize
+    packed = npair * h5d.dtype.itemsize
+    per_row = packed + nao**2 * h5d.dtype.itemsize
+    per_row += nset * item * (int(with_j) + int(with_k) * nao**2)
+    # 预留一半给重排、并发拷贝和库工作区。输出同时有累加矩阵和当前块的结果。
+    output = 2 * (int(with_j) + int(with_k)) * nset * nao**2 * item
+    index = npair * np.dtype(np.int64).itemsize
+    host, device = _free_bytes(gdf, xp)
+    # 主机保留线性索引及行、列索引。GPU 只接收行、列索引与压缩块，
+    # 在设备上解包并收缩，因此批长必须同时满足两侧各自的预算。
+    if xp is np:
+        budgets = [("host", host, 3 * index + output, per_row)]
+    else:
+        budgets = [("host", host, 3 * index, packed),
+                   ("GPU", device, 2 * index + output, per_row)]
+    rows = max(1, naux)
+    for space, free, fixed, cost in budgets:
+        # 容量未知时沿用单行策略。若已知另一侧连一行也放不下，仍要在分配前报错。
+        if free is None:
+            rows = 1
+        elif free // 2 < fixed + cost:
+            raise MemoryError(
+                f"One CDERI row with {nset} density matrices needs {fixed + cost} "
+                f"{space} bytes, budget {max(0, free // 2)}. Reduce the density batch size."
+            )
+        else:
+            rows = min(rows, (free // 2 - fixed) // cost)
+    # 只向下对齐，减少相邻批次重复触及同一个 HDF5 块的机会，不能为对齐突破预算。
+    if h5d.chunks and h5d.chunks[0] <= rows < naux:
+        rows -= rows % h5d.chunks[0]
+    return rows
 
 
 def streaming_jk_from_h5(
@@ -152,11 +216,11 @@ def streaming_jk_from_h5(
 ):
     """Contract J/K using HDF5 auxiliary blocks.
 
+    Set aux_block_size=None to budget auxiliary rows for the current DM batch.
     Supply gdf for input validation. A density matrix alone cannot identify the cell.
     """
 
-    if aux_block_size <= 0:
-        raise ValueError("aux_block_size must be positive")
+    _validate_aux_block_size(aux_block_size)
     if not (with_j or with_k):
         return None, None
 
@@ -165,9 +229,6 @@ def streaming_jk_from_h5(
     nset, nao, nao2 = dm_work.shape
     if nao != nao2:
         raise ValueError("density matrix must be square")
-
-    vj = xp.zeros((nset, nao, nao), dtype=dm_work.dtype) if with_j else None
-    vk = xp.zeros((nset, nao, nao), dtype=dm_work.dtype) if with_k else None
 
     with h5py.File(Path(cache_path), "r") as handle:
         h5g = handle[group]
@@ -179,6 +240,12 @@ def streaming_jk_from_h5(
         file_nao = int(h5g.attrs["nao"])
         if file_nao != nao:
             raise ValueError(f"cache nao {file_nao} does not match DM nao {nao}")
+
+        # 先核对文件和单行预算，避免在已知内存不足时先分配大型输出矩阵。
+        if aux_block_size is None:
+            aux_block_size = _auto_aux_block_size(h5d, dm_work, with_j, with_k, xp, gdf)
+        vj = xp.zeros((nset, nao, nao), dtype=dm_work.dtype) if with_j else None
+        vk = xp.zeros((nset, nao, nao), dtype=dm_work.dtype) if with_k else None
 
         pair_idx = np.asarray(h5g["cderi_idx_pair"], dtype=np.int64)
         rows_np, cols_np = np.divmod(pair_idx, nao)
@@ -199,7 +266,8 @@ def streaming_jk_from_h5(
             if vk_block is not None:
                 vk += vk_block
 
-            del cderi, packed
+            # 块结果已累加。先释放引用，避免下一轮解包时仍占用上一轮的临时矩阵。
+            del cderi, packed, vj_block, vk_block
 
     return _restore_shape(vj, single_dm), _restore_shape(vk, single_dm)
 
@@ -229,6 +297,8 @@ def install_streaming_df_jk(
 ):
     """Build CDERI caches and patch ``mf.with_df.get_jk`` to stream them."""
 
+    # 在创建文件或替换 get_jk 前拒绝非法批长，保留调用者原来的接口。
+    _validate_aux_block_size(aux_block_size)
     with_df = getattr(mf, "with_df", None)
     if with_df is None:
         raise ValueError("mf.with_df is required")
@@ -236,8 +306,8 @@ def install_streaming_df_jk(
         raise NotImplementedError("streaming DF J/K currently supports gamma point only")
 
     from .df_cderi_cache import (
-        DFCderiCacheConfig, _check_gamma_identity, pbc_gamma_cderi_cache_path,
-        prepare_pbc_gamma_df_cderi_cache,
+        DFCderiCacheConfig, _check_gamma_identity, _gamma_identity, pbc_gamma_cderi_cache_path,
+        prepare_pbc_gamma_df_cderi_cache, _uninstall_streaming_df_jk,
     )
 
     config = DFCderiCacheConfig(
@@ -261,10 +331,15 @@ def install_streaming_df_jk(
         with h5py.File(cache_path, "r") as handle:
             _check_gamma_identity(handle["pbc_gamma"], with_df, omega)
 
-    original_get_jk = getattr(with_df, "_xtddft_streaming_original_get_jk", with_df.get_jk)
+    # 等新文件全部通过校验再替换旧接口，防止重装时把旧流式方法当作原生回退入口。
+    _uninstall_streaming_df_jk(with_df)
+    original_get_jk = with_df.get_jk
     setattr(with_df, "_xtddft_streaming_original_get_jk", original_get_jk)
     setattr(with_df, "_xtddft_streaming_cache_paths", cache_paths)
-    setattr(with_df, "_xtddft_streaming_aux_block_size", int(aux_block_size))
+    # 保留 None 到实际调用，安装时还不知道密度个数、数据类型和剩余显存。
+    setattr(with_df, "_xtddft_streaming_aux_block_size", aux_block_size)
+    # 常量只在本次安装内有效，重新安装或卸载时随钩子释放。
+    ewald = {}
 
     def streaming_get_jk(
         self,
@@ -277,17 +352,17 @@ def install_streaming_df_jk(
         omega=None,
         exxdiv=None,
     ):
-        if not _is_gamma_kpts(kpts) or not _is_gamma_kpts(kpts_band):
-            return original_get_jk(
-                dm, hermi, kpts, kpts_band, with_j, with_k, omega=omega, exxdiv=exxdiv
-            )
-
         actual_omega = _omega_key(omega)
         cache_path = cache_paths.get(actual_omega)
-        if cache_path is None:
-            return original_get_jk(
-                dm, hermi, kpts, kpts_band, with_j, with_k, omega=omega, exxdiv=exxdiv
-            )
+        if cache_path is None or not _is_gamma_kpts(kpts) or not _is_gamma_kpts(kpts_band):
+            native = original_get_jk
+            if actual_omega and getattr(native, "__self__", None) is self and hasattr(self, "copy"):
+                # 原生后端按 omega 浅拷贝 GDF。先从无钩子的副本进入原生路径，
+                # 避免短程请求递归进入全程接口，同时保持父对象的流式接口和文件句柄有效。
+                plain = self.copy()
+                _uninstall_streaming_df_jk(plain)
+                native = plain.get_jk
+            return native(dm, hermi, kpts, kpts_band, with_j, with_k, omega=omega, exxdiv=exxdiv)
 
         vj, vk = streaming_jk_from_h5(
             cache_path,
@@ -301,10 +376,20 @@ def install_streaming_df_jk(
             omega=actual_omega,
         )
         if _should_apply_ewald_exxdiv(with_k=with_k, exxdiv=exxdiv):
-            overlap, madelung = _gamma_ewald_terms(
-                self, actual_omega, kpts=kpts, use_gpu=use_gpu
-            )
+            # 同一路径可能已换文件，必须等本次读取重新验证晶胞后再查常量。
+            # 程分离参数影响 Madelung 值，设备上的数组也不能直接跨设备沿用。
             xp = _array_module(use_gpu)
+            device = xp.cuda.runtime.getDevice() if use_gpu else None
+            gamma = (0., 0., 0.) if kpts is None else tuple(np.asarray(kpts).ravel())
+            key = (actual_omega, gamma, device)
+            identity = _gamma_identity(self, actual_omega)
+            if key not in ewald or ewald[key][0] != identity:
+                overlap, madelung = _gamma_ewald_terms(
+                    self, actual_omega, kpts=kpts, use_gpu=use_gpu
+                )
+                ewald[key] = identity, xp.asarray(overlap), xp.asarray(madelung)
+            _, overlap, madelung = ewald[key]
+            # 只有 S 和 Madelung 常量与密度无关，Madelung × S D S 随每个新 D 重算一次。
             vk = _apply_ewald_exxdiv_for_gamma(vk, dm, overlap, madelung, xp)
         return vj, vk
 

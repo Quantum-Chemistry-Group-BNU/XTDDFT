@@ -228,9 +228,12 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                 ni.eval_rho2(eval_mol, ao0, coeff_a, mo_occ[0], mask, xctype, with_lapl=False),
                 ni.eval_rho2(eval_mol, ao0, coeff_b, mo_occ[1], mask, xctype, with_lapl=False),
             ))
+            # 纵向核按 (ρα, ρβ) 求值，不能和总密度、磁化密度表示的横向核混用。
+            # 把导数阶数纳入键，避免 NAC 请求三阶核时误取只有二阶导数的结果。
             key = ("longitudinal", block, xc_code, xctype, deriv)
             return reference_xc_derivatives(
                 gradient_cache, key, rho, lambda: ni.eval_xc_eff(xc_code, rho, deriv, xctype=xctype)[1:],
+                coords=coords,
             )
 
         if xc_cache is None:

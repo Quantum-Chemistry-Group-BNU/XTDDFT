@@ -113,105 +113,109 @@ msgstr ""
 "上无需 GPU4PySCF 运行，而构建新的核外缓存（`build_cache=True`）则需要 GPU4PySCF："
 
 #: ../../source/guide/pbc.md:72
+msgid "Use `aux_block_size=None` to size each call from the density batch, available host memory and, on GPU, free device memory. The estimate reserves half the available bytes for scratch space and copies. Unknown capacity selects one row. If a single row exceeds a known budget, reduce the density batch. The default remains one row. Positive integers select a fixed block size. HSE06 short-range exchange uses the `-0.11` file when installed. Missing ranges use the native backend. Ewald overlap and Madelung values are reused only after the current file passes validation."
+msgstr "设置 `aux_block_size=None` 后，每次调用都根据密度批量、主机可用内存和 GPU 可用显存估算辅助行数。估算时留出一半空间用于临时量和拷贝。无法查询容量时使用单行。若已知预算连一行也容纳不下，请减小密度批量。默认值仍为 1，正整数表示固定行数。安装了 `-0.11` 文件时，HSE06 短程交换使用该文件。未配置的作用范围使用原生后端。每次通过当前文件校验后才会复用 Ewald 重叠矩阵和 Madelung 常量。"
+
+#: ../../source/guide/pbc.md:74
 msgid "Cache reuse checks the cell geometry, lattice, basis sets, fitting parameters and signed `omega`. Matching filenames or matrix dimensions alone are insufficient. Pass the following configuration as `df_cache=cache` when constructing a GPU response solver."
 msgstr "复用缓存时会核对晶胞几何、晶格、基组、拟合参数以及带符号的 `omega`。文件名或矩阵维数相同并不足以确认兼容性。构造 GPU 响应求解器时，可通过 `df_cache=cache` 传入以下配置。"
 
-#: ../../source/guide/pbc.md:78
+#: ../../source/guide/pbc.md:80
 msgid "Use `load` to require an existing compatible cache, `auto` to rebuild missing or incompatible caches, `build` to force a fresh build, or `off` to disable automatic caching. Older files without an identity record need a rebuild."
 msgstr "`load` 要求已存在兼容的缓存，`auto` 在缓存缺失或不兼容时重建，`build` 强制重新构建，`off` 关闭自动缓存。缺少标识记录的旧缓存需要重建。"
 
-#: ../../source/guide/pbc.md:80
+#: ../../source/guide/pbc.md:82
 msgid "Custom Gamma-point writers must cover every AO-pair column exactly once. Blocks may arrive out of order but must share one dtype. Overlaps, gaps and mixed dtypes abort the write. Both Gamma-point and molecular CDERI builders validate the new file before replacing the previous cache."
 msgstr "自定义 Γ 点写入程序必须恰好覆盖每个 AO 对列一次。分块可以乱序提交，但数据类型必须一致。列重叠、缺列或数据类型混用都会中止写入。Γ 点和分子 CDERI 构建程序均在新文件通过校验后才替换旧缓存。"
 
-#: ../../source/guide/pbc.md:82
+#: ../../source/guide/pbc.md:84
 msgid "Periodic Support Matrix"
 msgstr "周期性功能支持矩阵"
 
-#: ../../source/guide/pbc.md:84
+#: ../../source/guide/pbc.md:86
 msgid "PBC Capability"
 msgstr "PBC 功能"
 
-#: ../../source/guide/pbc.md:84
+#: ../../source/guide/pbc.md:86
 msgid "CPU (PySCF PBC)"
 msgstr "CPU（PySCF PBC）"
 
-#: ../../source/guide/pbc.md:84
+#: ../../source/guide/pbc.md:86
 msgid "GPU (GPU4PySCF PBC)"
 msgstr "GPU（GPU4PySCF PBC）"
 
-#: ../../source/guide/pbc.md:84
+#: ../../source/guide/pbc.md:86
 msgid "Notes"
 msgstr "说明"
 
-#: ../../source/guide/pbc.md:86
+#: ../../source/guide/pbc.md:88
 msgid "`XTDA` / `SF_TDA_up` / `XSF_TDA_down` ($\\Gamma$-point)"
 msgstr "`XTDA` / `SF_TDA_up` / `XSF_TDA_down`（$\\Gamma$ 点）"
 
-#: ../../source/guide/pbc.md:86 ../../source/guide/pbc.md:88 ../../source/guide/pbc.md:90
+#: ../../source/guide/pbc.md:88 ../../source/guide/pbc.md:90 ../../source/guide/pbc.md:92
 msgid "Yes"
 msgstr "是"
 
-#: ../../source/guide/pbc.md:86
+#: ../../source/guide/pbc.md:88
 msgid "`with_df.is_gamma_point = True`"
 msgstr "`with_df.is_gamma_point = True`"
 
-#: ../../source/guide/pbc.md:87
+#: ../../source/guide/pbc.md:89
 msgid "Multi-$k$ (`KROKS` / `KUKS`)"
 msgstr "多 $k$ 点（`KROKS` / `KUKS`）"
 
-#: ../../source/guide/pbc.md:87 ../../source/guide/pbc.md:91
+#: ../../source/guide/pbc.md:89 ../../source/guide/pbc.md:93
 msgid "No"
 msgstr "否"
 
-#: ../../source/guide/pbc.md:87
+#: ../../source/guide/pbc.md:89
 msgid "Raises `NotImplementedError`"
 msgstr "抛出 `NotImplementedError`"
 
-#: ../../source/guide/pbc.md:88
+#: ../../source/guide/pbc.md:90
 msgid "Out-of-core CDERI cache build (`pbc_cderi_outcore`)"
 msgstr "核外 CDERI 缓存构建（`pbc_cderi_outcore`）"
 
-#: ../../source/guide/pbc.md:88
+#: ../../source/guide/pbc.md:90
 msgid "No (requires GPU4PySCF)"
 msgstr "否（需要 GPU4PySCF）"
 
-#: ../../source/guide/pbc.md:88
+#: ../../source/guide/pbc.md:90
 msgid "Uses `gpu4pyscf.pbc.df.rsdf_builder`"
 msgstr "使用 `gpu4pyscf.pbc.df.rsdf_builder`"
 
-#: ../../source/guide/pbc.md:89
+#: ../../source/guide/pbc.md:91
 msgid "Streaming JK from existing HDF5 cache"
 msgstr "基于已有 HDF5 缓存的流式 JK"
 
-#: ../../source/guide/pbc.md:89
+#: ../../source/guide/pbc.md:91
 msgid "Yes (`use_gpu=False`)"
 msgstr "是（`use_gpu=False`）"
 
-#: ../../source/guide/pbc.md:89
+#: ../../source/guide/pbc.md:91
 msgid "Yes (`use_gpu=True`)"
 msgstr "是（`use_gpu=True`）"
 
-#: ../../source/guide/pbc.md:89
+#: ../../source/guide/pbc.md:91
 msgid "Patches `mf.with_df.get_jk`"
 msgstr "替换 `mf.with_df.get_jk`"
 
-#: ../../source/guide/pbc.md:90
+#: ../../source/guide/pbc.md:92
 msgid "Symmetry analysis (`spglib`) & NTO cubes"
 msgstr "对称性分析（`spglib`）与 NTO cube 文件"
 
-#: ../../source/guide/pbc.md:90
+#: ../../source/guide/pbc.md:92
 msgid "Partial (cast `td.e`/`td.v` to CPU for symmetry)"
 msgstr "部分支持（对称性分析需将 `td.e`/`td.v` 转为 CPU 数组）"
 
-#: ../../source/guide/pbc.md:90
+#: ../../source/guide/pbc.md:92
 msgid "`pbc_chk_to_molden.py` also provided"
 msgstr "同时提供 `pbc_chk_to_molden.py`"
 
-#: ../../source/guide/pbc.md:91
+#: ../../source/guide/pbc.md:93
 msgid "Analytic gradients / NAC / MECI / SOC-SI"
 msgstr "解析梯度 / NAC / MECI / SOC-SI"
 
-#: ../../source/guide/pbc.md:91
+#: ../../source/guide/pbc.md:93
 msgid "Molecular systems only"
 msgstr "仅限分子体系"
