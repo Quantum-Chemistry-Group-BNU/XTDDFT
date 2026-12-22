@@ -179,6 +179,19 @@ limits before launching Python (`OPENBLAS_NUM_THREADS=1`,
 up to eight workers are selected automatically within PySCF's
 thread budget. `XTDDFT_MCOL_WORKERS=1` restores single-worker mode.
 
+Dense molecular CPU XTDA/UTDA and both spin-flip directions use these
+workers for real double-precision LDA, GGA and MGGA grid contractions.
+Spin-flip solvers support both ALDA0 and MCOL. For 16 cores, set
+`OMP_NUM_THREADS=16` and `XTDDFT_MCOL_WORKERS=16` before launching Python
+and keep the BLAS limits above at one. The contraction limits concurrency
+by the PySCF thread count, available tiles and estimated workspace.
+Without explicit single-thread BLAS limits it processes one tile at a
+time. Same-space scalar kernels can reuse transposed orbital-pair blocks
+even for signed weights. For multicomponent kernels this requires the
+estimated error from kernel asymmetry to stay within the tile's share of
+1e-12 Ha. XTDA always computes the full mixed-spin block. No molecular
+point-group symmetry is required.
+
 For molecular CPU ROKS with `SA=3` and in-memory RI-JK, Davidson can apply
 the full-range Delta-A exchange using occupied-orbital factors. It reuses
 the half-transformed integrals within each solve. It uses the native J/K

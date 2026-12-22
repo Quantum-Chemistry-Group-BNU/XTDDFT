@@ -19,6 +19,7 @@ from .base import (
     _run_davidson,
     _system,
 )
+from ..utils import hxc_part
 from ..utils.hxc_part import gen_response_tda
 from ..utils.backend import _asarray, _asnumpy, backend, contract, get_array_module, require_cupy, set_backend, xp
 from ..utils.unit import ha2eV
@@ -546,6 +547,15 @@ class XTDA(XTDDFT_base):
                     fxc = ni.eval_xc_eff(
                         mf.xc, rho, deriv=2, xctype=self.xctype
                     )[2]
+                    if hxc_part.can_tile(self.mf, ao, mo_coeff, fxc, weight):
+                        # αβ 两侧轨道对空间不同，即使维数相同也要计算整个矩形块。
+                        for k, (s, t) in zip(kernels, ((0, 0), (0, 1), (1, 1))):
+                            right = None if s == t else (orbo[t], orbv[t])
+                            hxc_part.add_xc_block(
+                                k, ao, orbo[s], orbv[s], fxc[s, :, t, :] * weight,
+                                max_memory, ngrids=len(mf.grids.weights), right=right,
+                            )
+                        continue
                     pairs = []
                     for s in range(2):
                         if self.xctype == "LDA":

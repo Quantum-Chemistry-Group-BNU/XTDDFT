@@ -6,6 +6,7 @@ import numpy as np
 from pyscf import ao2mo
 from pyscf.dft import numint2c
 from pyscf.pbc.dft import numint2c as pbc_numint2c
+from ..utils import hxc_part
 from ..utils.hxc_part import (
     cache_xc_kernel_sf_mc,
     gen_response_sf,
@@ -196,25 +197,21 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
                     )[0]
                     max_memory = _response_max_memory(mf, None)
 
-                if with_xc and self.xctype == 'LDA' and not getattr(self, "collinear", False):
-                    ao_deriv = 0
-                    for ao, mask, weight, coords in _iter_block_data(mf, ni, ao_deriv, max_memory, force_cpu=True):
-                        rho0a = make_rho(0, ao, mask, self.xctype)
-                        rho0b = make_rho(1, ao, mask, self.xctype)
-                        rho = (rho0a, rho0b)
+                if with_xc and not getattr(self, "collinear", False) and self.xctype in ('LDA', 'GGA', 'MGGA'):
+                    for ao, mask, weight, coords in _iter_block_data(mf, ni, 0, max_memory, force_cpu=True):
+                        rho = (make_rho(0, ao, mask, 'LDA'), make_rho(1, ao, mask, 'LDA'))
+                        if self.xctype != 'LDA':
+                            # ALDA0 只保留密度，梯度和 MGGA 的动能密度均置零。
+                            ncomp = 5 if self.xctype == 'MGGA' else 4
+                            density = np.zeros((2, ncomp, weight.size))
+                            density[:, 0] = rho
+                            rho = density
                         fxc_ab = AldA0(ni, mf, rho, weight, self.xctype)
-                        a_b2a += construct_xc_b2a(ao, ctx.orbo_b, ctx.orbv_a, fxc_ab)
-
-                elif with_xc and self.xctype in ('GGA', 'MGGA') and not getattr(self, "collinear", False):
-                    ao_deriv = 0
-                    ncomp = 5 if self.xctype == 'MGGA' else 4
-                    for ao, mask, weight, coords in _iter_block_data(mf, ni, ao_deriv, max_memory, force_cpu=True):
-                        # ALDA0 只保留密度，梯度和 MGGA 的动能密度均置零。
-                        rho = np.zeros((2, ncomp, weight.size))
-                        rho[0, 0] = make_rho(0, ao, mask, 'LDA')
-                        rho[1, 0] = make_rho(1, ao, mask, 'LDA')
-                        fxc_ab = AldA0(ni, mf, rho, weight, self.xctype)
-                        a_b2a += construct_xc_b2a(ao, ctx.orbo_b, ctx.orbv_a, fxc_ab)
+                        # ALDA0 的核已含权重，不乘 MCOL 的因子 2。并行设置见 hxc_part._accumulate_pair_tiles。
+                        if hxc_part.can_tile(self.mf, ao, ctx.orbo_b, ctx.orbv_a, fxc_ab):
+                            hxc_part.add_xc_block(a_b2a, ao, ctx.orbo_b, ctx.orbv_a, fxc_ab, max_memory)
+                        else:
+                            a_b2a += construct_xc_b2a(ao, ctx.orbo_b, ctx.orbv_a, fxc_ab)
 
             else:
                 a_b2a = add_hf_a_b2a(a_b2a, mf, ctx.orbo_b, ctx.orbv_a, ctx.nc, ctx.nv, hyb=1)
@@ -273,47 +270,12 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
                         max_memory=max_memory,
                         mcol_grad_shift=getattr(self, "mcol_grad_shift", 0.0),
                     )[2]
-                    p0, p1 = 0, 0
-                    if self.xctype == 'LDA':
-                        ao_deriv = 0
-                        for ao, mask, weight, coords in _iter_block_data(mf, ni0, ao_deriv, max_memory, force_cpu=True):
-                            p0 = p1
-                            p1 += weight.shape[0]
-                            wfxc = fxc[0, 0][..., p0:p1] * weight
-                            rho_o_b = contract('rp,pi->ri', ao, ctx.orbo_b)
-                            rho_v_a = contract('rp,pi->ri', ao, ctx.orbv_a)
-                            rho_ov_b2a = contract('ri,ra->ria', rho_o_b, rho_v_a)
-                            w_ov = contract('ria,r->ria', rho_ov_b2a, wfxc * 2.0)
-                            iajb = contract('ria,rjb->iajb', rho_ov_b2a, w_ov)
-                            a_b2a += iajb
-                    elif self.xctype == 'GGA':
-                        ao_deriv = 1
-                        for ao, mask, weight, coords in _iter_block_data(mf, ni, ao_deriv, max_memory, force_cpu=True):
-                            p0 = p1
-                            p1 += weight.shape[0]
-                            wfxc = fxc[..., p0:p1] * weight
-                            rho_o_b = contract('xrp,pi->xri', ao, ctx.orbo_b)
-                            rho_v_a = contract('xrp,pi->xri', ao, ctx.orbv_a)
-                            rho_ov_b2a = contract('xri,ra->xria', rho_o_b, rho_v_a[0])
-                            rho_ov_b2a[1:4] += contract('ri,xra->xria', rho_o_b[0], rho_v_a[1:4])
-                            w_ov = contract('xyr,xria->yria', wfxc * 2.0, rho_ov_b2a)
-                            iajb = contract('xria,xrjb->iajb', w_ov, rho_ov_b2a)
-                            a_b2a += iajb
-                    elif self.xctype == 'MGGA':
-                        ao_deriv = 1
-                        for ao, mask, weight, coords in _iter_block_data(mf, ni, ao_deriv, max_memory, force_cpu=True):
-                            p0 = p1
-                            p1 += weight.shape[0]
-                            wfxc = fxc[..., p0:p1] * weight
-                            rho_ob = contract('xrp,pi->xri', ao, ctx.orbo_b)
-                            rho_va = contract('xrp,pi->xri', ao, ctx.orbv_a)
-                            rho_ov_b2a = contract('xri,ra->xria', rho_ob, rho_va[0])
-                            rho_ov_b2a[1:4] += contract('ri,xra->xria', rho_ob[0], rho_va[1:4])
-                            tau_ov_b2a = contract('xri,xra->ria', rho_ob[1:4], rho_va[1:4]) * 0.5
-                            rho_ov_b2a = np.vstack([rho_ov_b2a, tau_ov_b2a[np.newaxis]])
-                            w_ov = contract('xyr,xria->yria', wfxc * 2.0, rho_ov_b2a)
-                            iajb = contract('xria,xrjb->iajb', w_ov, rho_ov_b2a)
-                            a_b2a += iajb
+                    if self.xctype in ('LDA', 'GGA', 'MGGA'):
+                        lda = self.xctype == 'LDA'
+                        blocks = _iter_block_data(mf, ni0 if lda else ni, 0 if lda else 1,
+                                                  max_memory, force_cpu=True)
+                        hxc_part.add_mcol_blocks(a_b2a, self.mf, blocks, ctx.orbo_b, ctx.orbv_a,
+                                                  fxc, max_memory)
                     elif self.xctype == 'HF':
                         pass
                     elif self.xctype == 'NLC':

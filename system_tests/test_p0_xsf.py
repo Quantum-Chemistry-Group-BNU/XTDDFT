@@ -7,6 +7,69 @@ import pytest
 from pyscf import dft, gto, scf
 
 from XTDDFT.XTDDFT import base, xsf_tda_down as xsf
+from XTDDFT.utils import hxc_part
+
+
+@pytest.mark.parametrize("symmetric", [True, False])
+@pytest.mark.parametrize("ncomp", [4, 5])
+def test_mcol_block(symmetric, ncomp, monkeypatch, mol):
+    # Cover both a partial grid tile and a partial orbital-pair stripe.
+    rng = np.random.default_rng(42)
+    n, no, nv = 1683, 7, 47
+    ao = rng.normal(size=(4, 9, n)).transpose(0, 2, 1)
+    occ, vir = (rng.normal(size=(9, k)) * 0.1 for k in (no, nv))
+    f = rng.normal(size=(ncomp, ncomp, n)) / n
+    weights = rng.normal(size=n)
+    if symmetric:
+        f = f + f.swapaxes(0, 1)
+    o, v = ao @ occ, ao @ vir
+    p = o[:, :, :, None] * v[0, :, None, :]
+    p[1:] += o[0, :, :, None] * v[1:, :, None, :]
+    if ncomp == 5:
+        tau = (o[1:, :, :, None] * v[1:, :, None, :]).sum(axis=0) / 2
+        p = np.concatenate((p, tau[None]))
+    w = np.einsum('xyr,xria->yria', 2 * f * weights, p)
+    expected = np.einsum('yria,yrjb->iajb', w, p, optimize=True)
+    monkeypatch.setattr(hxc_part, "_mcol_xc_workers", lambda: 2)
+    for single in (True, False):
+        monkeypatch.setattr(hxc_part, "_blas_single_threaded", lambda: single)
+        out = np.ones_like(expected)
+        with patch.object(hxc_part, "_pair_product", wraps=hxc_part._pair_product) as mul:
+            blocks = [(ao, None, weights, None)]
+            hxc_part.add_mcol_blocks(out, mol, blocks, occ, vir, f, 256)
+            assert mul.call_count == 2
+            assert all(call.args[2] == symmetric for call in mul.call_args_list)
+        np.testing.assert_allclose(out, 1 + expected, atol=1e-13, rtol=0)
+
+
+@pytest.mark.parametrize("nv", [43, 47])
+def test_mixed_spin_tiles(nv):
+    # Equal dimensions do not imply symmetry for different spin channels.
+    rng = np.random.default_rng(29)
+    ao = rng.normal(size=(17, 9))
+    occ, vir, occ_b, vir_b = (rng.normal(size=(9, n)) * .1 for n in (7, 47, 7, nv))
+    weights = rng.normal(size=len(ao))
+    p = np.einsum('ri,ra->ria', ao @ occ, ao @ vir)
+    q = np.einsum('ri,ra->ria', ao @ occ_b, ao @ vir_b)
+    expected = np.einsum('ria,r,rjb->iajb', p, weights, q, optimize=True)
+    out = np.zeros_like(expected)
+    hxc_part.add_xc_block(out, ao, occ, vir, weights, 256, right=(occ_b, vir_b))
+    np.testing.assert_allclose(out, expected, atol=1e-13, rtol=0)
+
+
+def test_alda0_pair_tiles(monkeypatch):
+    rng = np.random.default_rng(73)
+    ao = rng.normal(size=(11, 1687)).T
+    occ, vir = (rng.normal(size=(11, n)) * .1 for n in (7, 47))
+    weights = rng.normal(size=len(ao)) / len(ao)
+    weights[::19] = 0
+    expected = xsf.construct_xc_a2b(ao, occ, vir, weights)
+    monkeypatch.setattr(hxc_part, "_mcol_xc_workers", lambda: 2)
+    monkeypatch.setattr(hxc_part, "_blas_single_threaded", lambda: True)
+    for memory in (4, 256):
+        out = np.ones_like(expected)
+        hxc_part.add_xc_block(out, ao, occ, vir, weights, memory)
+        np.testing.assert_allclose(out, 1 + expected, atol=1e-13, rtol=0)
 
 
 @pytest.fixture(scope="module")

@@ -3,9 +3,11 @@
 import numpy as np
 import functools
 import itertools
+import math
 import os
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pyscf.dft import libxc, numint, xc_deriv
 from pyscf import lib
 from pyscf.dft import numint2c
@@ -395,6 +397,13 @@ def __mcfun_fn_eval_xc(ni, xc_code, xctype, rho, deriv, mcol_grad_shift=0.0):
             evfk[order] = xc_deriv.ud2ts(evfk[order])
     return evfk
 
+def _blas_single_threaded():
+    blas = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS")
+    if sys.platform == "darwin":
+        blas += ("VECLIB_MAXIMUM_THREADS",)
+    return all(os.environ.get(v) == "1" for v in blas)
+
+
 def _mcol_xc_workers():
     available = max(1, lib.num_threads())
     requested = os.environ.get("XTDDFT_MCOL_WORKERS")
@@ -403,10 +412,7 @@ def _mcol_xc_workers():
             raise ValueError("XTDDFT_MCOL_WORKERS must be a positive integer")
         return min(available, int(requested))
     # Auto-enable only for launchers that explicitly keep BLAS single-threaded.
-    blas = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS")
-    if sys.platform == "darwin":
-        blas += ("VECLIB_MAXIMUM_THREADS",)
-    return min(available, 8) if all(os.environ.get(v) == "1" for v in blas) else 1
+    return min(available, 8) if _blas_single_threaded() else 1
 
 
 def mcfun_eval_xc_adapter_sf(ni, xc_code, *, parallel=False, mcol_grad_shift=0.0):
@@ -1351,3 +1357,138 @@ def gen_response_sf_mc(mf, mo_coeff=None, mo_occ=None, hermi=0,
                                None, None, fxc, max_memory=max_memory)
         return _add_hybrid_k(mf, v1, dm1, hybrid, hyb, omega, alpha, hermi)
     return vind
+
+
+# Dense XC contractions for molecular TDA response matrices
+
+def can_tile(mf, *arrays):
+    return (not _is_pbc_mf(mf) and not _is_gpu_mf(mf)
+            and all(x.dtype == np.float64 for x in arrays))
+
+
+def _pair_product(w, p, symmetric):
+    """Contract real (grid,channel) rows into a dense orbital-pair matrix."""
+    dim = p.shape[1]
+    if not symmetric or dim <= 320:
+        return w.T @ p
+    out = np.empty((dim, dim))
+    for j in range(0, dim, 320):
+        end = min(j + 320, dim)
+        np.matmul(w[:, j:end].T, p[:, :end], out=out[j:end, :end])
+        out[:j, j:end] = out[j:end, :j].T
+    return out
+
+
+def _accumulate_pair_tiles(out, n, per_point, max_memory, tile):
+    """Bound live partial matrices and reduce them in grid order on the caller."""
+    if not out.size or not n:
+        return
+    # Reserve half the response budget for other live arrays. Each worker
+    # needs one partial matrix, two pair arrays and MO values.
+    budget = int(max_memory * 1e6 / 2 / 8)
+    size = min(1680, n, max(1, (budget - out.size) // per_point))
+    # XTDA、ALDA0 和 MCOL 共用格点线程池配置。四核示例，在启动 Python 前设置
+    # OMP_NUM_THREADS=4 XTDDFT_MCOL_WORKERS=4
+    # OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1
+    # macOS 还需 VECLIB_MAXIMUM_THREADS=1。若未明确限制 BLAS 为单线程，
+    # 外层按顺序处理格点块，避免嵌套并行争用 CPU。这里不改进程的线程设置。
+    workers = _mcol_xc_workers() if _blas_single_threaded() else 1
+    workers = min(workers, math.ceil(n / size),
+                  max(1, budget // (out.size + size * per_point)))
+
+    if workers == 1:
+        for i in range(0, n, size):
+            out += tile(slice(i, i + size)).reshape(out.shape)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for i in range(0, n, workers * size):
+            starts = range(i, min(n, i + workers * size), size)
+            for part in pool.map(tile, (slice(j, j + size) for j in starts)):
+                out += part.reshape(out.shape)
+            del part  # Release the last partial matrix before submitting the next batch.
+
+
+def _pairs(ao, occ, vir, ncomp):
+    """Return contiguous (grid, component, pair) values and MO factors."""
+    if ncomp == 1:
+        o, v = ao @ occ, ao @ vir
+        return (o[:, :, None] * v[:, None, :]).reshape(len(o), 1, -1), o, v
+
+    o = np.ascontiguousarray(ao @ occ)
+    v = np.ascontiguousarray(ao @ vir)
+    m = o.shape[1]
+    p = np.empty((m, ncomp, occ.shape[1], vir.shape[1]))
+    for k in range(4):
+        np.multiply(o[k, :, :, None], v[0, :, None, :], out=p[:, k])
+        if k:
+            p[:, k] += o[0, :, :, None] * v[k, :, None, :]
+    if ncomp == 5:
+        p[:, 4] = 0.5 * np.einsum('xri,xra->ria', o[1:4], v[1:4])
+    return p.reshape(m, ncomp, -1), o, v
+
+
+def _can_mirror(f, o, v, ngrids):
+    # Bound each entry of P.T (F - F.T) P. Raw kernels can be asymmetric
+    # in the density tail where orbital products are negligible.
+    asymmetry = abs(f - f.swapaxes(0, 1))
+    if not asymmetry.any():
+        return True
+    a = np.max(np.abs(o), axis=2)
+    b = np.max(np.abs(v), axis=2)
+    cap = a * b[0]
+    cap[1:] += a[0] * b[1:]
+    if len(f) == 5:
+        cap = np.vstack((cap, 0.5 * (a[1:] * b[1:]).sum(axis=0)))
+    bound = np.einsum('ijr,ir,jr->', asymmetry, cap, cap)
+    return bound <= 1e-12 * f.shape[-1] / ngrids
+
+
+def add_xc_block(out, ao, occ, vir, weighted, max_memory, *, ngrids=None, right=None):
+    """Accumulate P_left.T F P_right for an already weighted XC kernel."""
+    if weighted.ndim == 1:
+        weighted = weighted[None, None, :]
+    ncomp, _, n = weighted.shape
+    no, nv, no_r, nv_r = out.shape
+    left_dim, right_dim = no * nv, no_r * nv_r
+
+    def tile(s):
+        grid = ao[..., s, :]
+        p, o, v = _pairs(grid, occ, vir, ncomp)
+        f = weighted[..., s]
+        # 标量核即使含负权重也满足轨道对交换对称性，无需分子点群对称性。
+        mirror = right is None and (ncomp == 1 or _can_mirror(f, o, v, ngrids))
+        q = p if right is None else _pairs(grid, *right, ncomp)[0]
+        w = p * f[0, 0, :, None, None] if ncomp == 1 else f.transpose(2, 1, 0).copy() @ p
+        return _pair_product(w.reshape(-1, left_dim), q.reshape(-1, right_dim), mirror)
+
+    per_point = ncomp * (2 * left_dim + ncomp + no + nv)
+    if right is not None:
+        per_point += ncomp * (right_dim + no_r + nv_r)
+    _accumulate_pair_tiles(out, n, per_point, max_memory, tile)
+
+
+def add_mcol_blocks(out, mf, blocks, occ, vir, fxc, max_memory):
+    start = 0
+    for ao, _, weight, _ in blocks:
+        end = start + len(weight)
+        f = fxc[..., start:end] * weight
+        f *= 2.0
+        start = end
+        if can_tile(mf, ao, occ, vir, f):
+            add_xc_block(out, ao, occ, vir, f, max_memory, ngrids=fxc.shape[-1])
+        elif ao.ndim == 2:
+            o = contract('rp,pi->ri', ao, occ)
+            v = contract('rp,pa->ra', ao, vir)
+            p = contract('ri,ra->ria', o, v)
+            w = contract('ria,r->ria', p, f[0, 0])
+            out += contract('ria,rjb->iajb', p, w)
+        else:
+            o = contract('xrp,pi->xri', ao, occ)
+            v = contract('xrp,pa->xra', ao, vir)
+            p = contract('xri,ra->xria', o, v[0])
+            p[1:4] += contract('ri,xra->xria', o[0], v[1:4])
+            if f.shape[0] == 5:
+                tau = 0.5 * contract('xri,xra->ria', o[1:4], v[1:4])
+                p = np.vstack((p, tau[None]))
+            w = contract('xyr,xria->yria', f, p)
+            out += contract('yria,yrjb->iajb', w, p)
