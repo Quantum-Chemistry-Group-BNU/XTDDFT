@@ -161,12 +161,16 @@ msgid "MECI reference XC block cache"
 msgstr "MECI 参考态 XC 分块缓存"
 
 #: ../../source/guide/performance.md:46
-msgid "Molecular CPU MECI for `XTDA`, `UTDA`, and MCOL spin-flip pairs"
-msgstr "面向 `XTDA`、`UTDA` 及 MCOL 自旋翻转态对的分子体系 CPU MECI"
+msgid "Separate spin-conserving and MCOL spin-flip gradients"
+msgstr "分别计算的自旋守恒和 MCOL 自旋翻转梯度"
 
 #: ../../source/guide/performance.md:46
-msgid "Two excited-state gradients share matching XC blocks at one geometry (up to 128 MiB). ROKS also reuses them in the immediately following analytic NAC."
-msgstr "同一构型的两个激发态梯度共享匹配的 XC 分块（上限 128 MiB）。ROKS 在紧接着的解析 NAC 计算中也会复用这些分块。"
+msgid "Up to 25% of available RAM or remaining PySCF memory, whichever is smaller. GPU MCOL also caps the cache at 1/8 of available device memory, other GPU paths at 1/4."
+msgstr "缓存上限为系统可用内存和 PySCF 剩余内存预算中较小值的 25%。GPU MCOL 还将缓存限制在可用显存的八分之一以内，其他 GPU 路径为四分之一。"
+
+#: ../../source/guide/performance.md:52
+msgid "GPU MCOL gradients and analytic NACs estimate the grid block size from the AO count, spin samples and available device memory, including reusable CuPy pool space within its limit. The paired calculation reserves cache space first. Smaller blocks can be used if available memory drops. GPU4PySCF installations without the required AO screening helpers use their native grid loop."
+msgstr "GPU MCOL 梯度和解析 NAC 根据 AO 数、自旋采样数和可用显存估算格点块大小。可用显存包含 CuPy 内存池上限内可复用的空间。配对计算先预留缓存，显存减少时可以缩小分块。缺少所需 AO 筛选接口的 GPU4PySCF 版本沿用原生格点循环。"
 
 #: ../../source/guide/performance.md:47
 msgid "Analytic NAC XC cache (`_NACXCCache`)"

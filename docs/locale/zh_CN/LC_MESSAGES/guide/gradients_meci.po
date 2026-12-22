@@ -169,11 +169,8 @@ msgid "MECI checks the full pool of candidate roots for convergence and finite v
 msgstr "MECI 在态追踪前检查所有候选根是否收敛、数值是否有限。如果缓冲区内的根未收敛，请先重新求解响应，再启动优化。自旋守恒交叉点计算中，态号 0 仍表示参考态。"
 
 #: ../../source/guide/gradients_meci.md:88
-msgid ""
-"During molecular CPU MECI optimization, identical reference XC derivative blocks are "
-"automatically shared between the two excited-state gradients at each geometry (bounded to a 128 "
-"MiB cache) for `XTDA`, `UTDA`, and MCOL spin-flip routes."
-msgstr "在分子 CPU MECI 优化过程中，对于 `XTDA`、`UTDA` 及 MCOL 自旋翻转路线，每个几何构型下两个激发态梯度会自动共享相同的参考态 XC 导数块（缓存上限为 128 MiB）。"
+msgid "When gradients run separately, spin-conserving and MCOL spin-flip calculations can reuse matching reference XC blocks at one geometry. The cache uses up to a quarter of the smaller of available system RAM and the unused PySCF memory budget. GPU calculations also respect the available device memory."
+msgstr "分别计算梯度时，自旋守恒和 MCOL 自旋翻转计算可在同一构型下复用匹配的参考态 XC 分块。缓存上限为系统可用内存和 PySCF 剩余内存预算中较小值的四分之一。GPU 计算还受可用显存限制。"
 
 #: ../../source/guide/gradients_meci.md:90
 msgid "Support Matrix"

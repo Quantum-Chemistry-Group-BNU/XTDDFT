@@ -1,18 +1,18 @@
-"""Analytic derivative couplings for molecular CPU ROKS/ROHF XSF-TDA-down.
+"""Analytic derivative couplings for molecular ROKS/ROHF XSF-TDA-down.
 
 注释中的式号对应 xsftda_analytic_nac.pdf。ξ = R[A,k] 是原子 A 的第 k 个笛卡尔坐标。
 """
 
 import numpy as np
-from pyscf import lib, scf
 
-from ..base import _get_hf_mo_fock, _get_jk, _get_mo_fock, _is_gpu_mf, mf_info
-from ..grad._backend import validate_gradient_backend
+from ..base import _get_hf_mo_fock, _get_jk, _get_mo_fock, mf_info
 from ..xsf_tda_down import XSF_TDA_down
+from ...utils.backend import _asnumpy, xp
 from ...utils.hxc_part import b88_excitation_fock
 from ...utils.nac_tools import (
-    _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
-    _contract_xc_derivative, _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
+    _AnalyticNAC, _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
+    _contract_xc_derivative, _nac_integrals, _nac_scf,
+    _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
     _roks_multipliers, _sym, _transition_potential,
 )
 from .nac import _check_solution, _state_pairs
@@ -24,7 +24,7 @@ _FULL_EXCHANGE = (0.0, 1.0, 1.0)
 def _hf_response(mf, density):
     """式 (34) 的 𝒢_HF^σ[Y] = J_0[Y^α + Y^β] - K_0[Y^σ]，输入为两自旋 AO 矩阵。"""
     j, k = _get_jk(mf, density, hermi=1, batch=True)
-    return np.asarray(j).sum(axis=0) - np.asarray(k)
+    return j.sum(axis=0) - k
 
 
 def _delta_weights(td, left, right):
@@ -87,7 +87,7 @@ def _block_amplitudes(td, state, nmo):
         matrices, blocks, ((core, virtual), (core, opened), (opened, virtual), (opened, opened))
     ):
         matrix[holes, particles] = amplitude
-    return blocks, matrices
+    return blocks, xp.asarray(matrices)
 
 
 def _delta_q(mf, coeff, occ, hf_fock, hf_weight, hf_ao, j, k, left, right, left_ao, right_ao):
@@ -100,31 +100,32 @@ def _delta_q(mf, coeff, occ, hf_fock, hf_weight, hf_ao, j, k, left, right, left_
     q = 2 * (hf_weight @ hf_fock + occ[:, :, None] * (
         coeff.T @ _hf_response(mf, hf_ao) @ coeff
     )).sum(axis=0)
-    density = np.concatenate((left_ao, right_ao))
+    density = xp.concatenate((left_ao, right_ao))
     vj, vk = _get_jk(mf, density, hermi=0, batch=True)
-    potential = np.einsum("uv,vij->uij", j, vj[:4]) + np.einsum("uv,vij->uij", k, vk[:4])
+    j, k = xp.asarray(j), xp.asarray(k)
+    potential = xp.einsum("uv,vij->uij", j, vj[:4]) + xp.einsum("uv,vij->uij", k, vk[:4])
     vl = coeff.T @ potential @ coeff
-    potential = np.einsum("uv,vij->uij", j, vj[4:]) + np.einsum("uv,vij->uij", k, vk[4:])
+    potential = xp.einsum("uv,vij->uij", j, vj[4:]) + xp.einsum("uv,vij->uij", k, vk[4:])
     vr = coeff.T @ potential @ coeff
     q += (left @ vr.transpose(0, 2, 1) + left.transpose(0, 2, 1) @ vr
           + right @ vl.transpose(0, 2, 1) + right.transpose(0, 2, 1) @ vl).sum(axis=0)
     return q
 
 
-class AnalyticNAC(lib.StreamObject):
+class AnalyticNAC(_AnalyticNAC):
     """Fixed-grid spin-flip-down derivative couplings in bohr^-1.
 
     Run td.kernel() before constructing AnalyticNAC(td, pairs). State
     labels start at 1 for XSF-TDA roots and 0 denotes the reference.
-    Supported references are real molecular CPU ROKS and conventional
+    Supported references are real molecular ROKS and conventional
     ROHF. Finite-spin roots use the traceless OO projection.
     """
 
     def __init__(self, td, pairs=(0, 1)):
         mf = td.mf
-        validate_gradient_backend(mf)
-        if not isinstance(td, XSF_TDA_down) or _is_gpu_mf(mf) or not isinstance(mf, scf.rohf.ROHF):
-            raise NotImplementedError("Analytic NAC requires molecular CPU ROKS/ROHF XSF-TDA-down")
+        scf = _nac_scf(mf)
+        if not isinstance(td, XSF_TDA_down) or not isinstance(mf, scf.rohf.ROHF):
+            raise NotImplementedError("Analytic NAC requires molecular ROKS/ROHF XSF-TDA-down")
         self.base = td
         self.mol = mf.mol
         self.verbose = self.mol.verbose
@@ -132,17 +133,13 @@ class AnalyticNAC(lib.StreamObject):
         self.pairs = _state_pairs(pairs)
         self.de = None
 
-    def kernel(self, *, use_etfs=False):
-        """Return {(state_i, state_j): array(natm, 3)} for the requested pairs.
-
-        Set use_etfs=True to apply electron translation factors for this call.
-        """
+    def _kernel(self, use_etfs, joint=None):
         self.de = None
         td, mol = self.base, self.mol
         mf = td.mf
         pairs = _state_pairs(self.pairs)
         _check_solution(td, int(pairs.max()))
-        energies, vectors = np.asarray(td.e), np.asarray(td.v)
+        energies, vectors = _asnumpy(td.e), _asnumpy(td.v)
         if np.iscomplexobj(vectors) or np.iscomplexobj(mf.mo_coeff):
             raise NotImplementedError("NAC requires real orbitals and amplitudes")
 
@@ -159,13 +156,9 @@ class AnalyticNAC(lib.StreamObject):
             nc, no = td.nc, td.no
 
             # 式 (10) 的参考 Fock 按 F^σ = C^T F_AO^σ C 回到 MO 基，两自旋共用 C。
-            fock = np.asarray(_get_mo_fock(mf, spin_coeff, occ))
+            fock = xp.asarray(_get_mo_fock(mf, spin_coeff, occ))
 
-            mf_grad = mf.nuc_grad_method()
-            # 式 (46) 的 ḣ 含 AO 和核势中心的位移，式 (44) 的 s1 只微分左侧 AO。
-            hcore_deriv = mf_grad.hcore_generator(mol)
-            s1 = mf_grad.get_ovlp(mol)
-            rows_by_atom = [slice(p0, p1) for p0, p1 in mol.aoslice_by_atom()[:, 2:]]
+            mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
 
             # 式 (9) 的 D^σ = C n^σ C^T；Hartree 用 D^ch = D^α + D^β。
             reference_spin_density = (spin_coeff * occ[:, None, :]) @ spin_coeff.transpose(0, 2, 1)
@@ -184,7 +177,7 @@ class AnalyticNAC(lib.StreamObject):
             hf_fock = None
             if td.fglobal and td.SA:
                 # 式 (16) 的有限自旋权重乘同组轨道上的全程 HF Fock f^σ。
-                hf_fock = np.asarray(_get_hf_mo_fock(mf, spin_coeff, occ))
+                hf_fock = xp.asarray(_get_hf_mo_fock(mf, spin_coeff, occ))
 
         results = {}
         for pair_i, pair_j in pairs:
@@ -196,7 +189,7 @@ class AnalyticNAC(lib.StreamObject):
                 results[i, j] = np.zeros((mol.natm, 3))
                 continue
 
-            gamma = td.transition_density_matrix(state_f=i, state_i=j)
+            gamma = xp.asarray(td.transition_density_matrix(state_f=i, state_i=j))
             # 式 (21) 的第一项为轨道连接权重 γ[q,p]。
             q = gamma.T
             nmo = coeff.shape[1]
@@ -214,7 +207,7 @@ class AnalyticNAC(lib.StreamObject):
             left_ao, right_ao = left_ao_by_block.sum(axis=0), right_ao_by_block.sum(axis=0)
             # 式 (14) 的基础 Fock 权重由未加自旋适配系数的 L、R 构造，α 为空穴，β 为粒子。
             # T_AO^σ = C T^σ C^T，形状从 (2,nmo,nmo) 变为 (2,nao,nao)。
-            t = _sym(np.stack((-right @ left_t, left_t @ right)))
+            t = _sym(xp.stack((-right @ left_t, left_t @ right)))
             t_ao = coeff @ t @ coeff.T
 
             # 式 (30a) 把式 (35) 的三个横向 XC 密度偏导积成 AO 权重。
@@ -222,7 +215,7 @@ class AnalyticNAC(lib.StreamObject):
             # kxc[σ,0] = 𝒥_⊥^σ = Σ_g,z,z′,y w_g ρ_L,z ρ_R,z′ 𝒦′_zz′,σy B^y。
             # 𝒦′_zz′,σy = ∂𝒦_zz′/∂ρ_y^σ。式 (56) 的 1:4 槽用单侧 AO 中心导数 b 替换 B。
             fl, fr, kxc = _contract_mixed_sf_xc(
-                td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache, parallel=True,
+                td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache, parallel=True, joint=joint,
             )
             # 式 (36) 的 V_X = C^T (𝒜_X - K_hyb[D_X]) C。源码的跃迁矩阵按空穴行存放，
             # 所以 vl、vr 存 V_L^T、V_R^T。对 D_L 求导乘 V_R，对 D_R 求导乘 V_L。
@@ -249,6 +242,7 @@ class AnalyticNAC(lib.StreamObject):
             # 式 (34) 的有限自旋轨道偏导加到基础项上，复用 U、j、k 计算显式核导数。
             if hf_fock is not None:
                 hf_weight, j_weights, k_weights = _delta_weights(td, left_blocks, right_blocks)
+                hf_weight = xp.asarray(hf_weight)
                 hf_ao = coeff @ hf_weight @ coeff.T
                 matrix_q += _delta_q(
                     mf, coeff, occ, hf_fock, hf_weight, hf_ao, j_weights, k_weights,
@@ -258,7 +252,7 @@ class AnalyticNAC(lib.StreamObject):
             q = q + matrix_q / gap
             # 式 (40)–(42) 在 VC、VO、OC 块解 HZ = (Q - Q^T)，再对称回代 W。
             # 同一态对的分自旋 AO 权重 Z^{S,σ} 和 MO 乘子 W 用于全部核坐标。
-            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no)
+            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, joint=joint)
             # 式 (45) 的 P_rel^σ = Z^{S,σ} + T_AO^σ / Δ_IJ。
             relaxed = z_ao + t_ao / gap
 
@@ -268,7 +262,7 @@ class AnalyticNAC(lib.StreamObject):
             # f_rel[τ,k,μ,ν] = Σ_g,y u_rel,y^τ b^{y,k}_{μν}，和 D^τ 收缩。
             # u_rel,y^τ = w_g Σ_σ,z ρ_rel,z^σ f_zy^{στ}，ρ_rel,z^σ = Σ_μν P_rel^σ[μ,ν] B^z_{μν}。
             # v、f 在参考密度处求值，k=1,2,3 对应 x、y、z。ROHF 的两项均为零。
-            f_rel, vxc = _nac_xc_kernel(tdro, mf, relaxed, xc_cache)
+            f_rel, vxc = _nac_xc_kernel(tdro, mf, relaxed, xc_cache, joint=joint)
             # 式 (58) 合并两种乘参考密度导数的权重：𝓕_den^L = 𝓕_rel^L + 𝒥_⊥^L / Δ_IJ。
             density_xc = f_rel[:, 1:] + kxc[:, 1:] / gap
 
@@ -283,8 +277,8 @@ class AnalyticNAC(lib.StreamObject):
             if hybrid:
                 transition_left, transition_right = left_ao[None] / gap, right_ao[None]
                 if same_exchange:
-                    k_left = np.concatenate((k_left, transition_left))
-                    k_right = np.concatenate((k_right, transition_right))
+                    k_left = xp.concatenate((k_left, transition_left))
+                    k_right = xp.concatenate((k_right, transition_right))
                 eri_terms.append((k_left, k_right, reference_exchange, -1.0))
                 if not same_exchange:
                     eri_terms.append((transition_left, transition_right, transition_exchange, -1.0))
@@ -299,7 +293,7 @@ class AnalyticNAC(lib.StreamObject):
                 hf_charge = hf_ao.sum(axis=0) / gap
                 hcore_charge = relaxed_charge + hf_charge
             de = _contract_one_electron(
-                hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
+                hcore_overlap, rows_by_atom, metric, reference_spin_density,
                 relaxed, vxc, density_xc, use_etfs=use_etfs, hcore_charge=hcore_charge,
             )
             if delta_v1 is not None:

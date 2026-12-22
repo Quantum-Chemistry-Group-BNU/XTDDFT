@@ -63,12 +63,12 @@ Wrap the reference + response + analytic gradient evaluation with PySCF's `pyscf
 
 ## Single-Ended MECI Optimization
 
-`XTDDFT.XTDDFT.nac.MECI.MECI` (requires Python 3.10+) optimizes Minimum Energy Conical Intersections directly from a completed molecular CPU response object (inheriting the analytic gradient `SA=0` or `SA=3` restriction for restricted `XSF_TDA_down`):
+`XTDDFT.XTDDFT.nac.MECI.MECI` (requires Python 3.10+) optimizes Minimum Energy Conical Intersections directly from a completed molecular CPU or GPU response object (inheriting the analytic gradient `SA=0` or `SA=3` restriction for restricted `XSF_TDA_down`):
 
 ```python
 from XTDDFT.XTDDFT.nac.MECI import MECI
 
-# td is a completed molecular CPU XTDA, SF_TDA_up, or XSF_TDA_down solver
+# td is a completed molecular XTDA, SF_TDA_up, or XSF_TDA_down solver
 meci = MECI(
     td,
     states=(1, 2),          # distinct physical states (>= 1 for spin-flip solvers)
@@ -83,9 +83,19 @@ mol_opt = meci.kernel()
 print("Converged:", meci.converged, "Final gap (Ha):", meci.history[-1].gap)
 ```
 
+For a GPU calculation, call `set_backend("gpu")` before building the GPU4PySCF reference and keep that backend active through `meci.kernel()`. Set `davidson_backend="gpu"` on the TDA solver to run Davidson on the same device. MECI inherits the solver settings at each geometry. The GPU handles the electronic gradients, analytic NACs and overlap contractions for root tracking. The CPU handles root selection and geometry updates. The small-gap cutoff and branching-plane fallback are unchanged.
+
 MECI checks the full pool of candidate roots for convergence and finite values before tracking. If a buffer root fails, reconverge the response before starting the optimization. State 0 remains the reference for spin-conserving intersections.
 
-During molecular CPU MECI optimization, identical reference XC derivative blocks are automatically shared between the two excited-state gradients at each geometry (bounded to a 128 MiB cache) for `XTDA`, `UTDA`, and MCOL spin-flip routes.
+When a projection step needs the analytic NAC between two excited states, MECI
+uses [joint gradients and NAC](nac.md#two-gradients-and-one-nac-on-cpu-or-gpu)
+on supported molecular ROKS and UKS paths. The approach phase and steps below
+the NAC gap threshold still compute only the required gradients.
+
+When gradients run separately, spin-conserving and MCOL spin-flip calculations
+can reuse matching reference XC blocks at one geometry. The cache uses up to
+a quarter of the smaller of available system RAM and the unused PySCF memory
+budget. GPU calculations also respect the available device memory.
 
 ## Support Matrix
 
@@ -93,4 +103,4 @@ During molecular CPU MECI optimization, identical reference XC derivative blocks
 | --- | :---: | :---: | :---: | :---: |
 | Analytic gradients (`XTDA`, `SF_TDA_up`, `XSF_TDA_down`) | Yes / Yes (`XSF_TDA_down` ROKS: `SA=0, 3`) | Yes / Yes (no MGGA; no `mcol_grad_shift>0`) | Yes / Yes (`only_dfj=False`) | Molecular only |
 | Finite-difference wrappers (`fd_gradient*`) | Yes / Yes | No (`excited_energy` only) | Conventional only (`excited_energy` accepts `with_df`) | Molecular only |
-| Single-ended `MECI` optimizer | Yes / Yes (`XSF_TDA_down` ROKS: `SA=0, 3`) | No | Yes / Yes (`only_dfj=False`) | Molecular only |
+| Single-ended `MECI` optimizer | Yes / Yes (`XSF_TDA_down` ROKS: `SA=0, 3`) | Yes / Yes (same limits as gradients and NACs) | Yes / Yes (`only_dfj=False`) | Molecular only |

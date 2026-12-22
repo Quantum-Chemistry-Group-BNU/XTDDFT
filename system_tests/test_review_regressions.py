@@ -34,6 +34,22 @@ def test_ro_dense_so_matrix_returns_st_properties():
                                so.nuc_grad_method(state=2).kernel(), atol=1e-8)
 
 
+def test_gpu_davidson_retains_search_space(monkeypatch):
+    from XTDDFT.XTDDFT import base
+
+    def eigh(vind, x0, precond, *, pick, nroots, **kwargs):
+        return pick(w, x0, nroots, {})
+
+    monkeypatch.setattr(base, "require_cupy", lambda: np)
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.tdscf._lr_eig", SimpleNamespace(eigh=eigh))
+    w = np.array([-.2, .0005, .1, .3])
+    for threshold, idx in [(None, [0, 1, 2, 3]), (0., [1, 2, 3])]:
+        values, vectors, indices = base._gpu_davidson(None, w, np.eye(4), 2, threshold)
+        np.testing.assert_array_equal(indices, idx)
+        np.testing.assert_array_equal(values, w[idx])
+        np.testing.assert_array_equal(vectors, np.eye(4)[:, idx])
+
+
 def test_pbc_davidson_keeps_negative_and_small_roots():
     td = XSF_TDA_down.__new__(XSF_TDA_down)
     td.mf = SimpleNamespace(cell=pbcgto.Cell())

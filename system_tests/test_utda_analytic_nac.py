@@ -8,6 +8,29 @@ from XTDDFT.XTDDFT.nac.nac_uks_sc import AnalyticNAC
 from XTDDFT.XTDDFT.xtda import XTDA
 
 
+@pytest.mark.parametrize("last", [1., 1. + 1e-12])
+def test_z_vector_reuses_only_exact_final_response(monkeypatch, last):
+    from XTDDFT.utils import nac_tools
+
+    calls = []
+
+    def project(v):
+        calls.append(float(v[0]))
+        return v.copy(), np.array([[0., v[0]], [0., 0.]])
+
+    def solve(operator, rhs, **kwargs):
+        # 模拟求解器在残差检查后原地更新解向量。
+        z = np.array([last])
+        operator.matvec(z)
+        z[:] = rhs
+        return z, 0
+
+    monkeypatch.setattr(nac_tools, "gmres", solve)
+    z, _ = nac_tools._solve_z_vector(project, lambda q: q[1, :1], np.ones(1), np.ones(1))
+    assert z[0] == 1.
+    assert calls == ([last] if last == 1. else [last, 1.])
+
+
 def test_df_eri_dedup_preserves_auxiliary_side_indices(monkeypatch):
     from XTDDFT.utils import nac_tools
 

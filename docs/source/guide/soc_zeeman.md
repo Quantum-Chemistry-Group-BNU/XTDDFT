@@ -18,7 +18,7 @@ $$
 
 yields spin-orbit split energy levels, spin-mixed eigenvectors, and (when `cal_osc=True`) transformed spin-orbit coupled transition dipoles stored on `soc.mysi.dmso` (call `soc.mysi.summary_osc()` or `soc.mysi.print_osc_local(i, j)` to evaluate and print oscillator strengths).
 
-- **Relativistic SOC operator (`get_soDKH1_somf`)**: Supports both `iop="x2c"` (spin-free X2C picture-change transformed 1e + 2e SOMF) and `iop="bp"` (Breit-Pauli), with optional one-center 2e SOMF (`use_1c=True`), configurable contraction engines (`mf2e_impl`), and parallel CPU evaluation (`nproc`). For CPU one-center SOMF, `mf2e_impl="auto"` uses per-atom blocks to avoid building the full molecular integral tensor. It falls back to `direct` under memory pressure and raises `MemoryError` if neither fits. An unknown memory budget selects blocks. Set `mf2e_impl="full"` explicitly for a reference calculation. Setting `backend="gpu"` forces the serial direct two-electron contraction using CuPy arrays and returns a CuPy array. Note that `get_soDKH1_somf` returns `Vso` in the **AO basis**, whereas `SI_driver` expects `Vso` transformed into the **MO basis** (handled automatically by `SOCSI`).
+- **Relativistic SOC operator (`get_soDKH1_somf`)**: Supports both `iop="x2c"` (spin-free X2C picture-change transformed 1e + 2e SOMF) and `iop="bp"` (Breit-Pauli), with optional one-center 2e SOMF (`use_1c=True`), configurable contraction engines (`mf2e_impl`), and parallel CPU evaluation (`nproc`). For CPU one-center SOMF, `mf2e_impl="auto"` uses per-atom blocks to avoid building the full molecular integral tensor. It falls back to `direct` under memory pressure and raises `MemoryError` if neither fits. An unknown memory budget selects blocks. Set `mf2e_impl="full"` explicitly for a reference calculation. With `backend="gpu"`, PySCF evaluates four-center integrals in AO blocks on the CPU. GPU4PySCF contracts all three SOC components of each block on one GPU. This path ignores the CPU settings `mf2e_impl` and `nproc` and returns a CuPy array. Note that `get_soDKH1_somf` returns `Vso` in the **AO basis**, whereas `SI_driver` expects `Vso` transformed into the **MO basis** (handled automatically by `SOCSI`).
 - **Spin-separated X2C Zeeman (`get_zeeman`)**: Constructs the picture-change transformed orbital (spin-free, antisymmetric `h10`) and spin-dependent (symmetric `h11`) Zeeman matrices relative to a chosen gauge origin.
 
 ## High-Level `SOCSI` Workflow
@@ -51,6 +51,12 @@ eso, vso = soc.kernel(printnum=20)
 # soc.mysi.hso, soc.mysi.heff, soc.mysi.dmso
 # soc.mysi.summary_osc(printnum=20, unit="eV")
 ```
+
+### GPU execution
+
+Use `SOCSI(mf, backend="gpu")` to run the SOMF contractions, AO-to-MO transformation and state-interaction contractions on one GPU. Each spin block combines all roots before applying the magnetic quantum number factors. SciPy diagonalizes the final effective Hamiltonian on the CPU.
+
+The spin-free TDA solvers use a separate backend. For GPU Davidson, select `set_backend("gpu")` before constructing a GPU4PySCF reference, then pass both `backend="gpu"` and `davidson_backend="gpu"` to `SOCSI`. Small systems can run faster on the CPU.
 
 ## Standalone `get_soDKH1_somf` and `get_zeeman`
 

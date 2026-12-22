@@ -14,21 +14,22 @@ Implements a two-stage hybrid single-ended MECI strategy for XTDDFT:
      ``nac_gap_tol``.
 """
 
-import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
-from pyscf import gto, lib, scf
+from pyscf import gto, lib
 from pyscf.lib import logger
 
-from ..base import _check_solution, _is_gpu_mf, _is_pbc_mf
+from .nac import _displaced_scf
+from ..base import _check_solution, _is_pbc_mf
 from ..grad import _reference_family
+from ..grad._backend import gpu_available_memory, is_gpu_mf, mcol_block_size, xc_cache_budget
 from ..sf_tda_up import SF_TDA_up
 from ..xsf_tda_down import XSF_TDA_down
 from ..xtda import XTDA
-from ...utils.backend import _asnumpy
+from ...utils.backend import _asnumpy, backend, xp
 from ...utils.unit import bohr, ha2eV
 
 
@@ -43,7 +44,7 @@ _COV_RADII_BOHR = {
 def _analytic_nac_driver(td):
     """Return the matching AnalyticNAC class or None if unavailable for this route."""
     mf = td.mf
-    is_uks = isinstance(mf, scf.uhf.UHF)
+    is_uks = _reference_family(mf) == "uks"
     if isinstance(td, XTDA):
         from .nac_uks_sc import AnalyticNAC as UKSNAC
         from .nac_roks_sc import AnalyticNAC as ROKSNAC
@@ -108,7 +109,7 @@ def _build_solver_copy(reference_td, mf, nstates):
 def _state_energy(td, state):
     if state == 0:
         return float(td.mf.e_tot)
-    return float(td.mf.e_tot) + float(_asnumpy(td.e)[state - 1])
+    return float(td.mf.e_tot) + float(td.e[state - 1])
 
 
 def _state_gradient(td, state):
@@ -121,31 +122,34 @@ def _state_gradient(td, state):
 
 
 @contextmanager
-def _gradient_pair_scope(td, states, *, xc_stats=None, reuse_xc=True):
+def _reference_xc_scope(td, states, *, xc_stats=None, reuse_xc=True):
     # 同一构型的两个激发态共享参考密度。只有自旋守恒和正采样 MCOL
-    # 这两条分子 CPU 路径在此处提供可复用的参考 XC 导数。
+    # 这两条分子路径在此处提供可复用的参考 XC 导数。
     spin_conserving = isinstance(td, XTDA) and td.method == 0
     mcol = (isinstance(td, (SF_TDA_up, XSF_TDA_down))
             and td.method == 1 and td.collinear_samples > 0)
     if (not reuse_xc or not (spin_conserving or mcol)
-            or min(states) <= 0 or _is_gpu_mf(td.mf) or _is_pbc_mf(td.mf)):
-        yield tuple(_state_gradient(td, s) for s in states)
+            or min(states) <= 0 or _is_pbc_mf(td.mf)):
+        yield False
         return
 
     # 缓存会与轨道响应及 NAC 的临时数组同时驻留，预算最多取剩余内存的四分之一。
-    free = max(0, td.mf.max_memory - lib.current_memory()[0])
-    cache = dict(blocks={}, hits=0, misses=0, bytes=0, budget=free * 1e6 / 4)
+    cache = dict(blocks={}, hits=0, misses=0, bytes=0, budget=xc_cache_budget(td.mf))
+    if is_gpu_mf(td.mf):
+        available = gpu_available_memory()
+        if mcol:
+            # 先扣除缓存预算，两个态和 NAC 尽量沿用同一块长。显存紧张时允许缩块。
+            cache["budget"] = min(cache["budget"], available // 8)
+            cache["blksize"] = mcol_block_size(
+                available - cache["budget"], td.mf.mol.nao, td.collinear_samples)
+        else:
+            cache["budget"] = min(cache["budget"], available // 4)
     # 嵌套调用也必须恢复进入本构型前的绑定，避免异常或回退时串用格点。
     missing = object()
     previous = getattr(td, "_meci_xc_blocks", missing)
     td._meci_xc_blocks = cache
     try:
-        gradients = tuple(_state_gradient(td, s) for s in states)
-        # 受限参考的梯度和 NAC 采用相同的参考核布局。在 try 内 yield，
-        # 使调用者计算 NAC 时仍能读到缓存。UKS 在 finally 清理后才交回梯度。
-        if isinstance(td.mf, scf.rohf.ROHF):
-            yield gradients
-            return
+        yield True
     finally:
         if previous is missing:
             del td._meci_xc_blocks
@@ -154,6 +158,16 @@ def _gradient_pair_scope(td, states, *, xc_stats=None, reuse_xc=True):
         cache["blocks"].clear()
         if xc_stats is not None:
             xc_stats.update((k, cache[k]) for k in ("hits", "misses", "bytes"))
+
+
+@contextmanager
+def _gradient_pair_scope(td, states, *, xc_stats=None, reuse_xc=True):
+    with _reference_xc_scope(td, states, xc_stats=xc_stats, reuse_xc=reuse_xc) as cached:
+        gradients = tuple(_state_gradient(td, s) for s in states)
+        # ROKS 的 NAC 与梯度共享参考核布局。UKS 在返回梯度前清理缓存。
+        if not cached or _reference_family(td.mf) == "roks":
+            yield gradients
+            return
     yield gradients
 
 
@@ -173,86 +187,31 @@ def _state_ds2(td, state):
     return float(td.dS2[state - 1])
 
 
-def _cross_mo_overlaps(prev_mf, curr_mf):
-    """Return cross-geometry MO overlap matrices (alpha, beta) or spatial."""
-    s_ao = gto.intor_cross("int1e_ovlp", prev_mf.mol, curr_mf.mol)
-    prev_c = _asnumpy(prev_mf.mo_coeff)
-    curr_c = _asnumpy(curr_mf.mo_coeff)
-    if prev_c.ndim == 3:
-        return prev_c[0].T @ s_ao @ curr_c[0], prev_c[1].T @ s_ao @ curr_c[1]
-    return prev_c.T @ s_ao @ curr_c
-
-
-def _extract_state_blocks(td, root_idx):
-    """Extract full-block hole-particle matrices and MO index slices."""
-    ctx = td.ctx
+def _state_blocks(td):
+    """按自旋返回 (所有根的振幅, 空穴轨道, 粒子轨道)，沿用求解器的轨道顺序。"""
+    ctx, v = td.ctx, xp.asarray(td.v)
     if isinstance(td, XTDA):
-        if td.type_u:
-            xa, xb = td._unrestricted_ground_amplitudes(root_idx)
-            return (
-                (xa, 0, _asnumpy(ctx.occidx_a), _asnumpy(ctx.viridx_a)),
-                (xb, 1, _asnumpy(ctx.occidx_b), _asnumpy(ctx.viridx_b)),
-            )
-        cv0, co0, ov0, cv1 = [b[0] for b in td._state_blocks(root_idx)]
-        nc, no, nv = td.nc, td.no, td.nv
-        xa = np.zeros((nc + no, nv))
-        xb = np.zeros((nc, no + nv))
-        xa[:nc, :] = (cv0 - cv1) / np.sqrt(2.0)
-        xa[nc:, :] = ov0
-        xb[:, :no] = co0
-        xb[:, no:] = (cv0 + cv1) / np.sqrt(2.0)
-        return (
-            (xa, None, np.arange(nc + no), np.arange(nc + no, nc + no + nv)),
-            (xb, None, np.arange(nc), np.arange(nc, nc + no + nv)),
-        )
-
+        xa, xb = td._full_spin_conserving_amplitudes(v)
+        return ((xa, ctx.orbo_a, ctx.orbv_a), (xb, ctx.orbo_b, ctx.orbv_b))
     if isinstance(td, XSF_TDA_down):
-        if td.type_u:
-            amp = td._spinflip_amplitude_matrix_u(root_idx)
-            return ((amp, (0, 1), _asnumpy(ctx.occidx_a), _asnumpy(ctx.viridx_b)),)
-        # Reconstruct full (nc + no) x (no + nv) matrix so cross-block overlaps
-        # (CV <-> OV, CO <-> OO) are captured across geometry steps.
-        cv, co, ov, oo = td._state_analysis_blocks(root_idx)
-        nc, no, nv = td.nc, td.no, td.nv
-        full = np.zeros((nc + no, no + nv))
-        full[:nc, no:] = cv
-        full[:nc, :no] = co
-        full[nc:, no:] = ov
-        full[nc:, :no] = oo
-        return ((full, None, np.arange(nc + no), np.arange(nc, nc + no + nv)),)
-
-    amp = td._state_amplitude(root_idx)
-    if np.asarray(_asnumpy(td.mf.mo_coeff)).ndim == 3:
-        return ((amp, (1, 0), _asnumpy(ctx.occidx_b), _asnumpy(ctx.viridx_a)),)
-    return ((amp, None, _asnumpy(ctx.occidx_b), _asnumpy(ctx.viridx_a)),)
+        # 合并完整的占据–虚轨道块，保留跨构型的 CV/OV、CO/OO 交叉项。
+        cv, co, ov, oo = td._split_block_vectors(v.T)
+        amp = xp.concatenate((xp.concatenate((co, cv), axis=2),
+                              xp.concatenate((oo, ov), axis=2)), axis=1)
+        return ((amp, ctx.orbo_a, ctx.orbv_b),)
+    return ((v.T.reshape(-1, td.nc, td.nv), ctx.orbo_b, ctx.orbv_a),)
 
 
 def _excited_overlap_matrix(prev_td, curr_td):
     """Approximate <Psi_I(prev) | Psi_J(curr)> using MO-transformed amplitudes."""
-    s_mo = _cross_mo_overlaps(prev_td.mf, curr_td.mf)
-    n_prev = int(_asnumpy(prev_td.v).shape[1])
-    n_curr = int(_asnumpy(curr_td.v).shape[1])
-    overlap = np.zeros((n_prev, n_curr))
-
-    prev_blocks = [_extract_state_blocks(prev_td, r) for r in range(n_prev)]
-    curr_blocks = [_extract_state_blocks(curr_td, r) for r in range(n_curr)]
-
-    for i in range(n_prev):
-        for j in range(n_curr):
-            val = 0.0
-            for (ap, spin_p, hp, pp), (ac, spin_c, hc, pc) in zip(prev_blocks[i], curr_blocks[j]):
-                if ap.size == 0 or ac.size == 0:
-                    continue
-                if spin_p is None:
-                    s_h, s_p = s_mo[np.ix_(hp, hc)], s_mo[np.ix_(pp, pc)]
-                elif isinstance(spin_p, tuple):
-                    sh, sp = spin_p
-                    s_h, s_p = s_mo[sh][np.ix_(hp, hc)], s_mo[sp][np.ix_(pp, pc)]
-                else:
-                    s_h, s_p = s_mo[spin_p][np.ix_(hp, hc)], s_mo[spin_p][np.ix_(pp, pc)]
-                val += float(np.sum(ap * (s_h @ ac @ s_p.T)))
-            overlap[i, j] = val
-    return overlap
+    s = xp.asarray(gto.intor_cross("int1e_ovlp", prev_td.mf.mol, curr_td.mf.mol))
+    overlap = xp.zeros((prev_td.v.shape[1], curr_td.v.shape[1]))
+    # 每个自旋块只做一次跨构型投影，所有根对共用。仅把小重叠矩阵交给 CPU 选态。
+    for (ap, hp, pp), (ac, hc, pc) in zip(_state_blocks(prev_td), _state_blocks(curr_td)):
+        sh, sp = hp.T @ s @ hc, pp.T @ s @ pc
+        projected = sh @ ac @ sp.T
+        overlap += ap.reshape(len(ap), -1) @ projected.reshape(len(ac), -1).T
+    return _asnumpy(overlap)
 
 
 def _select_tracked_states(prev_td, prev_pair, curr_td):
@@ -504,7 +463,23 @@ class MECIState:
     has_analytic_h: bool = False
 
 
-def _project_geometry(solver, td, rec, P_int, prev_x, prev_y, *, force_gp):
+@contextmanager
+def _geometry_derivatives(solver, td, states, gap, force_gp):
+    # 仅在本步确实需要解析 NAC 时合并三个 Z。接近阶段和极小能隙只求梯度。
+    if ((force_gp or gap <= solver.switch_gap) and min(states) > 0
+            and gap >= solver.nac_gap_tol and hasattr(solver._nac_cls, "kernel_with_gradients")):
+        try:
+            g0, g1, coupling = solver._nac_cls(td, pairs=[states]).kernel_with_gradients()
+        except (ValueError, NotImplementedError):
+            pass  # 沿用独立计算及原有的分支平面回退逻辑。
+        else:
+            yield (g0, g1), coupling
+            return
+    with _gradient_pair_scope(td, states) as pair:
+        yield pair, None
+
+
+def _project_geometry(solver, td, rec, P_int, prev_x, prev_y, *, force_gp, coupling=None):
     """在同一已接受构型上重建分支平面，保留原有能量、跟踪顺序与投影梯度。"""
     # 正常接受和原地切换 GP 共用投影逻辑，保证两条路径在小能隙或
     # 缺少解析 NAC 时采用相同的降秩和分支平面更新规则。
@@ -525,7 +500,9 @@ def _project_geometry(solver, td, rec, P_int, prev_x, prev_y, *, force_gp):
             # 此时跳过解析计算，优先用相邻步的方向更新分支平面。
             if solver._nac_cls is not None and gap >= solver.nac_gap_tol:
                 try:
-                    d_vec = solver._nac_cls(td, pairs=[(s_low, s_high)]).kernel()[s_low, s_high]
+                    d_vec = coupling
+                    if d_vec is None:
+                        d_vec = solver._nac_cls(td, pairs=[(s_low, s_high)]).kernel()[s_low, s_high]
                     cand_h = P_int @ (gap * np.asarray(d_vec, dtype=float)).ravel()
                     if np.isfinite(cand_h).all():
                         # 去掉沿梯度差的分量后仍有独立方向，才能得到秩为 2 的分支平面。
@@ -582,7 +559,7 @@ class MECI(lib.StreamObject):
     Parameters
     ----------
     td : XTDA or SF_TDA_up or XSF_TDA_down
-        Completed molecular CPU response solver after calling ``td.kernel()``.
+        Completed molecular response solver after calling ``td.kernel()``.
     states : tuple of int, default=(1, 2)
         Pair of distinct physical state labels ``(i, j)`` whose crossing seam
         is optimized. Spin-flip solvers require excited roots ``>= 1``.
@@ -644,8 +621,10 @@ class MECI(lib.StreamObject):
         trajectory_file=None,
     ):
         mf = td.mf
-        if _is_pbc_mf(mf) or _is_gpu_mf(mf):
-            raise NotImplementedError("MECI currently supports molecular CPU references only")
+        if _is_pbc_mf(mf):
+            raise NotImplementedError("MECI supports molecular references only")
+        if is_gpu_mf(mf) != backend.is_gpu:
+            raise ValueError("MECI backend must match the SCF reference")
         ref_family = _reference_family(mf)
         i, j = int(states[0]), int(states[1])
         if i == j or min(i, j) < 0:
@@ -658,7 +637,7 @@ class MECI(lib.StreamObject):
             raise NotImplementedError(
                 "MECI requires RI-JK (only_dfj=False) for DF references, not RI-J"
             )
-        if np.iscomplexobj(_asnumpy(mf.mo_coeff)) or np.iscomplexobj(_asnumpy(td.v)):
+        if np.iscomplexobj(mf.mo_coeff) or np.iscomplexobj(td.v):
             raise NotImplementedError("MECI currently requires real orbitals and amplitudes")
 
         _check_solution(td, max(i, j))
@@ -718,8 +697,7 @@ class MECI(lib.StreamObject):
     def _solve_at_coords(self, coords_bohr, prev_dm, prev_pair, step_max):
         mol = self.mol.copy()
         mol.set_geom_(coords_bohr.reshape(-1, 3), unit="Bohr")
-        mf = copy.deepcopy(self.base.mf).reset(mol)
-        mf.chkfile = None
+        mf = _displaced_scf(self.base.mf, mol)
         mf.direct_scf = False
         mf.converged = False
 
@@ -758,7 +736,7 @@ class MECI(lib.StreamObject):
         step_rms, step_max = _step_norms(last_step_vec, natm)
 
         if step == 0:
-            have = int(_asnumpy(self.base.v).shape[1])
+            have = self.base.v.shape[1]
             if not self.track_states or have >= self._needed_nstates(self.states):
                 td = self.base
                 pair = self.states
@@ -780,7 +758,7 @@ class MECI(lib.StreamObject):
         # 回溯只按能量判定是否接受，拒绝的试探点无需计算梯度或创建参考核缓存。
         if accept_trial is not None and not accept_trial(e_mean, gap):
             return None
-        with _gradient_pair_scope(td, (s_low, s_high)) as pair:
+        with _geometry_derivatives(self, td, (s_low, s_high), gap, force_gp) as (pair, coupling):
             g_low, g_high = (g.ravel() for g in pair)
             g_diff = g_high - g_low
             g_mean = 0.5 * (g_low + g_high)
@@ -811,7 +789,8 @@ class MECI(lib.StreamObject):
                 int_rank=int_rank,
             )
             # 投影可能触发解析 NAC，须在退出双梯度的缓存作用域之前完成。
-            return _project_geometry(self, td, rec, P_int, prev_x, prev_y, force_gp=force_gp)
+            return _project_geometry(self, td, rec, P_int, prev_x, prev_y,
+                                     force_gp=force_gp, coupling=coupling)
 
     def _approach_value(self, e_mean, gap, sigma):
         return e_mean + sigma * (gap ** 2) / (gap + self.approach_alpha)
@@ -954,7 +933,7 @@ class MECI(lib.StreamObject):
         prev_td, prev_rec = td, rec
         prev_x, prev_y = x_hat, y_hat
         prev_P_IS = P_IS
-        prev_dm = _asnumpy(td.mf.make_rdm1())
+        prev_dm = td.mf.make_rdm1()
 
         for step in range(1, self.max_steps + 1):
             in_gp = prev_rec.phase == "gp"
@@ -1111,7 +1090,7 @@ class MECI(lib.StreamObject):
             prev_td, prev_rec = td, rec
             prev_x, prev_y = x_hat, y_hat
             prev_P_IS = P_IS
-            prev_dm = _asnumpy(td.mf.make_rdm1())
+            prev_dm = td.mf.make_rdm1()
 
         self.mol_opt = td.mf.mol.copy()
         self.td_opt = td

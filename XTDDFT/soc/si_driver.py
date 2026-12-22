@@ -65,7 +65,7 @@ def symm_matrix(h):
     xp = get_array_module(h)
     return xp.triu(h) + xp.triu(h, 1).T.conjugate()
 
-States_list = ['|GS>', '|S->', '|So>', '|S+>']
+States_list = ['|S->', '|GS>', '|So>', '|S+>']
 
 class SI_driver():
     """Spin-orbit state-interaction driver across ``|GS>``, ``|S->``, ``|So>``, and ``|S+>`` blocks.
@@ -286,9 +286,7 @@ class SI_driver():
         self.n = (self.nelec-Smax)//2, Smax, self.norb-(self.nelec-Smax)//2-Smax
         self.nc,self.no,self.nv = self.n
         # delta
-        self.delta_c = self.xp.eye(self.nc)
         self.delta_o = self.xp.eye(self.no)
-        self.delta_v = self.xp.eye(self.nv)
         self.slc = slice(0,self.nc,1)
         self.slo = slice(self.nc,self.nc+self.no,1)
         self.slv = slice(self.nc+self.no,self.norb,1)
@@ -405,79 +403,73 @@ class SI_driver():
         logger.info(f"{'='*20} Begin to make heff {'='*20}")
         logger.info(f"dim of Heff = {self.dim_hso}")
         time0 = time.time()
+        xp = self.xp
+        hso = xp.zeros((self.dim_hso, self.dim_hso), dtype=np.complex128)
         if self.cal_osc:
-            self.dm = self.xp.zeros((self.dim_hso, self.dim_hso,3,))
-        hso = self.xp.zeros((self.dim_hso, self.dim_hso,),dtype=np.complex128)
-        Omega = self.xp.zeros((self.dim_hso, self.dim_hso,))
-        count = 0
-        n_sum = int((self.dim_hso**2+self.dim_hso)//2)
-        progress_stride = max(1, n_sum // 10)
-        # 不同激发根可有相同的 (S, M)。本次构造只缓存与激发态序号无关的 w，
-        # 每个态对的电子矩阵元 h 和跃迁偶极 d 仍须分别计算。
+            self.dm = xp.zeros((*hso.shape, 3))
+
+        # 排列顺序为自旋分区、M、根。每个 M 对应一整块连续的激发根。
+        labels = [label for label in States_list if self.states[label]]
+        blocks = {}
+        energies = []
+        for label in labels:
+            e, vectors = zip(*self.states[label])
+            blocks[label] = (e, xp.stack(vectors))
+            energies.extend(e * int(2*self.str2S[label] + 1))
+
+        # 每对自旋分区只做一次 XL @ (h @ XR)，结果为 (左根, 右根, 球分量)。
+        # XR 的末轴是右根，对应 interact_* 的 ...，单态调用时此轴省略。
+        # 直接消去 Kronecker δ，例如 Σ_j δ_ij X_jb = X_ib，不构造虚轨道单位矩阵。
         factors = {}
-        twice_spin = {label: int(2 * _to_halfint(s)) for label, s in self.str2S.items()}
-        for L_index in States_list: # [L_index]: |S->, |GS>, |So>, |S+> Different [SL]
-            SL = self.str2S[L_index]
-            for Li, L_value in enumerate(self.states[L_index]): # [L_value]: Different eigenvecter for fixed SL
-                L = (L_index, L_value)
-                for R_index in States_list: # [R_index]: |S->, |GS>, |So>, |S+> Different [SR]
-                    SR = self.str2S[R_index]
-                    for Ri, R_value in enumerate(self.states[R_index]): # [R_value]: Different eigenvecter for fixed SR
-                        R = (R_index, R_value)
-                        # ============ construct matrix element ============
-                        h, exitcode = self.make_hso_local(SL,SR,L,R) # <Phi|hm|Phi> without geo-factor w(SL,ML,SR,MR)
-                        if self.cal_osc:
-                            d = self.make_dm_local(SL,SR,Li,Ri,L,R) # <Phi|Ol|Phi>
-                        # 用整数枚举 2M，步长 2 对应 ΔM=1。整数和半整数自旋共用同一循环，
-                        # 计算矩阵位置、选择定则和 Wigner 因子时再换回实际的 M 值。
-                        sl2, sr2 = twice_spin[L_index], twice_spin[R_index]
-                        for ml2 in range(-sl2, sl2 + 1, 2):
-                            ML = ml2 * 0.5
-                            for mr2 in range(-sr2, sr2 + 1, 2):
-                                MR = mr2 * 0.5
-                                igsL, igsR = 0, 0
-                                if L[0] == '|GS>': igsL = 1
-                                if R[0] == '|GS>': igsR = 1
-                                # Obtain posision of hm (L,R)
-                                Lpos, Rpos = self.cal_hso_pos(SL,ML,Li,igsL,SR,MR,Ri,igsR)
-                                if Lpos <= Rpos: # For only upper triangle
-                                    # Debug
-                                    # logger.debug(f"(SL,ML,Li,igsL,SR,MR,Ri,igsR) = {(SL,ML,Li,igsL,SR,MR,Ri,igsR)}")
-                                    # logger.debug(f"Lpos={Lpos}({L_index}, {float(ML)}, {Li}-th),\
-                                    #                 Rpos={Rpos}({R_index}, {float(MR)}, {Ri}-th)")
-                                    # -----------------------------------------------------
-                                    # make sure that hso_so is calculated only once.
-                                    if not exitcode == 1:
-                                        logger.warning(f"exitcode={exitcode}, check hso!")
-                                    # check out |M'-M|<=1 condition
-                                    if abs(MR-ML)<=1 and abs(SR-SL)<=1:
-                                        # w 含左态相位 (-1)^(S_L-M_L)，交换左右态可能变号，键须保留顺序。
-                                        key = (sl2, ml2, sr2, mr2)
-                                        if key not in factors:
-                                            factors[key] = w(SL, ML, SR, MR)
-                                        hso[Lpos, Rpos] = h[int(MR-ML)+1] * factors[key]
-                                    # else:
-                                        # hso[Lpos, Rpos] = 0.0
-                                    if self.cal_osc:
-                                        if abs(MR-ML)<1e-6 and abs(SR-SL)<=1e-6:
-                                            self.dm[Lpos, Rpos, :] = d
-                                    count += 1
-                                    if count % progress_stride == 0 or count == n_sum:
-                                        logger.info(f"{100*count//n_sum}% -- finish {count}/{n_sum}")
-                                if Lpos == Rpos: # E^{(0)}_I
-                                    if self.cal_osc:
-                                        self.dm[Lpos, Rpos, :] += self.mu_nuc
-                                    if abs(L_value[0] - R_value[0]) >= 1e-6:
-                                        raise ValueError("diagonal SI states must share the same energy")
-                                    if abs(hso[Lpos, Rpos].imag) > 1e-6: # real if diagonal
-                                        logger.warning(f"{(Lpos, Rpos), (SL,ML,Li,igsL,SR,MR,Ri,igsR)},abs(hso[Lpos, Rpos].imag) = {abs(hso[Lpos, Rpos].imag):.2e}")
-                                    Omega[Lpos, Rpos] = L[1][0]
+        for i, left in enumerate(labels):
+            SL = self.str2S[left]
+            nl = len(self.states[left])
+            L = (left, blocks[left])
+            for right in labels[i:]:
+                SR = self.str2S[right]
+                if abs(SL - SR) > 1:
+                    continue
+                nr = len(self.states[right])
+                e, vectors = blocks[right]
+                R = (right, (e, vectors.T))
+                h, exitcode = self.make_hso_local(SL, SR, L, R)
+                if exitcode != 1:
+                    raise ValueError(f"Invalid SI block {left}, {right}")
+                h = h.reshape(nl, nr, 3)
+                if self.cal_osc and SL == SR:
+                    d = self.make_dm_local(SL, SR, slice(None), slice(None), L, R)
+
+                # 只构造上三角。相同 M 的对角块也要保留不同根之间的耦合。
+                for il in range(int(2*SL + 1)):
+                    ml = il - SL
+                    l0 = self.str2dim[left] + il*nl
+                    rows = slice(l0, l0 + nl)
+                    for ir in range(int(2*SR + 1)):
+                        mr = ir - SR
+                        r0 = self.str2dim[right] + ir*nr
+                        if r0 < l0 or abs(mr - ml) > 1:
+                            continue
+                        cols = slice(r0, r0 + nr)
+                        # Wigner 因子与根序号无关，但含左态相位，缓存键必须保留左右顺序。
+                        key = (SL, ml, SR, mr)
+                        if key not in factors:
+                            factors[key] = w(*key)
+                        # h 的末轴依次对应 ΔM = -1, 0, 1。电偶极只连接相同 S、M。
+                        hso[rows, cols] = h[..., int(mr-ml)+1] * factors[key]
+                        if self.cal_osc and SL == SR and ml == mr:
+                            self.dm[rows, cols] = d
+
+        diag = xp.diag_indices(self.dim_hso)
+        if xp.any(abs(hso[diag].imag) > 1e-6):
+            logger.warning("Nonzero imaginary diagonal in SOC matrix")
+        hso[diag] = 0
+        if self.cal_osc:
+            self.dm[diag] += self.mu_nuc
         self.hso = symm_matrix(hso)
         if self.cal_osc:
             for i in range(0,self.dm.shape[-1],1):
                 self.dm[...,i] = symm_matrix(self.dm[...,i])
-        self.hso = self.hso - self.xp.diag(self.xp.diag(self.hso))
-        self.Omega = Omega
+        self.Omega = xp.diag(xp.asarray(energies))
         self.heff = self.hso + self.Omega
         time1 = time.time()
         ndiff_hso = self.xp.linalg.norm(self.hso-self.hso.T.conjugate())
@@ -532,107 +524,102 @@ class SI_driver():
 
         return hso_local, exitcode
     
+    def _split_so(self, xr):
+        # |So> 的四个组态块共用末尾的根轴，按视图拆分，避免逐根拷贝。
+        batch = xr.shape[1:]
+        return (xr[self.sl_S_dim0].reshape(self.nc,self.nv,*batch),
+                xr[self.sl_S_dim1].reshape(self.nc,self.no,*batch),
+                xr[self.sl_S_dim2].reshape(self.no,self.nv,*batch),
+                xr[self.sl_S_dim3].reshape(self.nc,self.nv,*batch))
+
     # Interaction part
     def interact_S_1S_1(self, L, R):
+        xr = R[1][1]
+        batch = xr.shape[1:]
+        cv = xr[self.sl_S_1_dim0].reshape(self.nc,self.nv,*batch)
+        co = xr[self.sl_S_1_dim1].reshape(self.nc,self.no,*batch)
+        ov = xr[self.sl_S_1_dim2].reshape(self.no,self.nv,*batch)
+        oo = xr[self.sl_S_1_dim3].reshape(self.no,self.no,*batch)
+        diag = xr[self.sl_S_1_dim4]
+        # O1O1 与 CO、OV 耦合时共用此权重，见 Case (14)、(22)。
+        weight = (1-self.S)/self.S + 2*(self.S-1)*self.delta_o
         dim = self.cv+self.co+self.ov+self.oo+self.no
-        hX = self.xp.zeros((dim,3,), dtype=np.complex128)
+        hX = self.xp.zeros((dim,*batch,3), dtype=np.complex128)
         # XL-- S-1 [CV CO OV OO O]
         XL = L[1][1]
         # =============== line0 ===============
         # 0. Case (1) (S-1)(CV1) (S-1)(CV1)
-        XR = R[1][1][self.sl_S_1_dim0].reshape(self.nc,self.nv)
         factor = (1-self.S)/(self.S*sqrt2)
-        hX[self.sl_S_1_dim0] += factor*einsum('abm,ij,jb->iam',self.hm[self.slv,self.slv,:], self.delta_c, XR).reshape(self.cv,3)
-        hX[self.sl_S_1_dim0] += factor*einsum('jim,ab,jb->iam',self.hm[self.slc,self.slc,:], self.delta_v, XR).reshape(self.cv,3)
+        hX[self.sl_S_1_dim0] += factor*einsum('abm,ib...->ia...m', self.hm[self.slv,self.slv,:], cv).reshape(self.cv,*batch,3)
+        hX[self.sl_S_1_dim0] += factor*einsum('jim,ja...->ia...m', self.hm[self.slc,self.slc,:], cv).reshape(self.cv,*batch,3)
         # 1. Case (2) (S-1)(CV1) (S-1)(CO1)
-        XR = R[1][1][self.sl_S_1_dim1].reshape(self.nc,self.no)
         factor = sqrt((2*self.S+1)/self.S)*(1-self.S)/(self.S*2)
-        hX[self.sl_S_1_dim0] += factor*einsum('atm,ij,jt->iam', self.hm[self.slv,self.slo,:], self.delta_c, XR).reshape(self.cv,3)
+        hX[self.sl_S_1_dim0] += factor*einsum('atm,it...->ia...m', self.hm[self.slv,self.slo,:], co).reshape(self.cv,*batch,3)
         # 2. Case (3) (S-1)(CV1) (S-1)(OV1)
-        XR = R[1][1][self.sl_S_1_dim2].reshape(self.no,self.nv)
         factor = sqrt((2*self.S+1)/self.S)*(1-self.S)/(self.S*2)
-        hX[self.sl_S_1_dim0] += factor*einsum('tim,ab,tb->iam', self.hm[self.slo,self.slc,:], self.delta_v, XR).reshape(self.cv,3)
+        hX[self.sl_S_1_dim0] += factor*einsum('tim,ta...->ia...m', self.hm[self.slo,self.slc,:], ov).reshape(self.cv,*batch,3)
         # 3. Case (4) (S-1)(CV1) (S-1)(O1O2) = 0
         # 4. Case (5) (S-1)(CV1) (S-1)(O1O1) = 0 #
         # =============== line1 ===============
         # 0. Case (2) (S-1)(CO1) (S-1)(CV1)
-        XR = R[1][1][self.sl_S_1_dim0].reshape(self.nc,self.nv)
         factor = sqrt((2*self.S+1)/self.S)*(1-self.S)/(self.S*2)
-        hX[self.sl_S_1_dim1] += factor*einsum('ia,atm,ij->jtm',XR, -self.hm[self.slv,self.slo,:], self.delta_c).reshape(self.co,3)
+        hX[self.sl_S_1_dim1] += factor*einsum('ja...,atm->jt...m', cv, -self.hm[self.slv,self.slo,:]).reshape(self.co,*batch,3)
         # 1. Case (11) (S-1)(CO1) (S-1)(CO1)
-        XR = R[1][1][self.sl_S_1_dim1].reshape(self.nc,self.no)
         factor = -(self.S-1)/(self.S*sqrt2)
-        hX[self.sl_S_1_dim1] += factor*einsum('jim,ut,jt->ium', self.hm[self.slc,self.slc,:], self.delta_o, XR).reshape(self.co,3)
-        hX[self.sl_S_1_dim1] += factor*einsum('utm,ij,jt->ium', ((2*self.S+1)/(2*self.S-1))*self.hm[self.slo,self.slo,:], self.delta_c, XR).reshape(self.co,3)
+        hX[self.sl_S_1_dim1] += factor*einsum('jim,ju...->iu...m', self.hm[self.slc,self.slc,:], co).reshape(self.co,*batch,3)
+        hX[self.sl_S_1_dim1] += factor*einsum('utm,it...->iu...m', ((2*self.S+1)/(2*self.S-1))*self.hm[self.slo,self.slo,:], co).reshape(self.co,*batch,3)
         # 2. Case (12) (S-1)(CO1) (S-1)(OV1) = 0
         # 3. Case (13) (S-1)(CO1) (S-1)(O1O2)
-        XR = R[1][1][self.sl_S_1_dim3].reshape(self.no,self.no)
         factor = -(self.S-1)/sqrt(self.S*(2*self.S-1))
-        hX[self.sl_S_1_dim1] += factor*einsum('wim,ut,wt->ium', self.hm[self.slo,self.slc,:], self.delta_o, XR).reshape(self.co,3)
+        hX[self.sl_S_1_dim1] += factor*einsum('wim,wu...->iu...m', self.hm[self.slo,self.slc,:], oo).reshape(self.co,*batch,3)
         # 4. Case (14) (S-1)(CO1) (S-1)(O1O1)
-        XR = R[1][1][self.sl_S_1_dim4]
         factor = -1.0/(2*sqrt(self.S*(2*self.S-1)))
-        hX[self.sl_S_1_dim1] += factor*einsum('uim,ut,t->ium', self.hm[self.slo,self.slc,:],\
-                       ((1-self.S)/self.S) + 2*(self.S-1)*self.delta_o, XR).reshape(self.co,3)
+        hX[self.sl_S_1_dim1] += factor*einsum('uim,ut,t...->iu...m', self.hm[self.slo,self.slc,:], weight, diag).reshape(self.co,*batch,3)
         # =============== line2 ===============
         # 0. Case (3) (S-1)(OV1) (S-1)(CV1)
-        XR = R[1][1][self.sl_S_1_dim0].reshape(self.nc,self.nv)
         factor = sqrt((2*self.S+1)/self.S)*(1-self.S)/(self.S*2)
-        hX[self.sl_S_1_dim2] += factor*einsum('ia,tim,ab->tbm',XR, -self.hm[self.slo,self.slc,:], self.delta_v).reshape(self.ov,3)
+        hX[self.sl_S_1_dim2] += factor*einsum('ib...,tim->tb...m', cv, -self.hm[self.slo,self.slc,:]).reshape(self.ov,*batch,3)
         # 1. Case (12) (S-1)(OV1) (S-1)(CO1) = 0
         # 2. Case (20) (S-1)(OV1) (S-1)(OV1)
-        XR = R[1][1][self.sl_S_1_dim2].reshape(self.no,self.nv)
         factor = -(self.S-1)/(self.S*sqrt2)
-        hX[self.sl_S_1_dim2] += factor*einsum('abm,ut,tb->uam', self.hm[self.slv,self.slv,:], self.delta_o, XR).reshape(self.ov,3)
-        hX[self.sl_S_1_dim2] += factor*einsum('tum,ab,tb->uam', ((2*self.S+1)/(2*self.S-1))*self.hm[self.slo,self.slo,:], self.delta_v, XR).reshape(self.ov,3)
+        hX[self.sl_S_1_dim2] += factor*einsum('abm,ub...->ua...m', self.hm[self.slv,self.slv,:], ov).reshape(self.ov,*batch,3)
+        hX[self.sl_S_1_dim2] += factor*einsum('tum,ta...->ua...m', ((2*self.S+1)/(2*self.S-1))*self.hm[self.slo,self.slo,:], ov).reshape(self.ov,*batch,3)
         # 3. Case (21) (S-1)(OV1) (S-1)(O1O2)
-        XR = R[1][1][self.sl_S_1_dim3].reshape(self.no,self.no)
         factor = (1-self.S)/sqrt(self.S*(2*self.S-1))
-        hX[self.sl_S_1_dim2] += factor*einsum('atm,uw,wt->uam', self.hm[self.slv,self.slo,:], self.delta_o, XR).reshape(self.ov,3)
+        hX[self.sl_S_1_dim2] += factor*einsum('atm,ut...->ua...m', self.hm[self.slv,self.slo,:], oo).reshape(self.ov,*batch,3)
         # 4. Case (22) (S-1)(OV1) (S-1)(O1O1)
-        XR = R[1][1][self.sl_S_1_dim4]
         factor = -1.0/(2*sqrt(self.S*(2*self.S-1)))
-        hX[self.sl_S_1_dim2] += factor*einsum('aum,ut,t->uam', self.hm[self.slv,self.slo,:],\
-                      ((1-self.S)/self.S + 2*(self.S-1)*self.delta_o), XR).reshape(self.ov,3)
+        hX[self.sl_S_1_dim2] += factor*einsum('aum,ut,t...->ua...m', self.hm[self.slv,self.slo,:], weight, diag).reshape(self.ov,*batch,3)
         # =============== line3 ===============
         # 0. Case (4) (S-1)(O1O2) (S-1)(CV1) = 0
         # 1. Case (13) (S-1)(O1O2) (S-1)(CO1)
-        XR = R[1][1][self.sl_S_1_dim1].reshape(self.nc,self.no)
         factor = -(self.S-1)/sqrt(self.S*(2*self.S-1))
-        hX[self.sl_S_1_dim3] += factor*einsum('iu,wim,ut->wtm',XR, -self.hm[self.slo,self.slc,:], self.delta_o).reshape(self.oo,3)
+        hX[self.sl_S_1_dim3] += factor*einsum('it...,wim->wt...m', co, -self.hm[self.slo,self.slc,:]).reshape(self.oo,*batch,3)
         # 2. Case (21) (S-1)(O1O2) (S-1)(OV1)
-        XR = R[1][1][self.sl_S_1_dim2].reshape(self.no,self.nv)
         factor = (1-self.S)/sqrt(self.S*(2*self.S-1))
-        hX[self.sl_S_1_dim3] += factor*einsum('ua,atm,uw->wtm',XR, -self.hm[self.slv,self.slo,:], self.delta_o).reshape(self.oo,3)
+        hX[self.sl_S_1_dim3] += factor*einsum('wa...,atm->wt...m', ov, -self.hm[self.slv,self.slo,:]).reshape(self.oo,*batch,3)
         # 3. Case (28) (S-1)(O1O2) (S-1)(O1O2)
-        XR = R[1][1][self.sl_S_1_dim3].reshape(self.no,self.no)
         factor = -1/sqrt2
-        hX[self.sl_S_1_dim3] += factor*einsum('wvm,ut,wt->vum', self.hm[self.slo,self.slo,:], self.delta_o, XR).reshape(self.oo,3)
-        hX[self.sl_S_1_dim3] += factor*einsum('utm,vw,wt->vum', self.hm[self.slo,self.slo,:], self.delta_o, XR).reshape(self.oo,3)
+        hX[self.sl_S_1_dim3] += factor*einsum('wvm,wu...->vu...m', self.hm[self.slo,self.slo,:], oo).reshape(self.oo,*batch,3)
+        hX[self.sl_S_1_dim3] += factor*einsum('utm,vt...->vu...m', self.hm[self.slo,self.slo,:], oo).reshape(self.oo,*batch,3)
         # 4. Case (29) (S-1)(O1O2) (S-1)(O1O1)
-        XR = R[1][1][self.sl_S_1_dim4]
         factor = -1/sqrt2
-        hX[self.sl_S_1_dim3] += factor*einsum('uvm,ut,t->vum', self.hm[self.slo,self.slo,:], self.delta_o, XR).reshape(self.oo,3)
-        hX[self.sl_S_1_dim3] += factor*einsum('uvm,vt,t->vum', self.hm[self.slo,self.slo,:], self.delta_o-1/self.S, XR).reshape(self.oo,3)
+        hX[self.sl_S_1_dim3] += factor*einsum('uvm,u...->vu...m', self.hm[self.slo,self.slo,:], diag).reshape(self.oo,*batch,3)
+        hX[self.sl_S_1_dim3] += factor*einsum('uvm,vt,t...->vu...m', self.hm[self.slo,self.slo,:], self.delta_o-1/self.S, diag).reshape(self.oo,*batch,3)
         # =============== line4 ===============
         # 0. Case (5) (S-1)(O1O1) (S-1)(CV1) = 0 #
         # 1. Case (14) (S-1)(O1O1) (S-1)(CO1)
-        XR = R[1][1][self.sl_S_1_dim1].reshape(self.nc,self.no)
         factor = -1.0/(2*sqrt(self.S*(2*self.S-1)))
-        hX[self.sl_S_1_dim4] += factor*einsum('iu,uim,ut->tm',XR, -self.hm[self.slo,self.slc,:],\
-                       ((1-self.S)/self.S) + 2*(self.S-1)*self.delta_o)
+        hX[self.sl_S_1_dim4] += factor*einsum('iu...,uim,ut->t...m', co, -self.hm[self.slo,self.slc,:], weight)
         # 2. Case (22) (S-1)(O1O1) (S-1)(OV1)
-        XR = R[1][1][self.sl_S_1_dim2].reshape(self.no,self.nv)
         factor = -1.0/(2*sqrt(self.S*(2*self.S-1)))
-        hX[self.sl_S_1_dim4] += factor*einsum('ua,aum,ut->tm',XR, -self.hm[self.slv,self.slo,:],\
-                      ((1-self.S)/self.S + 2*(self.S-1)*self.delta_o))
+        hX[self.sl_S_1_dim4] += factor*einsum('ua...,aum,ut->t...m', ov, -self.hm[self.slv,self.slo,:], weight)
         # 3. Case (29) (S-1)(O1O1) (S-1)(O1O2)
-        XR = R[1][1][self.sl_S_1_dim3].reshape(self.no,self.no)
         factor = -1/sqrt2
-        hX[self.sl_S_1_dim4] += factor*einsum('vu,uvm,ut->tm',XR, -self.hm[self.slo,self.slo,:], self.delta_o)
-        hX[self.sl_S_1_dim4] += factor*einsum('vu,uvm,vt->tm',XR, -self.hm[self.slo,self.slo,:], self.delta_o-1/self.S)
+        hX[self.sl_S_1_dim4] += factor*einsum('vt...,tvm->t...m', oo, -self.hm[self.slo,self.slo,:])
+        hX[self.sl_S_1_dim4] += factor*einsum('vu...,uvm,vt->t...m', oo, -self.hm[self.slo,self.slo,:], self.delta_o-1/self.S)
         # 4. Case (35) (S-1)(O1O1) (S-1)(O1O1) = 0
-        return XL@hX
+        return self.xp.tensordot(XL, hX, axes=(-1, 0))
     
     def interact_S_1GS(self, L, R):
         dim = self.cv+self.co+self.ov+self.oo+self.no
@@ -660,83 +647,71 @@ class SI_driver():
         return XL@hX
     
     def interact_S_1S(self, L, R):
+        xr = R[1][1]
+        batch = xr.shape[1:]
+        cv0, co, ov, cv1 = self._split_so(xr)
         dim = self.cv+self.co+self.ov+self.oo+self.no
-        hX = self.xp.zeros((dim,3,), dtype=np.complex128)
+        hX = self.xp.zeros((dim,*batch,3), dtype=np.complex128)
         # XL-- S-1 [CV CO OV OO O]
         XL = L[1][1]
-        # return XL@hX
         # =============== line0 ===============
         # Case (7) (S-1)(CV1) S(CV0)
-        XR = R[1][1][self.sl_S_dim0].reshape(self.nc,self.nv)
         factor = sqrt((2*self.S-1)/(2*self.S+1))/sqrt2
-        hX[self.sl_S_1_dim0] += factor*einsum('abm,ij,jb->iam', self.hm[self.slv,self.slv,:],self.delta_c, XR).reshape(self.cv,3)
-        hX[self.sl_S_1_dim0] += factor*einsum('jim,ab,jb->iam',-self.hm[self.slc,self.slc,:],self.delta_v, XR).reshape(self.cv,3)
+        hX[self.sl_S_1_dim0] += factor*einsum('abm,ib...->ia...m', self.hm[self.slv,self.slv,:], cv0).reshape(self.cv,*batch,3)
+        hX[self.sl_S_1_dim0] += factor*einsum('jim,ja...->ia...m', -self.hm[self.slc,self.slc,:], cv0).reshape(self.cv,*batch,3)
         # Case (8) (S-1)(CV1) S(CO0)
-        XR = R[1][1][self.sl_S_dim1].reshape(self.nc,self.no)
         factor = -sqrt((2*self.S-1)/(2*self.S+1))/(2*self.S)
-        hX[self.sl_S_1_dim0] += factor*einsum('atm,ij,jt->iam', self.hm[self.slv,self.slo,:],self.delta_c, XR).reshape(self.cv,3)
+        hX[self.sl_S_1_dim0] += factor*einsum('atm,it...->ia...m', self.hm[self.slv,self.slo,:], co).reshape(self.cv,*batch,3)
         # Case (9) (S-1)(CV1) S(OV0)
-        XR = R[1][1][self.sl_S_dim2].reshape(self.no,self.nv)
         factor = sqrt((2*self.S-1)/(2*self.S+1))/(2*self.S)
-        hX[self.sl_S_1_dim0] += factor*einsum('tim,ab,tb->iam', self.hm[self.slo,self.slc,:],self.delta_v, XR).reshape(self.cv,3)
+        hX[self.sl_S_1_dim0] += factor*einsum('tim,ta...->ia...m', self.hm[self.slo,self.slc,:], ov).reshape(self.cv,*batch,3)
         # Case (10) (S-1)(CV1) S(CV1)
-        XR = R[1][1][self.sl_S_dim3].reshape(self.nc,self.nv)
         factor = -sqrt(((1+self.S)*(2*self.S-1))/(2*self.S*(2*self.S+1)))
-        hX[self.sl_S_1_dim0] += factor*einsum('abm,ij,jb->iam', self.hm[self.slv,self.slv,:],self.delta_c, XR).reshape(self.cv,3)
-        hX[self.sl_S_1_dim0] += factor*einsum('jim,ab,jb->iam', self.hm[self.slc,self.slc,:],self.delta_v, XR).reshape(self.cv,3)
+        hX[self.sl_S_1_dim0] += factor*einsum('abm,ib...->ia...m', self.hm[self.slv,self.slv,:], cv1).reshape(self.cv,*batch,3)
+        hX[self.sl_S_1_dim0] += factor*einsum('jim,ja...->ia...m', self.hm[self.slc,self.slc,:], cv1).reshape(self.cv,*batch,3)
         # =============== line1 ===============
         # Case (16) (S-1)(CO1) S(CV0)
-        XR = R[1][1][self.sl_S_dim0].reshape(self.nc,self.nv)
         factor = sqrt((2*self.S-1)/(self.S))/2.
-        hX[self.sl_S_1_dim1] += factor*einsum('ubm,ij,jb->ium', self.hm[self.slo,self.slv,:],self.delta_c, XR).reshape(self.co,3)
+        hX[self.sl_S_1_dim1] += factor*einsum('ubm,ib...->iu...m', self.hm[self.slo,self.slv,:], cv0).reshape(self.co,*batch,3)
         # Case (17) (S-1)(CO1) S(CO0)
-        XR = R[1][1][self.sl_S_dim1].reshape(self.nc,self.no)
         factor = -sqrt((2*self.S-1)/(2*self.S))
-        hX[self.sl_S_1_dim1] += factor*einsum('jim,ut,jt->ium', self.hm[self.slc,self.slc,:],self.delta_o, XR).reshape(self.co,3)
-        hX[self.sl_S_1_dim1] += factor*einsum('utm,ij,jt->ium', self.hm[self.slo,self.slo,:]/(2*self.S-1),self.delta_c, XR).reshape(self.co,3)
+        hX[self.sl_S_1_dim1] += factor*einsum('jim,ju...->iu...m', self.hm[self.slc,self.slc,:], co).reshape(self.co,*batch,3)
+        hX[self.sl_S_1_dim1] += factor*einsum('utm,it...->iu...m', self.hm[self.slo,self.slo,:]/(2*self.S-1), co).reshape(self.co,*batch,3)
         # Case (18) (S-1)(CO1) S(OV0) = 0
         # Case (19) (S-1)(CO1) S(CV1)
-        XR = R[1][1][self.sl_S_dim3].reshape(self.nc,self.nv)
         factor = -sqrt(((1+self.S)*(2*self.S-1)))/(2*self.S)
-        hX[self.sl_S_1_dim1] += factor*einsum('ubm,ij,jb->ium', self.hm[self.slo,self.slv,:],self.delta_c, XR).reshape(self.co,3)
+        hX[self.sl_S_1_dim1] += factor*einsum('ubm,ib...->iu...m', self.hm[self.slo,self.slv,:], cv1).reshape(self.co,*batch,3)
         # =============== line2 ===============
         # Case (24) (S-1)(OV1) S(CV0)
-        XR = R[1][1][self.sl_S_dim0].reshape(self.nc,self.nv)
         factor = -sqrt((2*self.S-1)/(self.S))/2.
-        hX[self.sl_S_1_dim2] += factor*einsum('jum,ab,jb->uam', self.hm[self.slc,self.slo,:],self.delta_v, XR).reshape(self.ov,3)
+        hX[self.sl_S_1_dim2] += factor*einsum('jum,ja...->ua...m', self.hm[self.slc,self.slo,:], cv0).reshape(self.ov,*batch,3)
         # Case (25) (S-1)(OV1) S(CO0) = 0
         # Case (26) (S-1)(OV1) S(OV0)
-        XR = R[1][1][self.sl_S_dim2].reshape(self.no,self.nv)
         factor = sqrt((2*self.S-1)/(2*self.S))
-        hX[self.sl_S_1_dim2] += factor*einsum('abm,ut,tb->uam', self.hm[self.slv,self.slv,:],self.delta_o, XR).reshape(self.ov,3)
-        hX[self.sl_S_1_dim2] += factor*einsum('tum,ab,tb->uam', self.hm[self.slo,self.slo,:]/(2*self.S-1),self.delta_v, XR).reshape(self.ov,3)
+        hX[self.sl_S_1_dim2] += factor*einsum('abm,ub...->ua...m', self.hm[self.slv,self.slv,:], ov).reshape(self.ov,*batch,3)
+        hX[self.sl_S_1_dim2] += factor*einsum('tum,ta...->ua...m', self.hm[self.slo,self.slo,:]/(2*self.S-1), ov).reshape(self.ov,*batch,3)
         # Case (27) (S-1)(OV1) S(CV1)
-        XR = R[1][1][self.sl_S_dim3].reshape(self.nc,self.nv)
         factor = -sqrt(((1+self.S)*(2*self.S-1)))/(2*self.S)
-        hX[self.sl_S_1_dim2] += factor*einsum('jum,ab,jb->uam', self.hm[self.slc,self.slo,:],self.delta_v, XR).reshape(self.ov,3)
+        hX[self.sl_S_1_dim2] += factor*einsum('jum,ja...->ua...m', self.hm[self.slc,self.slo,:], cv1).reshape(self.ov,*batch,3)
         # =============== line3 ===============
         # Case (31) (S-1)(O1O2) S(CV0) = 0
         # Case (32) (S-1)(O1O2) S(CO0)
-        XR = R[1][1][self.sl_S_dim1].reshape(self.nc,self.no)
         factor = -1.0
-        hX[self.sl_S_1_dim3] += factor*einsum('jvm,tu,jt->vum', self.hm[self.slc,self.slo,:],self.delta_o, XR).reshape(self.oo,3)
+        hX[self.sl_S_1_dim3] += factor*einsum('jvm,ju...->vu...m', self.hm[self.slc,self.slo,:], co).reshape(self.oo,*batch,3)
         # Case (33) (S-1)(O1O2) S(OV0)
-        XR = R[1][1][self.sl_S_dim2].reshape(self.no,self.nv)
         factor = 1.0
-        hX[self.sl_S_1_dim3] += factor*einsum('ubm,vt,tb->vum', self.hm[self.slo,self.slv,:],self.delta_o, XR).reshape(self.oo,3)
+        hX[self.sl_S_1_dim3] += factor*einsum('ubm,vb...->vu...m', self.hm[self.slo,self.slv,:], ov).reshape(self.oo,*batch,3)
         # Case (34) (S-1)(O1O2) S(CV1) = 0
         # =============== line4 ===============
         # Case (37) (S-1)(O1O1) S(CV0) = 0
         # Case (38) (S-1)(O1O1) S(CO0)
-        XR = R[1][1][self.sl_S_dim1].reshape(self.nc,self.no)
         factor = -1.0
-        hX[self.sl_S_1_dim4] += factor*einsum('jtm,ut,jt->um', self.hm[self.slc,self.slo,:],(self.delta_o-1./(2*self.S)), XR)
+        hX[self.sl_S_1_dim4] += factor*einsum('jtm,ut,jt...->u...m', self.hm[self.slc,self.slo,:], self.delta_o-1./(2*self.S), co)
         # Case (39) (S-1)(O1O1) S(OV0)
-        XR = R[1][1][self.sl_S_dim2].reshape(self.no,self.nv)
         factor = 1.0
-        hX[self.sl_S_1_dim4] += factor*einsum('tbm,ut,tb->um', self.hm[self.slo,self.slv,:],(self.delta_o-1./(2*self.S)), XR)
+        hX[self.sl_S_1_dim4] += factor*einsum('tbm,ut,tb...->u...m', self.hm[self.slo,self.slv,:], self.delta_o-1./(2*self.S), ov)
         # Case (40) (S-1)(O1O1) S(CV1) = 0
-        return XL@hX
+        return self.xp.tensordot(XL, hX, axes=(-1, 0))
     
     def interact_S_1S1(self, L, R):
         XhX = self.xp.zeros((3,), dtype=np.complex128)
@@ -748,140 +723,133 @@ class SI_driver():
         return XhX
 
     def interact_GSS(self, L, R):
-        XhX = self.xp.zeros((3,), dtype=np.complex128)
+        xr = R[1][1]
+        batch = xr.shape[1:]
+        _, co, ov, cv1 = self._split_so(xr)
+        XhX = self.xp.zeros((*batch,3), dtype=np.complex128)
         # Case (42) GS S(CV0) = 0
         # Case (43) GS S(CO0)
-        XR = R[1][1][self.sl_S_dim1].reshape(self.nc,self.no)
         factor = -1/sqrt2
-        XhX += factor*einsum('jvm,jv->m', self.hm[self.slc,self.slo,:], XR)
+        XhX += factor*einsum('jvm,jv...->...m', self.hm[self.slc,self.slo,:], co)
         # Case (44) GS S(OV0)
-        XR = R[1][1][self.sl_S_dim2].reshape(self.no,self.nv)
         factor = 1/sqrt2
-        XhX += factor*einsum('vbm,vb->m', self.hm[self.slo,self.slv,:], XR)
+        XhX += factor*einsum('vbm,vb...->...m', self.hm[self.slo,self.slv,:], ov)
         # Case (45) GS S(CV1)
         if self.S != 0:
-            XR = R[1][1][self.sl_S_dim3].reshape(self.nc,self.nv)
             factor = -sqrt(self.S/(1+self.S))
-            XhX += factor*einsum('jbm,jb->m',self.hm[self.slc,self.slv,:], XR)
+            XhX += factor*einsum('jbm,jb...->...m', self.hm[self.slc,self.slv,:], cv1)
         return XhX
 
     def interact_GSS1(self, L, R):
-        XhX = self.xp.zeros((3,), dtype=np.complex128)
+        xr = R[1][1]
+        batch = xr.shape[1:]
+        XhX = self.xp.zeros((*batch,3), dtype=np.complex128)
         # Case (46) GS (S+1)(CV1)
-        XR = R[1][1].reshape(self.nc,self.nv)
+        XR = xr.reshape(self.nc,self.nv,*batch)
         factor = -1.0
-        XhX += factor*einsum('jbm,jb->m', self.hm[self.slc,self.slv,:], XR)
+        XhX += factor*einsum('jbm,jb...->...m', self.hm[self.slc,self.slv,:], XR)
         return XhX
     
     def interact_SS(self, L, R):
+        xr = R[1][1]
+        batch = xr.shape[1:]
+        cv0, co, ov, cv1 = self._split_so(xr)
         # XL-- S [CV CO OV CV]
         XL = L[1][1]
-        hX = self.xp.zeros((XL.shape[0],3,), dtype=np.complex128)
+        hX = self.xp.zeros((XL.shape[-1],*batch,3), dtype=np.complex128)
         # ====== line0 ==========
         # Case (47) S(CV0) S(CV0) = 0
         # Case (48) S(CV0) S(CO0)
-        XR = R[1][1][self.sl_S_dim1].reshape(self.nc,self.no)
         factor = -1/2
-        hX[self.sl_S_dim0] += factor*einsum('avm,ij,jv->iam', self.hm[self.slv,self.slo,:], self.delta_c, XR).reshape(self.cv,3)
+        hX[self.sl_S_dim0] += factor*einsum('avm,iv...->ia...m', self.hm[self.slv,self.slo,:], co).reshape(self.cv,*batch,3)
         # Case (49) S(CV0) S(OV0)
-        XR = R[1][1][self.sl_S_dim2].reshape(self.no,self.nv)
         factor = -1/2
-        hX[self.sl_S_dim0] += factor*einsum('vim,ab,vb->iam', self.hm[self.slo,self.slc,:], self.delta_v, XR).reshape(self.cv,3)
+        hX[self.sl_S_dim0] += factor*einsum('vim,va...->ia...m', self.hm[self.slo,self.slc,:], ov).reshape(self.cv,*batch,3)
         # Case (50) S(CV0) S(CV1)
         if self.S != 0:
-            XR = R[1][1][self.sl_S_dim3].reshape(self.nc,self.nv)
             factor = -sqrt(self.S/(2*(1+self.S)))
-            hX[self.sl_S_dim0] += factor*einsum('abm,ij,jb->iam', self.hm[self.slv,self.slv,:], self.delta_c, XR).reshape(self.cv,3)
-            hX[self.sl_S_dim0] += factor*einsum('jim,ab,jb->iam',-self.hm[self.slc,self.slc,:], self.delta_v, XR).reshape(self.cv,3)
+            hX[self.sl_S_dim0] += factor*einsum('abm,ib...->ia...m', self.hm[self.slv,self.slv,:], cv1).reshape(self.cv,*batch,3)
+            hX[self.sl_S_dim0] += factor*einsum('jim,ja...->ia...m', -self.hm[self.slc,self.slc,:], cv1).reshape(self.cv,*batch,3)
         # ====== line1 ==========
         # Case (48) S(CO0) S(CV0)
-        XR = R[1][1][self.sl_S_dim0].reshape(self.nc,self.nv)
         factor = -1/2
-        hX[self.sl_S_dim1] += factor*einsum('ia,avm,ij->jvm',XR, -self.hm[self.slv,self.slo,:], self.delta_c).reshape(self.co,3)
+        hX[self.sl_S_dim1] += factor*einsum('ja...,avm->jv...m', cv0, -self.hm[self.slv,self.slo,:]).reshape(self.co,*batch,3)
         # Case (52) S(CO0) S(CO0)
-        XR = R[1][1][self.sl_S_dim1].reshape(self.nc,self.no)
         factor = -1/sqrt2
-        hX[self.sl_S_dim1] += factor*einsum('uvm,ij,jv->ium', self.hm[self.slo,self.slo,:], self.delta_c, XR).reshape(self.co,3)
-        hX[self.sl_S_dim1] += factor*einsum('jim,uv,jv->ium',-self.hm[self.slc,self.slc,:], self.delta_o, XR).reshape(self.co,3)
+        hX[self.sl_S_dim1] += factor*einsum('uvm,iv...->iu...m', self.hm[self.slo,self.slo,:], co).reshape(self.co,*batch,3)
+        hX[self.sl_S_dim1] += factor*einsum('jim,ju...->iu...m', -self.hm[self.slc,self.slc,:], co).reshape(self.co,*batch,3)
         # Case (53) S(CO0) S(OV0) = 0
         # Case (54) S(CO0) S(CV1)
         if self.S != 0:
-            XR = R[1][1][self.sl_S_dim3].reshape(self.nc,self.nv)
             factor = (1-self.S)/(2*sqrt(self.S*(self.S+1)))
-            hX[self.sl_S_1_dim1] += factor*einsum('ubm,ij,jb->ium',self.hm[self.slo,self.slv,:], self.delta_c, XR).reshape(self.co,3)
+            hX[self.sl_S_1_dim1] += factor*einsum('ubm,ib...->iu...m', self.hm[self.slo,self.slv,:], cv1).reshape(self.co,*batch,3)
         # ====== line2 ==========
         # Case (49) S(OV0) S(CV0)
-        XR = R[1][1][self.sl_S_dim0].reshape(self.nc,self.nv)
         factor = -1/2
-        hX[self.sl_S_dim2] += factor*einsum('ia,vim,ab->vbm',XR, -self.hm[self.slo,self.slc,:], self.delta_v).reshape(self.ov,3)
+        hX[self.sl_S_dim2] += factor*einsum('ib...,vim->vb...m', cv0, -self.hm[self.slo,self.slc,:]).reshape(self.ov,*batch,3)
         # Case (53) S(OV0) S(CO0) = 0
         # Case (56) S(OV0) S(OV0)
-        XR = R[1][1][self.sl_S_dim2].reshape(self.no,self.nv)
         factor = 1/sqrt2
-        hX[self.sl_S_dim2] += factor*einsum('abm,uv,vb->uam', self.hm[self.slv,self.slv,:], self.delta_o, XR).reshape(self.ov,3)
-        hX[self.sl_S_dim2] += factor*einsum('vum,ab,vb->uam',-self.hm[self.slo,self.slo,:], self.delta_v, XR).reshape(self.ov,3)
+        hX[self.sl_S_dim2] += factor*einsum('abm,ub...->ua...m', self.hm[self.slv,self.slv,:], ov).reshape(self.ov,*batch,3)
+        hX[self.sl_S_dim2] += factor*einsum('vum,va...->ua...m', -self.hm[self.slo,self.slo,:], ov).reshape(self.ov,*batch,3)
         # Case (57) S(OV0) S(CV1)
         if self.S != 0:
-            XR = R[1][1][self.sl_S_dim3].reshape(self.nc,self.nv)
             factor = (self.S-1)/(2*sqrt(self.S*(self.S+1)))
-            hX[self.sl_S_dim2] += factor*einsum('jum,ab,jb->uam', self.hm[self.slc,self.slo,:], self.delta_v, XR).reshape(self.ov,3)
+            hX[self.sl_S_dim2] += factor*einsum('jum,ja...->ua...m', self.hm[self.slc,self.slo,:], cv1).reshape(self.ov,*batch,3)
         # ====== line3 ==========
         # Case (50) S(CV1) S(CV0)
-            XR = R[1][1][self.sl_S_dim0].reshape(self.nc,self.nv)
             factor = -sqrt(self.S/(2*(1+self.S)))
-            hX[self.sl_S_dim3] += factor*einsum('ia,abm,ij->jbm',XR,-self.hm[self.slv,self.slv,:], self.delta_c).reshape(self.cv,3)
-            hX[self.sl_S_dim3] += factor*einsum('ia,jim,ab->jbm',XR, self.hm[self.slc,self.slc,:], self.delta_v).reshape(self.cv,3)
+            hX[self.sl_S_dim3] += factor*einsum('ja...,abm->jb...m', cv0, -self.hm[self.slv,self.slv,:]).reshape(self.cv,*batch,3)
+            hX[self.sl_S_dim3] += factor*einsum('ib...,jim->jb...m', cv0, self.hm[self.slc,self.slc,:]).reshape(self.cv,*batch,3)
         # Case (54) S(CV1) S(CO0)
-            XR = R[1][1][self.sl_S_dim1].reshape(self.nc,self.no)
             factor = (1-self.S)/(2*sqrt(self.S*(self.S+1)))
-            hX[self.sl_S_dim3] += factor*einsum('iu,ubm,ij->jbm',XR,-self.hm[self.slo,self.slv,:], self.delta_c).reshape(self.cv,3)
+            hX[self.sl_S_dim3] += factor*einsum('ju...,ubm->jb...m', co, -self.hm[self.slo,self.slv,:]).reshape(self.cv,*batch,3)
         # Case (57) S(CV1) S(OV0)
-            XR = R[1][1][self.sl_S_dim2].reshape(self.no,self.nv)
             factor = (self.S-1)/(2*sqrt(self.S*(self.S+1)))
-            hX[self.sl_S_dim3] += factor*einsum('ua,jum,ab->jbm',XR,-self.hm[self.slc,self.slo,:], self.delta_v).reshape(self.cv,3)
+            hX[self.sl_S_dim3] += factor*einsum('ub...,jum->jb...m', ov, -self.hm[self.slc,self.slo,:]).reshape(self.cv,*batch,3)
         # Case (59) S(CV1) S(CV1)
-            XR = R[1][1][self.sl_S_dim3].reshape(self.nc,self.nv)
             factor = 1/(sqrt2*(1+self.S))
-            hX[self.sl_S_dim3] += factor*einsum('abm,ij,jb->iam', self.hm[self.slv,self.slv,:], self.delta_c, XR).reshape(self.cv,3)
-            hX[self.sl_S_dim3] += factor*einsum('jim,ab,jb->iam', self.hm[self.slc,self.slc,:], self.delta_v, XR).reshape(self.cv,3)
-        return XL@hX
+            hX[self.sl_S_dim3] += factor*einsum('abm,ib...->ia...m', self.hm[self.slv,self.slv,:], cv1).reshape(self.cv,*batch,3)
+            hX[self.sl_S_dim3] += factor*einsum('jim,ja...->ia...m', self.hm[self.slc,self.slc,:], cv1).reshape(self.cv,*batch,3)
+        return self.xp.tensordot(XL, hX, axes=(-1, 0))
 
     def interact_SS1(self, L, R):
+        xr = R[1][1]
+        batch = xr.shape[1:]
         # XL-- S [CV CO OV CV]
         XL = L[1][1]
-        hX = self.xp.zeros((XL.shape[0],3,), dtype=np.complex128)
-        XR = R[1][1].reshape(self.nc,self.nv)
+        hX = self.xp.zeros((XL.shape[-1],*batch,3), dtype=np.complex128)
+        XR = xr.reshape(self.nc,self.nv,*batch)
         # ====== line0 ==========
         # Case (51) S(CV0) (S+1)(CV1)
         factor = 1/sqrt2
-        hX[self.sl_S_dim0] += factor*einsum('jim,ab,jb->iam', self.hm[self.slc,self.slc,:], self.delta_v, XR).reshape(self.cv,3)
-        hX[self.sl_S_dim0] += factor*einsum('abm,ij,jb->iam',-self.hm[self.slv,self.slv,:], self.delta_c, XR).reshape(self.cv,3)
+        hX[self.sl_S_dim0] += factor*einsum('jim,ja...->ia...m', self.hm[self.slc,self.slc,:], XR).reshape(self.cv,*batch,3)
+        hX[self.sl_S_dim0] += factor*einsum('abm,ib...->ia...m', -self.hm[self.slv,self.slv,:], XR).reshape(self.cv,*batch,3)
         # ====== line1 ==========
         # Case (55) S(CO0) (S+1)(CV1)
         factor = -1.
-        hX[self.sl_S_dim1] += factor*einsum('ubm,ij,jb->ium', self.hm[self.slo,self.slv,:], self.delta_c, XR).reshape(self.co,3)
+        hX[self.sl_S_dim1] += factor*einsum('ubm,ib...->iu...m', self.hm[self.slo,self.slv,:], XR).reshape(self.co,*batch,3)
         # ====== line2 ==========
         # Case (58) S(OV0) (S+1)(CV1)
         factor = 1.
-        hX[self.sl_S_dim2] += factor*einsum('jum,ab,jb->uam', self.hm[self.slc,self.slo,:], self.delta_v, XR).reshape(self.ov,3)
+        hX[self.sl_S_dim2] += factor*einsum('jum,ja...->ua...m', self.hm[self.slc,self.slo,:], XR).reshape(self.ov,*batch,3)
         # ====== line3 ==========
         # Case (60) (S+1)(CV1) (S+1)(CV1)
         if self.S != 0:
             factor = -sqrt(self.S/(2*(self.S+1)))
-            hX[self.sl_S_dim3] += factor*einsum('jim,ab,jb->iam', self.hm[self.slc,self.slc,:], self.delta_v, XR).reshape(self.cv,3)
-            hX[self.sl_S_dim3] += factor*einsum('abm,ij,jb->iam', self.hm[self.slv,self.slv,:], self.delta_c, XR).reshape(self.cv,3)
-        return XL@hX
+            hX[self.sl_S_dim3] += factor*einsum('jim,ja...->ia...m', self.hm[self.slc,self.slc,:], XR).reshape(self.cv,*batch,3)
+            hX[self.sl_S_dim3] += factor*einsum('abm,ib...->ia...m', self.hm[self.slv,self.slv,:], XR).reshape(self.cv,*batch,3)
+        return self.xp.tensordot(XL, hX, axes=(-1, 0))
     
     def interact_S1S1(self, L, R):
-        XhX = self.xp.zeros((3,), dtype=np.complex128)
-        # Case (61) S(CO0) (S+1)(CV1)
-        XR = R[1][1].reshape(self.nc,self.nv)
-        XL = L[1][1].reshape(self.nc,self.nv)
-        factor = 1/sqrt2
-        XhX += factor*einsum('ia,abm,ij,jb->m',XL, self.hm[self.slv,self.slv,:], self.delta_c, XR)
-        XhX += factor*einsum('ia,jim,ab,jb->m',XL, self.hm[self.slc,self.slc,:], self.delta_v, XR)
-        return XhX
-    
+        xr = R[1][1]
+        batch = xr.shape[1:]
+        # Case (61) S+1 S+1。消去两个单位矩阵，保留左态的批次维。
+        XR = xr.reshape(self.nc,self.nv,*batch)
+        hX = einsum('abm,ib...->ia...m', self.hm[self.slv,self.slv,:], XR)
+        hX += einsum('jim,ja...->ia...m', self.hm[self.slc,self.slc,:], XR)
+        return self.xp.tensordot(L[1][1], hX.reshape(self.cv,*batch,3), axes=(-1, 0)) / sqrt2
+
     # The following content concerns the calculation of the transition density matrices.
     # then obtain oscillator strength
     def make_dm_local(self, SL, SR, Li, Ri, L, R):

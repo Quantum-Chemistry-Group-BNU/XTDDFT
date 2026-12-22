@@ -69,7 +69,7 @@ def _st2so(eigvec, nc, no, nv):
     cv1 = eigvec[nc * (no + nv) + no * nv:]
     cva = (cv0 - cv1) / np.sqrt(2.0)
     cvb = (cv0 + cv1) / np.sqrt(2.0)
-    return np.vstack((cva, ov0, co0, cvb))
+    return get_array_module(eigvec).vstack((cva, ov0, co0, cvb))
 
 
 def _st2so_matrix(nc, no, nv):
@@ -1111,19 +1111,10 @@ class XTDA(XTDDFT_base):
         return (2.0 / 3.0) * energies * np.einsum("sx,sx->s", trans_dip, trans_dip)
 
     def _full_spin_conserving_amplitudes(self, vectors):
-        cv_a, ov_a, co_b, cv_b = self._split_analysis_vectors(vectors)
-        amps_a = []
-        amps_b = []
-        for istate in range(cv_a.shape[0]):
-            xa = np.zeros((self.nc + self.no, self.nv))
-            xb = np.zeros((self.nc, self.no + self.nv))
-            xa[:self.nc, :] = cv_a[istate]
-            xa[self.nc:, :] = ov_a[istate]
-            xb[:, :self.no] = co_b[istate]
-            xb[:, self.no:] = cv_b[istate]
-            amps_a.append(xa)
-            amps_b.append(xb)
-        return amps_a, amps_b
+        if not self.type_u:
+            vectors = _st2so(vectors, self.nc, self.no, self.nv)
+        # _split_vectors 接收工作顺序，beta 的 CO/CV 按占据轨道交错。
+        return self._split_vectors(vectors[np.argsort(self.order)].T, self.ctx)
 
     def _transition_dipole_matrix_restricted(self, include_ground_dipole=False):
         # Already compared and verified against the NTO_XTDDFT.pdf & xtda+soc derivation.pdf  by Longfei Chang 26.09.08

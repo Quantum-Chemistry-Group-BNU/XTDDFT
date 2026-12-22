@@ -6,7 +6,9 @@ import numpy as np
 import pytest
 from pyscf import dft, gto
 
-from XTDDFT.XTDDFT.grad._backend import reference_xc_derivatives
+from XTDDFT.XTDDFT.grad import _backend
+from XTDDFT.XTDDFT.grad._backend import mcol_block_size, reference_xc_derivatives
+from XTDDFT.utils import nac_tools
 
 mod = import_module("XTDDFT.XTDDFT.nac.MECI")
 
@@ -23,8 +25,62 @@ def reference():
     return mf
 
 
+@pytest.fixture
+def separate(monkeypatch):
+    # 明确走独立梯度和 NAC 的回退路径，以检查跨调用的缓存及其清理。
+    monkeypatch.delattr(nac_tools._AnalyticNAC, "kernel_with_gradients")
+
+
+@pytest.mark.parametrize("ref", [dft.ROKS, dft.UKS])
+@pytest.mark.parametrize("cls, method, xc", [
+    (mod.XSF_TDA_down, 0, "b3lyp"),
+    (mod.SF_TDA_up, 0, "lda,vwn"),
+    (mod.XSF_TDA_down, 1, "b3lyp"),
+    (mod.SF_TDA_up, 1, "pbe"),
+    (mod.XTDA, 0, "b3lyp"),
+    (mod.XTDA, 0, "lda,vwn"),
+])
+@pytest.mark.parametrize("fitted", [False, True], ids=["direct", "df"])
+def test_joint_derivatives(reference, ref, cls, method, xc, fitted):
+    mf = ref(reference.mol, xc=xc)
+    if fitted:
+        mf = mf.density_fit()
+    mf.grids.level = 0
+    mf.chkfile = None
+    mf.run(conv_tol=1e-12)
+    assert mf.converged
+    options = {} if cls is mod.XTDA else dict(collinear_samples=6 * method)
+    td = cls(mf, method=method, davidson=False, **options)
+    td.kernel(nstates=3)
+    solver = mod.MECI(td, buffer_states=1)
+    g1, g2 = mod._state_gradient_pair(td, (1, 2), reuse_xc=False)
+    d = solver._nac_cls(td, (1, 2)).kernel()[1, 2]
+    # 通过 MECI 反序请求两个态。若退回独立求解，coupling 会为空。
+    with patch.object(nac_tools, "_xc_grid_blocks", wraps=nac_tools._xc_grid_blocks) as blocks:
+        with mod._geometry_derivatives(solver, td, (2, 1), td.e[1]-td.e[0], True) as (grads, coupling):
+            assert coupling is not None
+            np.testing.assert_allclose((*grads, coupling), (g2, g1, -d), atol=2e-8, rtol=2e-7)
+    first = "spin_conserving" if cls is mod.XTDA else "spin_flip"
+    assert [call.args[4] for call in blocks.call_args_list] == [first, "longitudinal"]
+    assert not hasattr(td, "_meci_xc_blocks")
+
+
+def test_host_cache_budget(reference, monkeypatch):
+    from types import SimpleNamespace
+
+    td = mod.XSF_TDA_down(reference, method=1, collinear_samples=60)
+    monkeypatch.setattr(reference, "max_memory", 4000)
+    monkeypatch.setattr(mod.lib, "current_memory", lambda: (800, 0))
+    for available in (0, 600_000_000, 8_000_000_000):
+        monkeypatch.setattr(_backend.psutil, "virtual_memory", lambda: SimpleNamespace(available=available))
+        expected = min(available, 3_200_000_000) // 4
+        with mod._reference_xc_scope(td, (1, 2)):
+            assert td._meci_xc_blocks["budget"] == expected
+        assert nac_tools._NACXCCache(reference, [(1, 2), (1, 3)]).remaining == expected
+
+
 @pytest.mark.parametrize("cls", [mod.XTDA, mod.XSF_TDA_down, mod.SF_TDA_up])
-def test_shared_third_derivatives(reference, cls):
+def test_shared_third_derivatives(reference, cls, separate):
     obj, attr = ((reference._numint, "eval_xc_eff") if cls is mod.XTDA
                  else (pytest.importorskip("mcfun"), "eval_xc_eff_sf"))
     options = dict(method=0) if cls is mod.XTDA else dict(
@@ -51,6 +107,22 @@ def test_shared_third_derivatives(reference, cls):
         np.testing.assert_allclose(rec.h_vec, pint @ expected, atol=1e-10, rtol=0)
 
 
+def test_mcol_memory_budget(reference, monkeypatch):
+    td = mod.XSF_TDA_down(reference, method=1, collinear_samples=60)
+    monkeypatch.setattr(mod, "is_gpu_mf", lambda mf: True)
+    monkeypatch.setattr(mod, "_state_gradient", lambda td, state: None)
+    monkeypatch.setattr(mod, "xc_cache_budget", lambda mf: 12_000_000_000)
+    for gib, size in [(40, 16384), (16, 7168), (8, 3584), (2, 512)]:
+        free = gib * 1024**3
+        monkeypatch.setattr(mod, "gpu_available_memory", lambda: free)
+        with mod._gradient_pair_scope(td, (1, 2)):
+            cache = td._meci_xc_blocks
+            assert cache["blksize"] == size
+            assert cache["budget"] == free // 8
+        assert not hasattr(td, "_meci_xc_blocks")
+    assert mcol_block_size(16 * 1024**3, 256, 120) == 4096
+
+
 def test_reference_cache_isolation():
     cache = dict(blocks={}, hits=0, misses=0, bytes=0)
     rho = np.arange(24., dtype=float).reshape(2, 4, 3)
@@ -73,7 +145,7 @@ def test_reference_cache_isolation():
     assert not cache["blocks"]
 
 
-def test_cache_cleanup(reference, monkeypatch):
+def test_cache_cleanup(reference, monkeypatch, separate):
     td = mod.XTDA(reference, davidson=False)
     td.kernel(nstates=2)
     solver = mod.MECI(td, states=(1, 2), buffer_states=0)
@@ -102,7 +174,7 @@ def test_cache_cleanup(reference, monkeypatch):
     assert stats["misses"] > 0 and not hasattr(td, "_meci_xc_blocks")
 
 
-def test_geometry_cache_lifetime(reference):
+def test_geometry_cache_lifetime(reference, separate):
     td = mod.XTDA(reference, davidson=False)
     td.kernel(nstates=2)
     solver = mod.MECI(td, states=(1, 2), buffer_states=0)

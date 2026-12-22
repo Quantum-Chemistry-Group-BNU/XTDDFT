@@ -89,6 +89,6 @@ When BLAS thread limits are already fixed to `1`, XTDDFT automatically selects u
 | Transition densities, dipoles, NTOs | Yes | Yes (cast to CPU) | Yes | Partial (NTO cubes yes; length-gauge dipoles molecular only) |
 | Analytic excited-state gradients | Yes (ROKS `XSF_TDA_down`: `SA=0` or `3`) | Yes (no MGGA; no `mcol_grad_shift>0`) | Yes | No |
 | Finite-difference gradients | Yes | Partial (`excited_energy`) | Yes | No |
-| Analytic & finite-difference NACs | Yes | No | Yes | No |
-| Single-ended `MECI` optimizer | Yes | No | Yes | No |
+| [Analytic and finite-difference NACs](nac.md) | Yes | Yes (finite differences require ROKS) | Yes | No |
+| Single-ended `MECI` optimizer | Yes | Yes | Yes | No |
 | `SOCSI` & X2C Zeeman (`soc`) | Yes | Yes (`backend="gpu"`) | Yes | No |

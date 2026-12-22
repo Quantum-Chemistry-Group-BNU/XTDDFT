@@ -35,8 +35,10 @@ def test_stalled_gp_keeps_accepted_geometry(monkeypatch):
          patch.object(mod, "_project_geometry", wraps=project) as projections:
         solver.kernel()
         # 1+6+1 个位移均需重算，切换本身只增加一次 NAC。
-        assert (solve.call_count, track.call_count, grad.call_count, coupling.call_count) == (8, 8, 6, 2)
+        assert (solve.call_count, track.call_count, grad.call_count, coupling.call_count) == (8, 8, 4, 2)
         initial, first, switch, following = projections.call_args_list
+        # 前两个构型各自独立求两次梯度，GP 新构型只调用一次联合梯度和 NAC。
+        assert following.kwargs["coupling"] is not None
         assert first.args[1] is switch.args[1] and first.args[3] is switch.args[3]
         assert following.args[1] is not switch.args[1]
     original, switched = solver.history[1], switch.args[2]

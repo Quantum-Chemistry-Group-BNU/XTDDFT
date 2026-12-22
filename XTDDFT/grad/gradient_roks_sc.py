@@ -15,8 +15,9 @@ from ..xtda import _st2so
 from ...utils.backend import asnumpy
 from ...utils.hxc_part import cpu_tda_gga_eval_mat
 from . import _validate_gradient_solution
+from ._zvector import roks_gradient_z
 from ._backend import (
-    array_module, is_gpu_mf, nuclear_gradient, ucphf_module,
+    array_module, gpu_hcore_energy, is_gpu_mf, nuclear_gradient,
     cpu_df_get_jk, cpu_df_td_aux, validate_gradient_backend, df_jk_energies_per_atom,
     cpu_td_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
     reference_xc_derivatives,
@@ -208,7 +209,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
         block_loop = ni.block_loop(mol, grids, nao, ao_deriv, max_memory)
 
     combine_fock = combine_fock and not gpu and xctype == 'GGA' and dmoo is not None and with_kxc
-    gradient_cache = None if gpu else getattr(td_grad.base, "_meci_xc_blocks", None)
+    gradient_cache = getattr(td_grad.base, "_meci_xc_blocks", None)
     for block, (ao, mask, weight, coords) in enumerate(block_loop):
         if xctype == 'LDA':
             ao0 = ao[0]
@@ -317,11 +318,13 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
 
 
 
-def grad_elec(td, atmlst=None, max_memory=2000,
-              verbose=logger.INFO):
+def grad_elec(td, atmlst=None, max_memory=2000, verbose=logger.INFO):
     """ROKS spin-conserving XTDA excitation-energy nuclear derivative."""
-    # log = logger.new_logger(td, verbose)
-    # time0 = logger.process_clock(), logger.perf_counter()
+    return next(_gradient_steps(td, atmlst, max_memory, verbose))
+
+
+def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
+                    *, joint=False, joint_xc=False):
 
     mf = td.base._scf
     _validate_gradient_solution(td.base, td.state)
@@ -338,10 +341,8 @@ def grad_elec(td, atmlst=None, max_memory=2000,
     time0 = log.init_timer()
     time1 = time0
 
-    restricted_energy = xp.asarray(mf.mo_energy)
     restricted_coeff = xp.asarray(mf.mo_coeff)
     restricted_occ = xp.asarray(mf.mo_occ)
-    mo_energy = xp.stack((restricted_energy, restricted_energy))
     mo_coeff = xp.stack((restricted_coeff, restricted_coeff))
     mo_occ = xp.stack((restricted_occ >= 1, restricted_occ >= 2)).astype(float)
     nao, nmo = mo_coeff[0].shape
@@ -402,17 +403,6 @@ def grad_elec(td, atmlst=None, max_memory=2000,
     fockb = h1e + vhf[1]
     fockamo = mo_coeff[0].T @ focka @ mo_coeff[0]
     fockbmo = mo_coeff[1].T @ fockb @ mo_coeff[1]
-    # symmetrized Fock blocks, perpare for solve Z-vector equation
-    fockacc = (fockamo[:nc, :nc] + fockamo[:nc, :nc].T) / 2
-    fockaoc = (fockamo[nc:ni, :nc] + fockamo[:nc, nc:ni].T) / 2
-    fockavc = (fockamo[ni:, :nc] + fockamo[:nc, ni:].T) / 2
-    fockavv = (fockamo[ni:, ni:] + fockamo[ni:, ni:].T) / 2
-    fockaoo = (fockamo[nc:ni, nc:ni] + fockamo[nc:ni, nc:ni].T) / 2
-    fockbcc = (fockbmo[:nc, :nc] + fockbmo[:nc, :nc].T) / 2
-    fockbvc = (fockbmo[ni:, :nc] + fockbmo[:nc, ni:].T) / 2
-    fockbvv = (fockbmo[ni:, ni:] + fockbmo[ni:, ni:].T) / 2
-    fockbvo = (fockbmo[ni:, nc:ni] + fockbmo[nc:ni, ni:].T) / 2
-    fockboo = (fockbmo[nc:ni, nc:ni] + fockbmo[nc:ni, nc:ni].T) / 2
     time1 = log.timer("prepare stage", *time1)
 
     # 2. functional derivative, include derivative respect to mo_coeff and coordinate
@@ -422,10 +412,16 @@ def grad_elec(td, atmlst=None, max_memory=2000,
     omega, alpha, hyb = ni_.rsh_and_hybrid_coeff(mf.xc, mol.spin)
     # f1vo: f^{xc}[X], f1oo: f^{xc}[T], vxc1: v^{xc}[\rho], k1ao: g^{xc}[X,X] 
     # and their derivative
-    f1vo, f1oo, vxc1, k1ao = _contract_xc_kernel(
-        tdro, mf.xc, (dmxa, dmxb), (dmza, dmzb), True, True, max_memory, combine_fock=True
-    )
-    time1 = log.timer("construct xc kernel", *time1)
+    if joint_xc:
+        # 第一轮已将本态的二阶和三阶核贡献合并到 f1oo。
+        f1vo, f1oo = yield (dmza, dmzb)
+        k1ao = xp.zeros_like(f1oo)
+        time1 = log.init_timer()
+    else:
+        f1vo, f1oo, vxc1, k1ao = _contract_xc_kernel(
+            tdro, mf.xc, (dmxa, dmxb), (dmza, dmzb), True, True, max_memory, combine_fock=True
+        )
+        time1 = log.timer("construct xc kernel", *time1)
 
     # 3.1 construct Q matrix
     with_k = ni_.libxc.is_hybrid_xc(mf.xc)
@@ -504,119 +500,12 @@ def grad_elec(td, atmlst=None, max_memory=2000,
     w = xp.hstack((wvc.ravel(), wvo.ravel(), woc.ravel()))
     time1 = log.timer("calculate Q", *time1)
 
-    # 4. constuct G[Z^S] and solve Z-vector equation
-    vresp = mf.gen_response(mo_coeff, mo_occ, hermi=1)  # invoke UKS function, same with upper
-    z_matvecs = 0
-    def matvec(x):  # ROHF VC/VO/OC orbital Hessian (same as down-rohf)
-        nonlocal z_matvecs
-        z_matvecs += 1
-        xvc = x[:nv*nc].reshape(nv, nc)
-        xvo = x[nv*nc:nv*nc+nv*no].reshape(nv, no)
-        xoc = x[nv*nc+nv*no:].reshape(no, nc)
-        xa = xp.hstack((xvc, xvo))
-        xb = xp.vstack((xoc, xvc))
-        dm1 = xp.zeros((2, nao, nao))
-        dma = orbv_a @ xa @ orbo_a.T
-        dmb = orbv_b @ xb @ orbo_b.T
-        # dma = xp.einsum('ka,ai,il->kl', orbv_a, xa, orbo_a.T)
-        # dmb = xp.einsum('ka,ai,il->kl', orbv_b, xb, orbo_b.T)
-        dm1[0] += (dma + dma.T) / 2  # Z^{S,\alpha}
-        dm1[1] += (dmb + dmb.T) / 2  # Z^{S,\beta}
-        v1 = vresp(dm1)  # G_{\mu\nu}^{\sigma}[Z^S]
-        v1a = orbv_a.T @ v1[0] @ orbo_a
-        v1b = orbv_b.T @ v1[1] @ orbo_b
-        # v1a = xp.einsum('ak,kl,li->ai', orbv_a.T, v1[0], orbo_a)
-        # v1b = xp.einsum('ak,kl,li->ai', orbv_b.T, v1[1], orbo_b)
-        vvc = (v1a[:, :nc] + v1b[no:, :])  # G_{a'i'}^{\alpha}[Z^S]+G_{a'i'}^{\beta}[Z^S]
-        voc = v1b[:no, :]  # G_{t'i'}^{\beta}[Z^S]
-        vvo = v1a[:, nc:]  # G_{a't'}^{\alpha}[Z^S]
-        Fxvc = xp.zeros((nv, nc))
-        Fxvc -= xp.einsum('bi,ab->ai', xvc, fockavv)
-        Fxvc -= xp.einsum('bi,ab->ai', xvc, fockbvv)
-        Fxvc += xp.einsum('aj,ji->ai', xvc, fockacc)
-        Fxvc += xp.einsum('aj,ji->ai', xvc, fockbcc)
-        Fxvc -= xp.einsum('ti,at->ai', xoc, fockbvo)
-        Fxvc += xp.einsum('at,ti->ai', xvo, fockaoc)
-        Fxvc -= vvc * 2
-        Fxvo = xp.zeros((nv, no))
-        Fxvo -= xp.einsum('ti,ai->at', xoc, fockbvc)
-        Fxvo += xp.einsum('ai,ti->at', xvc, fockaoc)
-        Fxvo -= xp.einsum('bt,ba->at', xvo, fockavv)
-        Fxvo += xp.einsum('au,tu->at', xvo, fockaoo)
-        Fxvo -= vvo * 2
-        Fxoc = xp.zeros((no, nc))
-        Fxoc -= xp.einsum('ui,tu->ti', xoc, fockboo)
-        Fxoc += xp.einsum('tj,ij->ti', xoc, fockbcc)
-        Fxoc -= xp.einsum('ai,at->ti', xvc, fockbvo)
-        Fxoc += xp.einsum('at,ai->ti', xvo, fockavc)
-        Fxoc -= voc * 2
-        return xp.hstack((Fxvc.ravel(), Fxvo.ravel(), Fxoc.ravel()))
+    # 4. 独立计算在此求解，联合计算将右端交给 NAC 并接收 Z 和响应。
+    z1a, z1b, z1ao, veff = yield from roks_gradient_z(
+        td, w, mo_coeff, mo_occ, fockamo, fockbmo, nc, no, log, joint=joint)
+    time1 = log.init_timer() if joint else log.timer("Z-vector equation solver", *time1)
 
-
-    # Z, instead of 1/2 Z
-    if gpu:
-        from cupyx.scipy.sparse.linalg import LinearOperator, gmres
-    else:
-        from scipy.sparse.linalg import LinearOperator, gmres
-    # Fock-diagonal preconditioner
-    dvc = (
-        xp.diag(fockacc)[None, :] + xp.diag(fockbcc)[None, :]
-        - xp.diag(fockavv)[:, None] - xp.diag(fockbvv)[:, None]
-    )
-    dvo = xp.diag(fockaoo)[None, :] - xp.diag(fockavv)[:, None]
-    doc = xp.diag(fockbcc)[None, :] - xp.diag(fockboo)[:, None]
-    diagonal = xp.hstack((dvc.ravel(), dvo.ravel(), doc.ravel()))
-    floor = 1e-8
-    diagonal = xp.where(
-        xp.abs(diagonal) < floor,
-        xp.where(diagonal < 0, -floor, floor),
-        diagonal
-    )
-    inv_diagonal = 1.0 / diagonal
-
-    operator = LinearOperator((w.size, w.size), matvec=matvec, dtype=w.dtype)
-    precond = LinearOperator(
-        operator.shape,
-        matvec=lambda x: inv_diagonal * x.ravel(),
-        dtype=w.dtype,
-    )
-    z_callbacks = 0
-
-    def count_z_iteration(_):
-        nonlocal z_callbacks
-        z_callbacks += 1
-
-    if gpu:
-        # CuPy calls the x callback at every residual check, including the
-        # initial/final check. Subtract these matvecs to count Arnoldi steps.
-        z, info = gmres(operator, w, M=precond, tol=td.cphf_conv_tol,
-                        maxiter=td.cphf_max_cycle,
-                        callback=count_z_iteration, callback_type='x')
-        z_iterations = z_matvecs - z_callbacks
-    else:
-        # Explicit pr_norm preserves maxiter's restart-cycle meaning in SciPy.
-        z, info = gmres(operator, w, M=precond, rtol=td.cphf_conv_tol,
-                        maxiter=td.cphf_max_cycle,
-                        callback=count_z_iteration, callback_type='pr_norm')
-        z_iterations = z_callbacks
-    log.info("Z-vector iterations (GMRES inner): %d; matvec calls: %d",
-             z_iterations, z_matvecs)
-    if info != 0:
-        raise RuntimeError(f"Z-vector GMRES failed: info={info}")
-
-    zvc = z[:nv*nc].reshape(nv, nc)
-    zvo = z[nv*nc:nv*nc+nv*no].reshape(nv, no)
-    zoc = z[nv*nc+nv*no:].reshape(no, nc)
-    z1a = xp.hstack((zvc, zvo))
-    z1b = xp.vstack((zoc, zvc))
-    time1 = log.timer('Z-vector equation solver', *time1)
-
-    # 5.1 construct complete W matrix
-    # correct term make Za not equal Zb need construct full W matrix
-    z1ao = xp.empty((2, nao, nao))
-    z1ao[0] = orbv_a @ z1a @ orbo_a.T
-    z1ao[1] = orbv_b @ z1b @ orbo_b.T
-    veff = vresp((z1ao + z1ao.transpose(0, 2, 1)) / 2)
+    # 5.1 construct W matrix
     im0a = xp.zeros((nmo, nmo))
     im0b = xp.zeros((nmo, nmo))
     im0a[:ni, :ni] += fockamo[:ni, :ni]  # ground state
@@ -666,6 +555,12 @@ def grad_elec(td, atmlst=None, max_memory=2000,
     im0 = mo_coeff[0] @ im0 @ mo_coeff[0].T
     time1 = log.timer("calculate W", *time1)
 
+    if joint_xc:
+        # 交回对称 Z，与 NAC 共用第二轮格点。
+        fxcz1, vxc1 = yield (z1ao + z1ao.transpose(0, 2, 1)) * .5
+        time1 = log.init_timer()
+
+
     # 6. derivative of coordinate
     dmz1dvva = (z1ao[0] + z1ao[0].T) / 2 + dmza  # T_{\mu\nu}^{\alpha} + Z^{S,\alpha}
     dmz1doob = (z1ao[1] + z1ao[1].T) / 2 + dmzb  # T_{\mu\nu}^{\beta} + Z^{S,\beta}
@@ -674,20 +569,16 @@ def grad_elec(td, atmlst=None, max_memory=2000,
     oo0b = orbo_b @ orbo_b.T
     as_dm1 = oo0a + oo0b + dmz1dvva + dmz1doob  # follow CPU version naming convention
     as_dm1 = (as_dm1 + as_dm1.T) * 0.5
-    fxcz1 = _contract_xc_kernel(
-        tdro, mf.xc, z1ao, None, False, False, max_memory, with_value=False
-    )[0]
+    if not joint_xc:
+        fxcz1 = _contract_xc_kernel(
+            tdro, mf.xc, z1ao, None, False, False, max_memory, with_value=False
+        )[0]
 
     if gpu:
         from gpu4pyscf.grad import tduks as gpu_tduks_grad
         from gpu4pyscf.grad import rhf as gpu_rhf_grad
 
         mf_grad = gpu_rhf_grad.Gradients(mf)
-        h1 = xp.asarray(mf_grad.get_hcore(mol))
-        s1 = xp.asarray(mf_grad.get_ovlp(mol))
-        dh_ground_and_td = gpu_rhf_grad.contract_h1e_dm(mol, h1, as_dm1, hermi=1)
-        ds = gpu_rhf_grad.contract_h1e_dm(mol, s1, im0, hermi=0)
-        dh1e_ground_and_td = gpu_rhf_grad.int3c2e.get_dh1e(mol, as_dm1)  # 1/r like terms
 
         if getattr(mf, "with_df", None) is not None:
             from gpu4pyscf.df.grad import tduks as df_tduks_grad
@@ -734,7 +625,7 @@ def grad_elec(td, atmlst=None, max_memory=2000,
             dvhf -= 2 * get_veff(td, mol,
                     xp.stack(((dmxa - dmxa.T) * 0.5, (dmxb - dmxb.T) * 0.5)),
                     j_factor=0.0, k_factor = k_factor, omega=omega, hermi=2)
-        de = dh_ground_and_td + xp.asnumpy(dh1e_ground_and_td) - ds + 2 * dvhf
+        de = gpu_hcore_energy(mf_grad, as_dm1, (im0 + im0.T) * 0.5) + 2 * dvhf
 
         dveff1_0 = gpu_rhf_grad.contract_h1e_dm(mol, vxc1[0, 1:], oo0a + dmz1dvva, hermi=0)
         dveff1_0 += gpu_rhf_grad.contract_h1e_dm(mol, vxc1[1, 1:], oo0b + dmz1doob, hermi=0)
@@ -749,10 +640,18 @@ def grad_elec(td, atmlst=None, max_memory=2000,
             # Pair backend contracts -k/4 Tr[A K(B)]; k=-4 gives
             # the full derivative of Tr[scorrao K(dmcorrao)]. The DF
             # spin-resolved get_veff cannot accept these 2-D densities.
-            de += jk_energies_per_atom(
-                mf, [[scorrao, dmcorrao]], j_factor=[0.0], k_factor=[-4.0],
-                hermi=1, sum_results=True,
-            )
+            # ΔA 修正密度可能小于 GPU4PySCF 的 DF 分解阈值，导致零列因子。
+            # K 对第二个密度线性，先归一化再把尺度乘回系数。严格为零时无需计算。
+            scale = 1.
+            if getattr(mf, "with_df", None) is not None:
+                scale = float(xp.max(abs(dmcorrao)))
+                if scale:
+                    dmcorrao = dmcorrao / scale
+            if scale:
+                de += jk_energies_per_atom(
+                    mf, [[scorrao, dmcorrao]], j_factor=[0.0], k_factor=[-4.0 * scale],
+                    hermi=1, sum_results=True,
+                )
         de += dveff1_0 + dveff1_1 + dveff1_2
         de = xp.asarray(de)
         if atmlst is not None:
@@ -786,7 +685,8 @@ def grad_elec(td, atmlst=None, max_memory=2000,
             veff1 = vj[0] + vj[1] - vk
         else:
             vj = td.get_j(mol, dm).reshape(2,4,3,nao,nao)
-            veff1 = vj[0] + vj[1]
+            # J 对两自旋相同，后续仍需分别累加各自的 XC 导数。
+            veff1 = xp.stack((vj[0] + vj[1], vj[0] + vj[1]))
 
         if uda:
             if fitted:
@@ -841,8 +741,9 @@ def grad_elec(td, atmlst=None, max_memory=2000,
             de += de_aux[xp.asarray(tuple(atmlst), dtype=int)]
 
     log.timer("Integral derivatives and assembly", *time1)
-    log.timer("Total electronic gradient", *time0)
-    return de
+    if not joint:
+        log.timer("Total electronic gradient", *time0)
+    yield de
 
 
 class _RO2U:
@@ -883,6 +784,8 @@ class SC_gradient(rohf_grad.Gradients):
         self.atmlst = None  # which atom will be calculate gradient
         self.verbose = 3
         
+    _gradient_steps = _gradient_steps
+
     def grad_elec(self, atmlst=None):
         return grad_elec(self, atmlst=atmlst)
     

@@ -37,7 +37,7 @@ import scipy.linalg
 from functools import reduce
 from typing import Literal
 
-from ...utils.backend import asnumpy, require_cupy, resolve_backend
+from ...utils.backend import asnumpy, get_array_module, require_cupy, resolve_backend
 
 try:
     from loguru import logger
@@ -252,11 +252,9 @@ def get_kint(mol,debug=0):
 
 def get_hso1e(wso,x,rp):
     """Transform the one-electron spin-orbit operator ``wso`` into the sf-X2C picture."""
-    nb = x.shape[0]
-    hso1e = np.zeros((3,nb,nb))
-    for ic in range(3):
-        hso1e[ic] = reduce(np.dot,(rp.T,x.T,wso[ic],x,rp))
-    return hso1e
+    # 三个方向共用 XR，按 (XR)ᵀ Wso (XR) 变换，避免逐分量重复乘 X 和 R。
+    xr = x @ rp
+    return xr.T @ wso @ xr
 
 def get_fso2e(kint,x,rp,pLL,pLS,pSS):
     """Contract full two-electron spin-orbit integrals ``kint`` with spin-averaged density blocks."""
@@ -402,12 +400,10 @@ def _finalize_fso2e(gsoLL,gsoLS,gsoSS,x,rp,xp=None):
     xp = np if xp is None else xp
     x = xp.asarray(x)
     rp = xp.asarray(rp)
-    nb = x.shape[0]
-    fso2e = xp.zeros((3,nb,nb))
-    for ic in range(3):
-        fso2e[ic] = gsoLL[ic] + gsoLS[ic].dot(x) + x.T.dot(-gsoLS[ic].T) + x.T.dot(gsoSS[ic].dot(x))
-        fso2e[ic] = reduce(xp.dot,(rp.T,fso2e[ic],rp))
-    return fso2e
+    # 三个自旋分量共用 X 和 R，LS 的另一项是同一乘积的负转置。
+    ls = gsoLS @ x
+    fso2e = gsoLL + ls - ls.swapaxes(-1, -2) + x.T @ (gsoSS @ x)
+    return rp.T @ fso2e @ rp
 
 def get_fso2e_direct(mol,x,rp,pLL,pLS,pSS,use_1c=False,xp=None):
     '''
@@ -445,10 +441,13 @@ def _partition_shell_blocks_by_ao(mol,max_block_ao,use_1c=False):
     return blocks
 
 def _accumulate_gso_block_range(mol,pLL,pLS,pSS,ib0,ib1,max_block_ao,use_1c=False):
+    xp = get_array_module(pLL)
+    if xp is np:
+        contract = np.einsum
+    else:
+        from gpu4pyscf.lib.cupy_helper import contract
     nb = pLL.shape[0]
-    gsoLL = np.zeros((3,nb,nb))
-    gsoLS = np.zeros((3,nb,nb))
-    gsoSS = np.zeros((3,nb,nb))
+    gsoLL, gsoLS, gsoSS = (xp.zeros((3,nb,nb)) for _ in range(3))
     ao_loc = mol.ao_loc_nr()
     blocks = _partition_shell_blocks_by_ao(mol, max_block_ao, use_1c)
     if use_1c:
@@ -484,27 +483,16 @@ def _accumulate_gso_block_range(mol,pLL,pLS,pSS,ib0,ib1,max_block_ao,use_1c=Fals
                         kblk[0] = ddblk[1,2] - ddblk[2,1]
                         kblk[1] = ddblk[2,0] - ddblk[0,2]
                         kblk[2] = ddblk[0,1] - ddblk[1,0]
-                        # 同一积分块对 LL、LS、SS 的输出轴不同，切片要跟随各自的自由指标。
-                        # 同一输出块会收到多个壳层组合的贡献，必须累加。
-                        for ic in range(3):
-                            gsoLL[ic, j0:j1, l0:l1] += -2. * np.einsum(
-                                'lmkn,lk->mn', kblk[ic], pSS[i0:i1,k0:k1]
-                            )
-                            gsoLS[ic, i0:i1, l0:l1] += -np.einsum(
-                                'mlkn,lk->mn', kblk[ic], pLS[j0:j1,k0:k1]
-                            )
-                            gsoLS[ic, j0:j1, l0:l1] += -np.einsum(
-                                'lmkn,lk->mn', kblk[ic], pLS[i0:i1,k0:k1]
-                            )
-                            gsoSS[ic, i0:i1, j0:j1] += -2. * np.einsum(
-                                'mnkl,lk->mn', kblk[ic], pLL[l0:l1,k0:k1]
-                            )
-                            gsoSS[ic, i0:i1, j0:j1] += -2. * np.einsum(
-                                'mnlk,lk->mn', kblk[ic], pLL[k0:k1,l0:l1]
-                            )
-                            gsoSS[ic, i0:i1, k0:k1] += 2. * np.einsum(
-                                'mlnk,lk->mn', kblk[ic], pLL[j0:j1,l0:l1]
-                            )
+                        # PySCF 在 CPU 算四中心积分，先取反对称组合，再把三个方向一起传到 GPU。
+                        # x 是 SOC 分量，l、k 与密度收缩。自由指标 m、n 在各项中对应不同 AO 块，
+                        # 同一输出块可以收到多组壳层的贡献，不能用赋值覆盖。
+                        kblk = xp.asarray(kblk)
+                        gsoLL[:, j0:j1, l0:l1] -= 2 * contract('xlmkn,lk->xmn', kblk, pSS[i0:i1,k0:k1])
+                        gsoLS[:, i0:i1, l0:l1] -= contract('xmlkn,lk->xmn', kblk, pLS[j0:j1,k0:k1])
+                        gsoLS[:, j0:j1, l0:l1] -= contract('xlmkn,lk->xmn', kblk, pLS[i0:i1,k0:k1])
+                        gsoSS[:, i0:i1, j0:j1] -= 2 * contract('xmnkl,lk->xmn', kblk, pLL[l0:l1,k0:k1])
+                        gsoSS[:, i0:i1, j0:j1] -= 2 * contract('xmnlk,lk->xmn', kblk, pLL[k0:k1,l0:l1])
+                        gsoSS[:, i0:i1, k0:k1] += 2 * contract('xmlnk,lk->xmn', kblk, pLL[j0:j1,l0:l1])
     return gsoLL,gsoLS,gsoSS
 
 def _init_gso_direct_par_worker(mol,pLL,pLS,pSS,use_1c=False,num_threads=1):
@@ -627,7 +615,7 @@ def get_fso2e_block_par(mol,x,rp,pLL,pLS,pSS,nproc,max_block_ao=_DEFAULT_BLOCK_A
         gsoLL,gsoLS,gsoSS = _accumulate_gso_block_range(
             mol,pLL,pLS,pSS,0,len(blocks),max_block_ao,use_1c
         )
-        return _finalize_fso2e(gsoLL,gsoLS,gsoSS,x,rp)
+        return _finalize_fso2e(gsoLL,gsoLS,gsoSS,x,rp,get_array_module(pLL))
 
     methods = multiprocessing.get_all_start_methods()
     ctx = multiprocessing.get_context('fork' if 'fork' in methods else methods[0])
@@ -719,8 +707,8 @@ def get_soDKH1_somf(myhf,
     use_1c : bool, default=True
         Use the one-center approximation for two-electron SOMF integrals.
     backend : {'auto', 'cpu', 'gpu'}, default='auto'
-        Execution backend for contractions. ``'gpu'`` forces the serial direct
-        two-electron contraction using CuPy arrays.
+        GPU mode contracts AO blocks on one device using GPU4PySCF.
+        PySCF evaluates the four-center integrals on the CPU.
     debug : bool, default=False
         Log extra diagnostic norms.
 
@@ -736,7 +724,6 @@ def get_soDKH1_somf(myhf,
     xp = require_cupy() if mode == "gpu" else np
     xmol, contr_coeff = _x2c_basis_and_contraction(getattr(myhf, "with_x2c", None), mol)
     nb = contr_coeff.shape[0]
-    nc = contr_coeff.shape[1]
     resolved_impl = mf2e_impl
     est_full_mem = None
     est_block_mem = None
@@ -744,11 +731,9 @@ def get_soDKH1_somf(myhf,
     avail_mem = None
     if include_mf2e:
         if mode == "gpu":
-            resolved_impl = "direct"
-            logger.info(
-                "get_soDKH1_somf: GPU backend uses the serial direct fso2e; "
-                "multiprocessing impls (direct-par/block-par) are CPU-only"
-            )
+            # 多进程不能共享同一个 CUDA 上下文，复用单进程 AO 分块。
+            resolved_impl = "block-par"
+            nproc = 1
         else:
             # X2C 解收缩会改变各原子的 AO 数，选路和实际积分都要用 xmol 的壳层布局。
             resolved_impl, est_full_mem, est_block_mem, est_direct_mem, avail_mem = _resolve_mf2e_impl(
@@ -777,26 +762,19 @@ def get_soDKH1_somf(myhf,
         rp = np.identity(nb)
     else:
         raise ValueError(f"iop={iop} not in {'x2c','bp'}")
-    dm = myhf.make_rdm1()
-    # Spin-Averaged for ROHF or UHF
-    if len(dm.shape)==3: 
-        dm = (dm[0]+dm[1])/2.
-    else: # Here the DM matrix element is 1 or 1/2 or 0, not 2, 1, 0
-        dm = dm/2.
-    dm = reduce(np.dot,(contr_coeff,dm,contr_coeff.T))
-    pLL,pLS,pSS = get_p(dm,x,rp) # ref.(50)
-    if mode == "gpu":
-        pLL = xp.asarray(pLL)
-        pLS = xp.asarray(pLS)
-        pSS = xp.asarray(pSS)
-    wso = get_wso(xmol)
-    # Make combination Hsd = hso1e + fso2e ref.(36)
+    cc = xp.asarray(contr_coeff)
+    x, rp = xp.asarray(x), xp.asarray(rp)
+    wso = xp.asarray(get_wso(xmol))
     a4 = 0.25/c**2 # alpha^2/4
     hso1e = get_hso1e(wso,x,rp)
-    VsoDKH1 = a4*(hso1e)
-    if mode == "gpu":
-        VsoDKH1 = xp.asarray(VsoDKH1)
+    VsoDKH1 = a4*hso1e  # 式 (36) 的单电子项，下面按需加上同一表象的 SOMF 项。
     if include_mf2e:
+        # 式 (50) 用自旋平均密度。纯单电子 SOC 无需构造这三个密度块。
+        dm = myhf.make_rdm1()
+        dm = asnumpy(dm) if xp is np else xp.asarray(dm)
+        if dm.ndim == 3:
+            dm = dm[0] + dm[1]
+        pLL,pLS,pSS = get_p(cc @ (dm * 0.5) @ cc.T, x, rp)
         mf2e_time0 = time.time()
         limited_threads = None
         try:
@@ -858,10 +836,8 @@ def get_soDKH1_somf(myhf,
                 logger.info(f"{ic} vso2e  norm={np.linalg.norm(asnumpy(tmp)):.12e}, "
                     f"Norm(tmp+tmp.T)={np.linalg.norm(asnumpy(tmp + tmp.T)):.12e}")
 
-    cc = xp.asarray(contr_coeff)
-    VsoDKH1contr = xp.zeros((3,nc,nc))
-    for ic in range(3):
-        VsoDKH1contr[ic] = reduce(xp.dot,(cc.T,VsoDKH1[ic],cc))
+    # 解收缩时 cc 为矩形。先缩小右侧 AO 维，再投影回 SCF 基组。
+    VsoDKH1contr = cc.T @ (VsoDKH1 @ cc)
     if debug:
         for ic in range(3):
             tmp = VsoDKH1contr[ic]

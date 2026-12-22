@@ -7,12 +7,12 @@ import numpy as np
 from pyscf import dft, gto, lib
 from pyscf.lib import logger
 
-from ..base import _check_solution, _is_gpu_mf, _is_pbc_mf
+from ..base import _check_solution, _is_pbc_mf
 from ..grad import _reference_family
 from ..sf_tda_up import SF_TDA_up
 from ..xsf_tda_down import XSF_TDA_down
 from ..xtda import XTDA
-from ...utils.backend import _asnumpy
+from ...utils.backend import _asnumpy, backend, get_array_module
 from ...utils.unit import bohr
 
 
@@ -74,7 +74,8 @@ def mo_overlap(reference_mf, displaced_mf):
     ao_overlap = gto.intor_cross(
         "int1e_ovlp", reference_mf.mol, displaced_mf.mol
     )
-    return reference_mf.mo_coeff.T @ ao_overlap @ displaced_mf.mo_coeff
+    xp = get_array_module(reference_mf.mo_coeff)
+    return _asnumpy(reference_mf.mo_coeff.T @ xp.asarray(ao_overlap) @ displaced_mf.mo_coeff)
 
 
 def align_mos(reference_mf, displaced_mf, threshold=0.5):
@@ -84,7 +85,7 @@ def align_mos(reference_mf, displaced_mf, threshold=0.5):
     TDA 组态基也就与参考构型具有相同顺序，位移前后的振幅分量才可以
     直接相减。
     """
-    reference_occ, displaced_occ = reference_mf.mo_occ, displaced_mf.mo_occ
+    reference_occ, displaced_occ = _asnumpy(reference_mf.mo_occ), _asnumpy(displaced_mf.mo_occ)
     if not np.array_equal(np.sort(reference_occ), np.sort(displaced_occ)):
         raise ValueError("Displaced SCF changed the reference orbital occupations")
 
@@ -102,23 +103,28 @@ def align_mos(reference_mf, displaced_mf, threshold=0.5):
         phase[rows] = permutation[np.arange(rows.size), partners]
 
     coeff, energy = displaced_mf.mo_coeff, displaced_mf.mo_energy
-    aligned_coeff = np.asarray(coeff)[:, order] * phase
+    xp = get_array_module(coeff)
+    if xp is np:
+        tag_array = lib.tag_array
+    else:
+        from gpu4pyscf.lib.cupy_helper import tag_array
+    aligned_coeff = xp.asarray(coeff)[:, order] * xp.asarray(phase)
     if getattr(coeff, "orbsym", None) is not None:
-        aligned_coeff = lib.tag_array(aligned_coeff, orbsym=np.asarray(coeff.orbsym)[order])
+        aligned_coeff = tag_array(aligned_coeff, orbsym=xp.asarray(coeff.orbsym)[order])
     energy_tags = {
-        name: np.asarray(getattr(energy, name))[order]
+        name: xp.asarray(getattr(energy, name))[order]
         for name in ("mo_ea", "mo_eb", "orbsym")
         if getattr(energy, name, None) is not None
     }
-    aligned_energy = np.asarray(energy)[order]
+    aligned_energy = xp.asarray(energy)[order]
     # PySCF 的 copy 保留当前位移构型的积分优化器 _opt，Python 的 copy.copy 会将其置为 None。
     # 轨道对齐只换序、换号，原子坐标和 AO 基组不变。J/K 仍按当前位移构型和密度重新计算。
     aligned_mf = displaced_mf.copy()
     aligned_mf.mo_coeff = aligned_coeff
     aligned_mf.mo_energy = (
-        lib.tag_array(aligned_energy, **energy_tags) if energy_tags else aligned_energy
+        tag_array(aligned_energy, **energy_tags) if energy_tags else aligned_energy
     )
-    aligned_mf.mo_occ = displaced_occ[order]
+    aligned_mf.mo_occ = displaced_mf.mo_occ[order]
     return aligned_mf
 
 
@@ -146,6 +152,17 @@ def displaced_mol(mol, atom, axis, step):
     return moved
 
 
+def _displaced_scf(reference_mf, mol):
+    # 位移和 MECI 试探步共用 SCF 设置，但 reset 不能清空参考构型的积分缓存。
+    mf = copy.deepcopy(reference_mf)
+    if getattr(reference_mf, "_numint", None) is not None and mf._numint is None:
+        # GPU4PySCF 深拷贝时不保留数值积分器。
+        mf._numint = copy.copy(reference_mf._numint)
+    mf.reset(mol)
+    mf.chkfile = None
+    return mf
+
+
 class NAC(lib.StreamObject):
     """Finite-difference NAC driver following the gradient driver style.
 
@@ -155,7 +172,7 @@ class NAC(lib.StreamObject):
         nac = td.nac_method(pairs=[(0, 1), (1, 2)])
         vectors = nac.kernel()  # dict: (I, J) -> (natom, 3), bohr^-1
 
-    Supports molecular CPU ROKS references with XTDA, SF-TDA-up and
+    Supports molecular ROKS references with XTDA, SF-TDA-up and
     XSF-TDA-down. State 0 denotes the reference. States 1, 2, ... are roots
     of the supplied TDA solution. Reference-to-spin-flip couplings vanish.
     All available reference roots are tracked, including unused buffer roots.
@@ -167,13 +184,11 @@ class NAC(lib.StreamObject):
             isinstance(td, (XTDA, SF_TDA_up, XSF_TDA_down))
             and (not isinstance(td, XTDA) or td.method == 0)
             and not _is_pbc_mf(td.mf)
-            and not _is_gpu_mf(td.mf)
             and _reference_family(td.mf) == "roks"
-            and td.davidson_backend == "cpu"
         )
         if not supported:
             raise NotImplementedError(
-                "Finite-difference NAC requires molecular CPU ROKS with XTDA, SF-TDA-up or XSF-TDA-down"
+                "Finite-difference NAC requires molecular ROKS with XTDA, SF-TDA-up or XSF-TDA-down"
             )
         self.base = td
         self.mol = td.mf.mol
@@ -187,10 +202,7 @@ class NAC(lib.StreamObject):
     def _solve_displaced(self, mol, reference_amplitudes):
         reference_td = self.base
         reference_mf = reference_td.mf
-        # 每个位移点都复用参考 SCF 的泛函、收敛阈值、积分网格等设置。
-        # 先深拷贝再 reset，避免新的几何和缓存反过来修改参考构型 R0。
-        displaced_mf = copy.deepcopy(reference_mf).reset(mol)
-        displaced_mf.chkfile = None
+        displaced_mf = _displaced_scf(reference_mf, mol)
         displaced_mf.kernel()
         if not displaced_mf.converged:
             raise RuntimeError("Displaced ROKS did not converge")
@@ -355,7 +367,7 @@ class NAC(lib.StreamObject):
 def finite_difference_nac(mol, pairs, xc, step=1e-4, save=True, *, davidson_verbose=True):
     """Compatibility entry point using physical states (0=ground, 1=S1, ...)."""
     pairs = _state_pairs(pairs)
-    mf = dft.ROKS(mol)
+    mf = backend.cast(dft.ROKS(mol))
     mf.xc = xc
     mf.max_cycle = 400
     mf.conv_tol = 1e-11

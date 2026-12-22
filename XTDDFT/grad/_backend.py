@@ -3,11 +3,13 @@
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
+import psutil
+from pyscf import lib
 from pyscf.grad import rhf as rhf_grad
 from pyscf.grad.rhf import grad_nuc
 from pyscf.scf import _vhf, jk as scf_jk
 
-from ...utils.backend import require_cupy
+from ...utils.backend import get_array_module, require_cupy
 from ..base import _is_pbc_mf
 
 
@@ -38,9 +40,22 @@ def validate_gradient_backend(mf) -> None:
             raise NotImplementedError(
                 "DF gradients require RI-JK (only_dfj=False), not RI-J"
             )
-    if is_gpu_mf(mf):
+    if is_gpu_mf(mf) and hasattr(mf, "xc"):
         if mf._numint._xc_type(mf.xc).upper() == "MGGA":
             raise NotImplementedError("GPU analytic gradients do not support MGGA")
+
+
+def gpu_hcore_energy(grad, dm, dme):
+    """Core and overlap derivatives, including a directional overlap weight for NAC."""
+    if hasattr(grad, "_hcore_energy"):
+        return grad._hcore_energy(dm, dme)
+    # Older GPU4PySCF versions expose the nuclear attraction term separately.
+    from gpu4pyscf.df import int3c2e
+    from gpu4pyscf.grad import rhf
+    mol, xp = grad.mol, require_cupy()
+    return (rhf.contract_h1e_dm(mol, xp.asarray(grad.get_hcore(mol)), dm, hermi=1)
+            + int3c2e.get_dh1e(mol, dm).get()
+            - rhf.contract_h1e_dm(mol, xp.asarray(grad.get_ovlp(mol)), dme, hermi=1))
 
 
 def df_jk_energies_per_atom(mf, dm_list, j_factor=None, k_factor=None,
@@ -180,14 +195,67 @@ def cpu_td_full_range_jk_derivatives(mol, dm, extra_k=()):
     return j, k[:len(dm)], k[len(dm):]
 
 
+def xc_cache_budget(mf):
+    # 以 PySCF 剩余预算和系统可用内存中较小者为准，留出 AO 和响应工作区。
+    free = max(0, int((mf.max_memory - lib.current_memory()[0]) * 1e6))
+    return min(free, psutil.virtual_memory().available) // 4
+
+
+def gpu_available_memory():
+    from gpu4pyscf.lib.cupy_helper import get_avail_mem
+
+    # 包括 CuPy 池内可复用的空闲块，但不能超过用户设置的显存池上限。
+    pool = require_cupy().get_default_memory_pool()
+    free = get_avail_mem()
+    limit = pool.get_limit()
+    return min(free, max(0, limit - pool.used_bytes())) if limit else free
+
+
+def mcol_block_size(free, nao, samples):
+    # GGA 三阶核的临时张量随格点数和采样数线性增长。按 A100 实测预留
+    # 每点每采样 16 KiB，另计 AO 导数和工作区，只使用一半可用显存。
+    per_grid = 16384 * samples + 20 * nao * 8
+    # 以 512 点为步长，避免显存稍低于阈值时整块减半。
+    size = int(free // (2 * per_grid))
+    return min(16384, max(256, size // 512 * 512))
+
+
+def gpu_sf_block_loop(ni, mol, grids, nao, deriv, samples, cache):
+    from gpu4pyscf.dft import numint
+
+    # GPU4PySCF 1.9 的 block_loop 与格点筛选表共用全局块长。仅为 MCOL
+    # 在当前循环内按块筛选，不修改全局常量或其他响应计算使用的筛选表。
+    size = None
+    if samples > 0 and hasattr(grids, "get_non0ao_idx") and hasattr(numint, "_sparse_index"):
+        size = mcol_block_size(gpu_available_memory(), mol.nao, samples)
+        if cache is not None:
+            size = min(size, cache["blksize"])
+    if size is None or size == numint.MIN_BLK_SIZE or grids.size <= min(size, numint.MIN_BLK_SIZE):
+        yield from ni.block_loop(mol, grids, nao, deriv)
+        return
+
+    opt = ni.gdftopt
+    ao_loc = mol.ao_loc_nr()
+    for start in range(0, grids.size, size):
+        coords = grids.coords[start:start + size]
+        pad, idx, shells, offsets, loc = numint._sparse_index(
+            mol, coords, opt.l_ctr_offsets, ao_loc, opt)
+        ao = numint.eval_ao(mol, coords, deriv, gdftopt=opt, transpose=False,
+                            screening_info=(len(idx), shells, loc, offsets))
+        if pad:
+            ao[:, -pad:] = 0
+        yield ao, idx, grids.weights[start:start + size], coords
+
+
 def reference_xc_derivatives(cache, key, rho, evaluate, *, coords=None):
     if cache is None:
         return evaluate()
     entry = cache["blocks"].get(key)
     # 梯度与 NAC 的内存预算可能不同，同一块号未必覆盖同一批格点。
     # 三阶核对密度敏感，坐标顺序、密度值和精度都一致时才能复用。
-    if (entry is not None and rho.dtype == entry[0].dtype and np.array_equal(rho, entry[0])
-            and np.array_equal(coords, entry[1])):
+    if (entry is not None and rho.dtype == entry[0].dtype
+            and get_array_module(rho).array_equal(rho, entry[0])
+            and get_array_module(coords).array_equal(coords, entry[1])):
         cache["hits"] += 1
         return entry[2:]
 
@@ -198,7 +266,7 @@ def reference_xc_derivatives(cache, key, rho, evaluate, *, coords=None):
     if coords is not None:
         size += coords.nbytes
     # 同一键下的格点或密度有变化时保留原条目。超预算时照常求值，跳过存储。
-    if entry is None and cache["bytes"] + size <= min(128 * 1024**2, cache.get("budget", np.inf)):
+    if entry is None and cache["bytes"] + size <= cache.get("budget", 128 * 1024**2):
         cache["blocks"][key] = (rho.copy(), None if coords is None else coords.copy(), *values)
         cache["bytes"] += size
     return values

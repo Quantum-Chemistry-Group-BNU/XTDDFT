@@ -164,10 +164,13 @@ require `SA=0` or `SA=3`. GPU gradients exclude MGGA functionals and
 positive `mcol_grad_shift` values. See the [gradient guide](docs/source/guide/gradients_meci.md)
 for derivative requirements at small spin polarization.
 
-Molecular CPU MECI shares reference XC derivatives between the two
-excited-state gradients at one geometry for XTDA, UTDA, and MCOL
-spin-flip gradients. The cache uses exact reference densities and is
-limited to 128 MiB. Grid parallelism also covers the XSF-TDA kernel in
+On CPU and GPU, molecular MECI uses a [joint calculation](docs/source/guide/nac.md#two-gradients-and-one-nac-on-cpu-or-gpu)
+when a projection step needs two excited-state gradients and their analytic NAC.
+Separate XTDA, UTDA, and MCOL spin-flip gradients can share reference XC blocks
+at one geometry. The cache budget adapts to available RAM, the remaining PySCF
+memory budget, and available device memory on GPU.
+
+Grid parallelism also covers the XSF-TDA kernel in
 Davidson and dense mode and its analytic NAC. The molecular CPU ROKS
 ALDA0 response for GGA evaluates
 only the transition density component in each Davidson matvec. Set
@@ -210,7 +213,11 @@ the XC evaluation.
 
 ## Non-adiabatic couplings
 
-The finite-difference NAC driver supports molecular CPU ROKS with XTDA
+[Molecular NACs](docs/source/guide/nac.md) run on CPU and GPU. Set the backend
+before building the reference. GPU analytic NACs use GPU4PySCF for the AO
+response and integral derivatives and return NumPy arrays.
+
+The finite-difference NAC driver supports molecular ROKS with XTDA
 (`method=0`), SF-TDA-up, and XSF-TDA-down. State 0 is the reference determinant.
 Its couplings to spin-flip states vanish by spin selection. All atoms are included.
 
@@ -233,8 +240,8 @@ untruncated excitation space with the traceless OO projection (`remove=True`).
 
 ### Analytic unrestricted SF-TDA
 
-The native analytic NAC driver supports molecular CPU UKS/UHF references
-with conventional integrals or RI-JK density fitting. It covers SF-TDA-up
+The native analytic NAC driver supports molecular UKS/UHF references
+with conventional integrals and RI-JK UKS references. CPU also supports DF-UHF. It covers SF-TDA-up
 and XSF-TDA-down (`SA=0`, `remove=False`) with ALDA0, MCOL, COL, or pure HF.
 The standard `pyscf-forge` dependency is sufficient.
 

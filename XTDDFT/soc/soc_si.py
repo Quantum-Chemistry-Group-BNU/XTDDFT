@@ -79,7 +79,7 @@ class SOCSI:
     sf_kwargs : dict, optional
         Extra keyword arguments forwarded to :class:`SF_TDA_up`.
     backend : {'auto', 'cpu', 'gpu'}, default='auto'
-        Hardware backend used for ``Vso`` construction and SI diagonalization.
+        Hardware backend used for ``Vso`` construction and SI contractions. The final diagonalization runs on CPU.
     davidson_verbose : bool, default=True
         Print iterative solver diagnostics for the spin-free TDA blocks.
     """
@@ -121,43 +121,45 @@ class SOCSI:
         self.backend = resolve_backend(backend)
         self.xp = require_cupy() if self.backend == "gpu" else np
 
+    def _asarray(self, array):
+        # TD 和 SI 可独立选择后端。同在 GPU 时避免经由主存中转。
+        return _asnumpy(array) if self.xp is np else self.xp.asarray(array)
+
     def _collect_states(self, n_sm, n_so, n_sp):
         """把三个方法类的本征向量组装成 SI_driver 的 state dict。"""
         states = {"|S->": [], "|So>": [], "|S+>": []}
-        if n_sm:
-            vects = self.xp.asarray(_asnumpy(self.xsf.vects))
-            v = self.xp.asarray(_asnumpy(self.xsf.v))[:, :n_sm]
-            no = self.xsf.no
-            dim3 = (self.xsf.nc * self.xsf.nv
-                    + self.xsf.nc * self.xsf.no
-                    + self.xsf.no * self.xsf.nv)
-            for i in range(n_sm):
-                xo = (vects @ v[dim3:, i]).reshape(no, no)
-                xo_diag = self.xp.einsum("ii->i", xo)
-                xo_non = xo - self.xp.einsum("i,ij->ij", xo_diag, self.xp.eye(no))
-                states["|S->"].append((
-                    float(_asnumpy(self.xsf.e[i])),
-                    self.xp.concatenate([v[:dim3, i], xo_non.reshape(-1), xo_diag]),
-                ))
-        for label, td, n in (("|So>", self.xtda, n_so), ("|S+>", self.sf, n_sp)):
-            if n:
-                v = self.xp.asarray(_asnumpy(td.v))[:, :n]
-                states[label] = [(float(_asnumpy(td.e[i])), v[:, i]) for i in range(n)]
+        xp = self.xp
+        for label, td, n in (("|S->", self.xsf, n_sm), ("|So>", self.xtda, n_so),
+                             ("|S+>", self.sf, n_sp)):
+            if not n:
+                continue
+            v = self._asarray(td.v[:, :n])
+            if label == "|S->":
+                # 一次展开所有根的 OO 块。SI 分开使用 O1O2 和 O1O1，
+                # 因此先取出对角元，再将原位置清零，避免同一振幅计入两次。
+                no = td.no
+                dim3 = td.nc * td.nv + td.nc * no + no * td.nv
+                xo = (self._asarray(td.vects) @ v[dim3:]).reshape(no, no, n)
+                idx = xp.diag_indices(no)
+                diag = xo[idx]
+                xo[idx] = 0
+                v = xp.vstack((v[:dim3], xo.reshape(no*no, n), diag))
+            states[label] = [(float(e), v[:, i]) for i, e in enumerate(_asnumpy(td.e[:n]))]
         return states
 
     def _collect_tdm_blocks(self, n_sm, n_so, n_sp):
         """复用本地方法类的跃迁偶极矩阵，组装 SI_driver 需要的分块。"""
         if n_so:
-            gs_so = self.xp.asarray(_asnumpy(self.xtda.transition_dipoles_ground()))[:n_so]
-            so = self.xp.asarray(_asnumpy(self.xtda.transition_dipole_matrix()))[:n_so, :n_so]
+            gs_so = self._asarray(self.xtda.transition_dipoles_ground())[:n_so]
+            so = self._asarray(self.xtda.transition_dipole_matrix())[:n_so, :n_so]
         else:
             gs_so = self.xp.empty((0, 3))
             so = self.xp.empty((0, 0, 3))
         sm = None
         if n_sm:
-            sm = self.xp.asarray(_asnumpy(self.xsf.transition_dipole_matrix()))[:n_sm, :n_sm]
+            sm = self._asarray(self.xsf.transition_dipole_matrix())[:n_sm, :n_sm]
         if n_sp:
-            sp = self.xp.asarray(_asnumpy(self.sf.transition_dipole_matrix()))[:n_sp, :n_sp]
+            sp = self._asarray(self.sf.transition_dipole_matrix())[:n_sp, :n_sp]
         else:
             sp = self.xp.empty((0, 0, 3))
         return {"gs_so": gs_so, "so": so, "sm": sm, "sp": sp}
@@ -228,7 +230,7 @@ class SOCSI:
             (td.mf for td in (self.xtda, self.xsf, self.sf) if td is not None),
             self.mf,
         )
-        mo = self.xp.asarray(_asnumpy(mf_states.mo_coeff))
+        mo = self._asarray(mf_states.mo_coeff)
         # 态间跃迁密度沿用 TD 的轨道顺序。用同一组 MO 系数分两次做 Cᵀ Vso C，
         # 让三个 SOC 分量共用矩阵乘法，截取部分轨道后也无需假设 C 是方阵。
         self.Vso_mo = mo.T @ (self.Vso @ mo)

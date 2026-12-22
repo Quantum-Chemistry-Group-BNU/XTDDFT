@@ -920,16 +920,17 @@ def _gpu_davidson(vind, hdiag, x0, nroots, positive_eig_threshold=None,
         return dx / denom
 
     def pick(w, v, nroots, envs):
-        del envs
+        # GPU4PySCF 用返回的全部 Ritz 向量更新子空间，只对前 nroots 个检查收敛。
+        # 投影本征值已升序排列，提前截断会丢掉上一轮的搜索方向。
         if positive_eig_threshold is None:
-            idx = cp.argsort(w)[:nroots]
-        else:
-            idx = cp.where(w > positive_eig_threshold)[0]
+            return w, v, cp.arange(w.size)
+        idx = cp.where(w > positive_eig_threshold)[0]
         return w[idx], v[:, idx], idx
 
     return lr_eigh(
         vind, x0, precond,
-        tol_residual=1e-7, lindep=1e-14,
+        # GPU4PySCF compares lindep with the squared preconditioned norm.
+        tol_residual=1e-7, lindep=1e-20,
         nroots=nroots, pick=pick, max_cycle=3000, verbose=verbose,
     )[:3]
 

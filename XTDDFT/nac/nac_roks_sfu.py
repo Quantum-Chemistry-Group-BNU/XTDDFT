@@ -1,15 +1,14 @@
-"""Analytic nonadiabatic couplings for molecular CPU ROKS/ROHF SF-TDA-up."""
+"""Analytic nonadiabatic couplings for molecular ROKS/ROHF SF-TDA-up."""
 
 import numpy as np
-from pyscf import lib, scf
 
-from ..base import _get_mo_fock, _is_gpu_mf, mf_info
-from ..grad._backend import validate_gradient_backend
+from ..base import _get_mo_fock, mf_info
 from ..sf_tda_up import SF_TDA_up
-from ...utils.backend import _asnumpy
+from ...utils.backend import _asnumpy, xp
 from ...utils.nac_tools import (
-    _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
-    _contract_xc_derivative, _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
+    _AnalyticNAC, _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
+    _contract_xc_derivative, _nac_integrals, _nac_scf,
+    _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
     _roks_multipliers, _sym, _transition_potential,
 )
 from .nac import _check_solution, _state_pairs
@@ -27,10 +26,10 @@ def _spin_amplitudes(td, vectors, i, j):
     left, right = np.zeros((2, nmo, nmo))
     left[core, virtual] = vectors[:, i - 1].reshape(nc, nv)
     right[core, virtual] = vectors[:, j - 1].reshape(nc, nv)
-    return left, right
+    return xp.asarray(left), xp.asarray(right)
 
 
-class AnalyticNAC(lib.StreamObject):
+class AnalyticNAC(_AnalyticNAC):
     """Fixed-grid ROKS/ROHF SF-TDA-up derivative couplings in bohr^-1.
 
     After td.kernel(), call AnalyticNAC(td, pairs).kernel(). State 0 denotes
@@ -40,9 +39,9 @@ class AnalyticNAC(lib.StreamObject):
 
     def __init__(self, td, pairs=(0, 1)):
         mf = td.mf
-        validate_gradient_backend(mf)
-        if not isinstance(td, SF_TDA_up) or _is_gpu_mf(mf) or not isinstance(mf, scf.rohf.ROHF):
-            raise NotImplementedError("Analytic NAC requires molecular CPU ROKS/ROHF SF-TDA-up")
+        scf = _nac_scf(mf)
+        if not isinstance(td, SF_TDA_up) or not isinstance(mf, scf.rohf.ROHF):
+            raise NotImplementedError("Analytic NAC requires molecular ROKS/ROHF SF-TDA-up")
         self.base = td
         self.mol = mf.mol
         self.verbose = self.mol.verbose
@@ -50,11 +49,7 @@ class AnalyticNAC(lib.StreamObject):
         self.pairs = _state_pairs(pairs)
         self.de = None
 
-    def kernel(self, *, use_etfs=False):
-        """Return {(state_i, state_j): array(natm, 3)} for the requested pairs.
-
-        Set use_etfs=True to apply electron translation factors for this call.
-        """
+    def _kernel(self, use_etfs, joint=None):
         self.de = None
         td, mol = self.base, self.mol
         mf = td.mf
@@ -70,14 +65,9 @@ class AnalyticNAC(lib.StreamObject):
             coeff = spin_coeff[0]
             nc, no = td.nc, td.no
             # 式 (11)–(13) 中 F^σ = C^T F_AO^σ C，α、β 共用 C。
-            fock = np.asarray(_get_mo_fock(mf, spin_coeff, occ))
+            fock = xp.asarray(_get_mo_fock(mf, spin_coeff, occ))
 
-            mf_grad = mf.nuc_grad_method()
-            # hcore_deriv(A)[k,μ,ν] 含 AO 与核势中心的导数，对应式 (45) 的 ḣ。
-            # s1[k,μ,ν] 只微分左 AO，对应 §4.1 的 s^L，按 AO 行选择原子 A。
-            hcore_deriv = mf_grad.hcore_generator(mol)
-            s1 = mf_grad.get_ovlp(mol)
-            rows_by_atom = [slice(p0, p1) for p0, p1 in mol.aoslice_by_atom()[:, 2:]]
+            mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
 
             # 式 (12) 的 D^σ_{μν} = Σ_p C_{μp} n_p^σ C_{νp}，D^ch = D^α + D^β。
             reference_spin_density = (spin_coeff * occ[:, None, :]) @ spin_coeff.transpose(0, 2, 1)
@@ -104,10 +94,10 @@ class AnalyticNAC(lib.StreamObject):
                 results[i, j] = np.zeros((mol.natm, 3))
                 continue
 
-            transition = td.transition_density_matrix(state_f=i, state_i=j)
+            transition = xp.asarray(td.transition_density_matrix(state_f=i, state_i=j))
             nmo = coeff.shape[1]
             # 式 (3) 的 γ^α[V,V] = L R^T，γ^β[C,C] = -R^T L，此处 L、R 按 PDF 的 (a,i) 排列。
-            gamma_spin = np.stack((transition[:nmo, :nmo], transition[nmo:, nmo:]))
+            gamma_spin = xp.stack((transition[:nmo, :nmo], transition[nmo:, nmo:]))
             gamma = gamma_spin.sum(axis=0)
             # 轨道重叠项对 Q[p,q] 的贡献为 gamma[q,p]。
             q = gamma.T
@@ -132,7 +122,7 @@ class AnalyticNAC(lib.StreamObject):
             # 按式 (48) 用单侧 AO 中心导数 b 替换 B，1:4 槽供式 (52)–(54) 收缩。
             # fl 由左跃迁密度生成，乘右侧导数。fr 由右跃迁密度生成，乘左侧导数。
             fl, fr, kxc = _contract_mixed_sf_xc(
-                td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache, parallel=True,
+                td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache, parallel=True, joint=joint,
             )
             # PDF 式 (36) 对 X = L, R 先在 AO 基中组合横向 XC 和交换。
             # (𝒱_X)_{μν} = Σ_{g,z,z'} w_g B^z_{μν} 𝒦_{zz'} ρ_{X,z'} - K_hyb[D_X]_{μν}
@@ -168,7 +158,7 @@ class AnalyticNAC(lib.StreamObject):
             # (HZ)_{pq} = G_{qp}[Z] - G_{pq}[Z]，相减消去对称的 W。
             # z_ao 存分自旋的对称 AO 权重 Z^{S,σ}，w 由式 (40) 对称回代。
             # W = sym(q + G[Z]) / 2，同一态对的 Z、W 用于所有核坐标。
-            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no)
+            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, joint=joint)
             # 式 (44) 合并两项 Fock 导数权重，P_rel^σ = Z^{S,σ} + T_AO^σ / Δ_IJ。
             relaxed = z_ao + t_ao / gap
 
@@ -180,7 +170,7 @@ class AnalyticNAC(lib.StreamObject):
             # vxc[σ,k,μ,ν] = Σ_{g,z} w_g v_z^σ b^{z,k}_{μν}，随后与 P_rel^σ 收缩。
             # f_rel[τ,k,μ,ν] = Σ_{g,y} u^τ_{rel,y} b^{y,k}_{μν}，随后与 D^τ 收缩。
             # 上述 k=1,2,3 对应 x、y、z。式 (51) 按原子选 AO 行并合并两侧。
-            f_rel, vxc = _nac_xc_kernel(tdro, mf, relaxed, xc_cache)
+            f_rel, vxc = _nac_xc_kernel(tdro, mf, relaxed, xc_cache, joint=joint)
             # 式 (52) 第三项也乘参考密度导数，按式 (53) 合并两个权重。
             # density_xc = 𝓕_rel^L + 𝒥_⊥^L / Δ_IJ，后续只与 D^σ 收缩一次。
             density_xc = f_rel[:, 1:] + kxc[:, 1:] / gap
@@ -202,8 +192,8 @@ class AnalyticNAC(lib.StreamObject):
                 # 两组密度对使用同一交换算符时可合批，否则分别收缩。
                 transition_left, transition_right = left_ao[None] / gap, right_ao[None]
                 if same_exchange:
-                    k_left = np.concatenate((k_left, transition_left))
-                    k_right = np.concatenate((k_right, transition_right))
+                    k_left = xp.concatenate((k_left, transition_left))
+                    k_right = xp.concatenate((k_right, transition_right))
                 eri_terms.append((k_left, k_right, reference_exchange, -1.0))
                 if not same_exchange:
                     eri_terms.append(
@@ -215,7 +205,7 @@ class AnalyticNAC(lib.StreamObject):
             #                         + D^σ_{μν} density_xc[σ,k-1,μ,ν]]，k=1,2,3。
             de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
             de += _contract_one_electron(
-                hcore_deriv, s1, rows_by_atom, metric, reference_spin_density,
+                hcore_overlap, rows_by_atom, metric, reference_spin_density,
                 relaxed, vxc, density_xc, use_etfs=use_etfs,
             )
             # 式 (54) 收缩式 (52) 的前两项。微分 ρ_L 配 fr，微分 ρ_R 配 fl。

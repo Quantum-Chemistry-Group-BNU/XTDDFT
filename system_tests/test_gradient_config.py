@@ -381,13 +381,8 @@ def test_gpu_molecular_mcol_rejects_grad_shift(monkeypatch):
     dummy_uhf_sf = SimpleNamespace(mcfun_eval_xc_adapter_sf=lambda *args, **kwargs: None)
     dummy_tdrks = SimpleNamespace()
     monkeypatch.setitem(sys.modules, "gpu4pyscf", SimpleNamespace())
-    monkeypatch.setitem(
-        sys.modules,
-        "gpu4pyscf.grad",
-        SimpleNamespace(tdrks=dummy_tdrks, tduks_sf=dummy_tdrks),
-    )
+    monkeypatch.setitem(sys.modules, "gpu4pyscf.grad", SimpleNamespace(tdrks=dummy_tdrks))
     monkeypatch.setitem(sys.modules, "gpu4pyscf.grad.tdrks", dummy_tdrks)
-    monkeypatch.setitem(sys.modules, "gpu4pyscf.grad.tduks_sf", dummy_tdrks)
     monkeypatch.setitem(sys.modules, "gpu4pyscf.lib", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "gpu4pyscf.lib.cupy_helper", SimpleNamespace(contract=None))
     monkeypatch.setitem(sys.modules, "gpu4pyscf.tdscf", SimpleNamespace(_uhf_resp_sf=dummy_uhf_sf))
