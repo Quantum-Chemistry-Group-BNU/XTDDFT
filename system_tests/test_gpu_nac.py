@@ -5,7 +5,7 @@ import pytest
 from pyscf import dft, gto
 
 from XTDDFT.XTDDFT.nac import nac_roks_sc, nac_roks_sfu, nac_roks_xsf, nac_uks_sc, nac_uks_sf
-from XTDDFT.XTDDFT.nac.MECI import MECI, _excited_overlap_matrix, _gradient_pair_scope
+from XTDDFT.XTDDFT.optimize.MECI import MECI, _excited_overlap_matrix, _gradient_pair_scope
 from XTDDFT.XTDDFT.sf_tda_up import SF_TDA_up
 from XTDDFT.XTDDFT.xsf_tda_down import XSF_TDA_down
 from XTDDFT.XTDDFT.xtda import XTDA
@@ -685,7 +685,8 @@ def test_gpu_meci(reference, gpu):
     assert opt.history[0].bp_source == "analytic"
     coords = mol.atom_coords().ravel()
     coords[4] += 0.01
-    moved = opt._solve_at_coords(coords, td.mf.make_rdm1(), (1, 2), 0.01)
+    moved, ov = opt._solve_at_coords(coords, td.mf.make_rdm1(), (1, 2), 0.01, td)
+    np.testing.assert_allclose(ov, _excited_overlap_matrix(td, moved), atol=1e-10)
     assert moved.mf._numint is not td.mf._numint
     assert np.all(abs(_excited_overlap_matrix(td, moved).diagonal()) > 0.95)
 

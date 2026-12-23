@@ -9,7 +9,7 @@ Contains:
 import numpy as np
 from pyscf.lib import logger
 
-from XTDDFT.XTDDFT.nac.MECI import (
+from XTDDFT.XTDDFT.optimize.MECI import (
     MECI,
     _cap_step,
     _damped_bfgs_update,

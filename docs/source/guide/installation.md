@@ -1,6 +1,6 @@
 # Installation & Backends
 
-XTDDFT declares `requires-python >= 3.9` in `pyproject.toml`, while **Python 3.10 or newer is required** if you use `XTDDFT.XTDDFT.nac.MECI` (which uses PEP 604 `X | None` type annotations at import time). XTDDFT builds directly on PySCF (CPU) and optionally CuPy + GPU4PySCF (NVIDIA CUDA GPUs).
+XTDDFT requires Python 3.9 or newer. It uses PySCF on CPU and optionally CuPy + GPU4PySCF on NVIDIA GPUs.
 
 ## CPU Installation
 
@@ -15,7 +15,7 @@ pip install -e .
 Optional dependency groups in `pyproject.toml`:
 
 ```bash
-pip install -e ".[test]"   # pytest test runner
+pip install -e ".[test]"   # pytest and geomeTRIC
 pip install -e ".[docs]"   # Sphinx + Furo + MyST-NB bilingual documentation stack
 ```
 

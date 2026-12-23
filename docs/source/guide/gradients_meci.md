@@ -59,14 +59,31 @@ Supported `mk` labels: `"xsc"`, `"usc"`, `"xsf_up"`, `"usf_up"`, `"xsf_down"`, `
 
 ## Excited-State Geometry Optimization
 
-Wrap the reference + response + analytic gradient evaluation with PySCF's `pyscf.geomopt.as_pyscf_method` and optimize with `geometric_solver` (requires `pip install geometric`; see the complete runnable driver in `examples/molecule/opt_geometry.py`).
+Run the molecular response calculation first. Install geomeTRIC with `pip install geometric` for single-state optimization. See `examples/molecule/opt_geometry.py` for the full example.
+
+```python
+from XTDDFT.XTDDFT.optimize import GeometryOptimizer
+
+opt = GeometryOptimizer(td, state=1, track_states=True, buffer_states=2,
+                        max_steps=50, trajectory_file="excited.xyz")
+mol_opt = opt.kernel()
+if not opt.converged:
+    raise RuntimeError("Excited-state optimization did not converge")
+print(opt.history[-1].state, opt.history[-1].energy)
+```
+
+At each trial geometry, the optimizer selects the largest absolute overlap with the last accepted root after projecting its amplitudes into the new orbitals. This follows electronic character. Set `track_states=False` to follow a fixed energy index. Inspect the overlap near degeneracies, where a single root can be ambiguous.
+
+Only accepted geometries enter the XYZ file and `history`. The step table reports the root, overlap, energy change (Ha), RMS and maximum gradients (Ha/Bohr), and aligned RMS and maximum displacements (Å). Check `converged` before using the last energy. Use `td_opt` and `history[-1].state` for final properties.
+
+Both optimizers reuse the last accepted SCF density by default. Set `reuse_td_guess=True` to augment the default Davidson guesses with projected amplitudes. This is enabled by default for single-state optimization and optional for MECI. The extra vectors can increase work per iteration. Both guesses are skipped above `scf_guess_max_step` (default maximum atomic displacement of 0.25 Bohr). If a reused guess fails to converge, the solver retries with its standard guess.
 
 ## Single-Ended MECI Optimization
 
-`XTDDFT.XTDDFT.nac.MECI.MECI` (requires Python 3.10+) optimizes Minimum Energy Conical Intersections directly from a completed molecular CPU or GPU response object (inheriting the analytic gradient `SA=0` or `SA=3` restriction for restricted `XSF_TDA_down`):
+`XTDDFT.XTDDFT.optimize.MECI.MECI` optimizes Minimum Energy Conical Intersections directly from a completed molecular CPU or GPU response object (inheriting the analytic gradient `SA=0` or `SA=3` restriction for restricted `XSF_TDA_down`):
 
 ```python
-from XTDDFT.XTDDFT.nac.MECI import MECI
+from XTDDFT.XTDDFT.optimize import MECI
 
 # td is a completed molecular XTDA, SF_TDA_up, or XSF_TDA_down solver
 meci = MECI(

@@ -14,15 +14,8 @@ msgid "Installation & Backends"
 msgstr "安装与后端"
 
 #: ../../source/guide/installation.md:3
-msgid ""
-"XTDDFT declares `requires-python >= 3.9` in `pyproject.toml`, while **Python 3.10 or newer is "
-"required** if you use `XTDDFT.XTDDFT.nac.MECI` (which uses PEP 604 `X | None` type annotations at"
-" import time). XTDDFT builds directly on PySCF (CPU) and optionally CuPy + GPU4PySCF (NVIDIA CUDA"
-" GPUs)."
-msgstr ""
-"XTDDFT 在 `pyproject.toml` 中声明了 `requires-python >= 3.9`，但如果您使用 `XTDDFT.XTDDFT.nac.MECI`（其在导入时使用了 "
-"PEP 604 `X | None` 类型注解），则 **需要 Python 3.10 或更高版本**。XTDDFT 直接构建在 PySCF（CPU）之上，并可选支持 CuPy + "
-"GPU4PySCF（NVIDIA CUDA GPU）。"
+msgid "XTDDFT requires Python 3.9 or newer. It uses PySCF on CPU and optionally CuPy + GPU4PySCF on NVIDIA GPUs."
+msgstr "XTDDFT 需要 Python 3.9 或更高版本。CPU 使用 PySCF，NVIDIA GPU 可选用 CuPy 和 GPU4PySCF。"
 
 #: ../../source/guide/installation.md:5
 msgid "CPU Installation"

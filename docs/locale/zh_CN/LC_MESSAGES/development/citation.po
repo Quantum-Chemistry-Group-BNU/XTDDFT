@@ -66,9 +66,9 @@ msgstr "在 `MECI` 中实现的 MECI 优化算法"
 
 #: ../../source/development/citation.md:56
 msgid ""
-"The two-stage single-ended MECI optimizer (`XTDDFT.XTDDFT.nac.MECI`) combines the following "
+"The two-stage single-ended MECI optimizer (`XTDDFT.XTDDFT.optimize.MECI`) combines the following "
 "conical-intersection optimization algorithms:"
-msgstr "两阶段单端 MECI 优化器（`XTDDFT.XTDDFT.nac.MECI`）结合了以下锥形交叉优化算法："
+msgstr "两阶段单端 MECI 优化器（`XTDDFT.XTDDFT.optimize.MECI`）结合了以下锥形交叉优化算法："
 
 #: ../../source/development/citation.md:58
 msgid ""

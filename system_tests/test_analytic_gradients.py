@@ -113,7 +113,7 @@ def solve_td():
     ("roks", "sfu", 1), ("uks", "sfu", 1), ("uks", "sfd", 1),
 ))
 def test_gradient_pair_reuses_reference_xc(reference, channel, method, solve_td, monkeypatch):
-    from XTDDFT.XTDDFT.nac.MECI import _analytic_nac_driver, _gradient_pair_scope, _state_gradient_pair
+    from XTDDFT.XTDDFT.optimize.MECI import _analytic_nac_driver, _gradient_pair_scope, _state_gradient_pair
 
     if method == 1:
         pytest.importorskip("mcfun")

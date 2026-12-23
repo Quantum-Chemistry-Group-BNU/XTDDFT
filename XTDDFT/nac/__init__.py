@@ -1,3 +1,3 @@
-"""Non-adiabatic coupling (NAC) and MECI optimization drivers."""
+"""Non-adiabatic coupling (NAC) drivers."""
 
 from .nac import NAC, finite_difference_nac

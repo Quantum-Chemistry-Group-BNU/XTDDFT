@@ -2,7 +2,7 @@
 
 XTDDFT exposes its public Python API under the top-level installed package `XTDDFT`, organized into two main subpackages:
 
-- **`XTDDFT.XTDDFT`**: Response solvers (`XTDA`, `SF_TDA_up`, `XSF_TDA_down`), nuclear gradients (`grad`), non-adiabatic couplings and MECI optimization (`nac`), and spin-orbit coupling / Zeeman modules (`soc`).
+- **`XTDDFT.XTDDFT`**: Response solvers (`XTDA`, `SF_TDA_up`, `XSF_TDA_down`), nuclear gradients (`grad`), non-adiabatic couplings (`nac`), geometry and MECI optimization (`optimize`), and spin-orbit coupling / Zeeman modules (`soc`).
 - **`XTDDFT.utils`**: Hardware backend management (`backend`), exchange-correlation kernels (`hxc_part`), excited-state symmetry (`symmetry`), NTO cube export (`visualize`), Davidson eigensolver (`Davidson`), physical constants (`unit`), and density-fitting / periodic CDERI helpers (`df_cderi_cache`, `pbc_cderi_outcore`, `streaming_pbc_df_jk`).
 
 :::{note}
@@ -12,7 +12,7 @@ In the auto-generated {doc}`API Reference <autoapi/XTDDFT/index>`, all public sy
 from XTDDFT.XTDDFT.xtda import XTDA
 from XTDDFT.XTDDFT.sf_tda_up import SF_TDA_up
 from XTDDFT.XTDDFT.xsf_tda_down import XSF_TDA_down
-from XTDDFT.XTDDFT.nac.MECI import MECI
+from XTDDFT.XTDDFT.optimize import GeometryOptimizer, MECI
 from XTDDFT.XTDDFT.soc import SOCSI, get_soDKH1_somf, get_zeeman
 from XTDDFT.utils.backend import set_backend, backend_info
 from XTDDFT.utils.symmetry import analyze_excited_state_symmetry
@@ -33,7 +33,8 @@ Modules under `experiment/` are excluded from the public API reference because t
 | Finite-difference gradients | `XTDDFT.XTDDFT.grad.finite_difference` | `excited_energy`, `fd_gradient`, `fd_gradient_forth` |
 | Analytic NACs | `XTDDFT.XTDDFT.nac.nac_*` | `AnalyticNAC` (ROKS/UKS SC, SF-up, XSF-down) |
 | Finite-difference NACs | `XTDDFT.XTDDFT.nac` | `NAC`, `td.nac_method(...)`, `finite_difference_nac` |
-| MECI optimization | `XTDDFT.XTDDFT.nac.MECI` | `MECI`, `MECIState` |
+| Excited-state geometry optimization | `XTDDFT.XTDDFT.optimize.opt_geometry` | `GeometryOptimizer`, `GeometryStep` |
+| MECI optimization | `XTDDFT.XTDDFT.optimize.MECI` | `MECI`, `MECIState` |
 | Spin-orbit & Zeeman | `XTDDFT.XTDDFT.soc` | `SOCSI`, `SI_driver`, `get_soDKH1_somf`, `get_zeeman` |
 | Backend control | `XTDDFT.utils.backend` | `set_backend`, `backend_info`, `to_cpu`, `to_gpu` |
 | Symmetry & visualization | `XTDDFT.utils.symmetry`, `XTDDFT.utils.visualize` | `analyze_excited_state_symmetry`, `write_nto_cubes` |

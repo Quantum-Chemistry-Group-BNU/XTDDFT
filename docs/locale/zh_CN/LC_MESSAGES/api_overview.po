@@ -22,11 +22,11 @@ msgstr "XTDDFT 在顶层已安装包 `XTDDFT` 下提供公开 Python API，按�
 #: ../../source/api_overview.md:5
 msgid ""
 "**`XTDDFT.XTDDFT`**: Response solvers (`XTDA`, `SF_TDA_up`, `XSF_TDA_down`), nuclear gradients "
-"(`grad`), non-adiabatic couplings and MECI optimization (`nac`), and spin-orbit coupling / Zeeman"
+"(`grad`), non-adiabatic couplings (`nac`), geometry and MECI optimization (`optimize`), and spin-orbit coupling / Zeeman"
 " modules (`soc`)."
 msgstr ""
-"**`XTDDFT.XTDDFT`**：响应求解器（`XTDA`、`SF_TDA_up`、`XSF_TDA_down`）、核梯度（`grad`）、非绝热耦合与 MECI "
-"优化（`nac`）以及自旋-轨道耦合 / 塞曼效应模块（`soc`）。"
+"**`XTDDFT.XTDDFT`**：响应求解器（`XTDA`、`SF_TDA_up`、`XSF_TDA_down`）、核梯度（`grad`）、非绝热耦合（`nac`）、几何与 MECI "
+"优化（`optimize`）以及自旋-轨道耦合 / 塞曼效应模块（`soc`）。"
 
 #: ../../source/api_overview.md:6
 msgid ""
@@ -159,8 +159,8 @@ msgid "MECI optimization"
 msgstr "MECI 优化"
 
 #: ../../source/api_overview.md:36
-msgid "`XTDDFT.XTDDFT.nac.MECI`"
-msgstr "`XTDDFT.XTDDFT.nac.MECI`"
+msgid "`XTDDFT.XTDDFT.optimize.MECI`"
+msgstr "`XTDDFT.XTDDFT.optimize.MECI`"
 
 #: ../../source/api_overview.md:36
 msgid "`MECI`, `MECIState`"

@@ -9,7 +9,7 @@ from pyscf import dft, gto, scf
 
 from XTDDFT.XTDDFT.base import mf_info
 from XTDDFT.XTDDFT.grad.gradient_roks_sfd import SFD_gradient
-from XTDDFT.XTDDFT.nac.MECI import MECI
+from XTDDFT.XTDDFT.optimize.MECI import MECI
 from XTDDFT.XTDDFT.nac.nac import _check_solution
 from XTDDFT.XTDDFT.sf_tda_up import SF_TDA_up
 from XTDDFT.XTDDFT.xsf_tda_down import XSF_TDA_down

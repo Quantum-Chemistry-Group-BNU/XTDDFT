@@ -53,7 +53,7 @@ When using **XTDDFT** in academic publications, please cite the foundational pap
 
 ## MECI Optimization Algorithms Implemented in `MECI`
 
-The two-stage single-ended MECI optimizer (`XTDDFT.XTDDFT.nac.MECI`) combines the following conical-intersection optimization algorithms:
+The two-stage single-ended MECI optimizer (`XTDDFT.XTDDFT.optimize.MECI`) combines the following conical-intersection optimization algorithms:
 
 - **Bearpark, Robb & Schlegel (1994)**: M. J. Bearpark, M. A. Robb, and H. B. Schlegel, *A direct method for the location of the lowest energy point on a potential surface crossing*, Chem. Phys. Lett. **223**, 269–274 (1994).
 - **Levine, Coe & Martínez (2008)**: B. G. Levine, J. D. Coe, and T. J. Martínez, *Optimizing conical intersections without derivative coupling vectors: Application to multistate multireference second-order perturbation theory (MS-CASPT2)*, J. Phys. Chem. B **112**, 405–413 (2008).

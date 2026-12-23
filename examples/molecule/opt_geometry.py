@@ -15,6 +15,7 @@ import numpy as np
 from pyscf import gto, lib, scf
 from pyscf.geomopt import as_pyscf_method, geometric_solver
 
+from XTDDFT.XTDDFT.optimize import GeometryOptimizer
 from XTDDFT.XTDDFT.sf_tda_up import SF_TDA_up
 from XTDDFT.XTDDFT.xsf_tda_down import XSF_TDA_down
 from XTDDFT.XTDDFT.xtda import XTDA
@@ -40,7 +41,9 @@ xc = "b3lyp"
 basis = "cc-pvdz"
 spin = 2
 charge = 0
-state = 1
+state = 1  # one-based initial response root
+track_states = True
+buffer_states = 2
 sf_method = 1  # 1 for multicollinear, 2 for collinear
 collinear_samples = 20
 verbose = 4
@@ -56,11 +59,11 @@ atom = """
     O   0.000000   0.000000   1.221104
 """
 conv_params = {
-    "convergence_energy": 1e-6,  # energy, Eh
-    "convergence_grms": 3e-4,  # root mean square gradient, Eh/bohr
-    "convergence_gmax": 4.5e-4,  # max gradient, Eh/bohr
-    "convergence_drms": 1.2e-3,  # root mean square displace, Angstrom
-    "convergence_dmax": 1.8e-3,  # max displace, Angstrom
+    "conv_energy": 1e-6,  # energy, Eh
+    "conv_grms": 3e-4,  # root mean square gradient, Eh/bohr
+    "conv_gmax": 4.5e-4,  # max gradient, Eh/bohr
+    "conv_drms": 1.2e-3,  # root mean square displace, Angstrom
+    "conv_dmax": 1.8e-3,  # max displace, Angstrom
 }
 # ========================================================
 
@@ -146,34 +149,6 @@ def reference_gradient(mf):
     return grad.kernel()
 
 
-def solve_excited(mol, with_gradient=True, use_gpu=False):
-    """Return the selected excited-state energy and optional gradient."""
-    mf = build_reference(mol, use_gpu=use_gpu)
-    mf.kernel()
-    if not mf.converged:
-        raise RuntimeError("SCF did not converge")
-
-    td = build_response(mf)
-    td.kernel(nstates=max(state + 2, 3))
-    if not np.all(td.converged):
-        raise RuntimeError("Excited-state calculation did not converge")
-
-    energy = mf.e_tot + td.e[state - 1]
-    gradient = None
-    if with_gradient:
-        gradient = td.nuc_grad_method(state=state).kernel()
-    return mf, td, energy, gradient
-
-
-def write_xyz(mol, filename):
-    coords = mol.atom_coords(unit="Angstrom")
-    with filename.open("a") as handle:
-        handle.write(f"{mol.natm}\n\n")
-        for atom_index, (x, y, z) in enumerate(coords):
-            symbol = mol.atom_pure_symbol(atom_index)
-            handle.write(f"{symbol:<3s} {x:16.10f} {y:16.10f} {z:16.10f}\n")
-
-
 def main():
     _check_method_kind(method_kind)
     set_backend("gpu" if use_gpu else "cpu")
@@ -199,53 +174,33 @@ def main():
         return float(energy), asnumpy(gradient)
 
     reference_method = as_pyscf_method(mol, reference_energy_gradient)
-    mol_reference = geometric_solver.optimize(
-        reference_method, maxsteps=maxsteps, **conv_params
+    reference_ok, mol_reference = geometric_solver.kernel(
+        reference_method, maxsteps=maxsteps,
+        **{k.replace("conv_", "convergence_"): v for k, v in conv_params.items()},
     )
+    if not reference_ok:
+        raise RuntimeError("Reference geometry did not converge")
 
-    timings = {"scf": [], "excitation": [], "gradient": []}
-    trajectory_file.write_text("")
-
-    def energy_gradient(current_mol):
-        start = time.perf_counter()
-        mf = build_reference(current_mol, use_gpu=use_gpu)
-        mf.kernel()
-        if not mf.converged:
-            raise RuntimeError("SCF did not converge")
-        timings["scf"].append(time.perf_counter() - start)
-
-        start = time.perf_counter()
-        td = build_response(mf)
-        td.kernel(nstates=max(state + 2, 3))
-        if not np.all(td.converged):
-            raise RuntimeError("Excited-state calculation did not converge")
-        energy = mf.e_tot + td.e[state - 1]
-        timings["excitation"].append(time.perf_counter() - start)
-        td.analyse()
-
-        start = time.perf_counter()
-        gradient = td.nuc_grad_method(state=state).kernel()
-        timings["gradient"].append(time.perf_counter() - start)
-
-        gradient_norm = get_array_module(gradient).linalg.norm(gradient)
-        print(
-            f"E(SCF)={mf.e_tot:.12f}  omega[{state}]={td.e[state - 1]:.12f}  "
-            f"E(total)={energy:.12f}  |g|={float(gradient_norm):.6e}"
-        )
-        write_xyz(current_mol, trajectory_file)
-        return float(energy), asnumpy(gradient)
-
+    # Both optimizations start at the input geometry with independent SCF caches.
+    mf = build_reference(mol, use_gpu=use_gpu)
+    mf.kernel()
+    if not mf.converged:
+        raise RuntimeError("SCF did not converge")
+    td = build_response(mf)
+    td.kernel(nstates=state + buffer_states)
+    opt = GeometryOptimizer(
+        td, state=state, track_states=track_states, buffer_states=buffer_states,
+        max_steps=maxsteps, trajectory_file=trajectory_file, **conv_params,
+    )
     start = time.perf_counter()
-    method = as_pyscf_method(mol, energy_gradient)
-    mol_excited = geometric_solver.optimize(
-        method, maxsteps=maxsteps, **conv_params
-    )
+    mol_excited = opt.kernel()
     elapsed = time.perf_counter() - start
-
-    steps = len(timings["gradient"])
-    for label in ("scf", "excitation", "gradient"):
-        print(f"{label} average use {np.mean(timings[label]):10.2f} s")
-    print(f"each step average use {elapsed / steps:10.2f} s")
+    if not opt.converged:
+        raise RuntimeError("Excited-state geometry did not converge")
+    for label, times in opt.timings.items():
+        if times:
+            print(f"{label} average use {np.mean(times):10.2f} s")
+    print(f"each evaluation average use {elapsed / len(opt.timings['gradient']):10.2f} s")
     print("Reference geometry (Bohr)")
     print(mol_reference.atom_coords())
     print("Excited-state geometry (Bohr)")
@@ -255,18 +210,17 @@ def main():
     final_reference.kernel()
     if not final_reference.converged:
         raise RuntimeError("Final reference-state SCF did not converge")
-    _, final_td, excited_energy, _ = solve_excited(
-        mol_excited, with_gradient=False, use_gpu=use_gpu
-    )
-    final_td.analyse()
+    final = opt.history[-1]
+    excited_energy = final.energy
+    opt.td_opt.analyse()
 
     reference_energy = final_reference.e_tot
     print(
-        f"ground energy of reference geometry: {reference_energy:16.6f} Ha "
+        f"reference energy at reference geometry: {reference_energy:16.6f} Ha "
         f"{reference_energy * ha2eV:16.6f} eV"
     )
     print(
-        f"state {state} energy of excited geometry: {excited_energy:16.6f} Ha "
+        f"tracked root {final.state} energy at excited geometry: {excited_energy:16.6f} Ha "
         f"{excited_energy * ha2eV:16.6f} eV"
     )
     print(

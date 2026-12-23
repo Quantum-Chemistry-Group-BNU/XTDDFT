@@ -10,7 +10,7 @@ from XTDDFT.XTDDFT.grad import _backend
 from XTDDFT.XTDDFT.grad._backend import mcol_block_size, reference_xc_derivatives
 from XTDDFT.utils import nac_tools
 
-mod = import_module("XTDDFT.XTDDFT.nac.MECI")
+mod = import_module("XTDDFT.XTDDFT.optimize.MECI")
 
 
 @pytest.fixture(scope="module")

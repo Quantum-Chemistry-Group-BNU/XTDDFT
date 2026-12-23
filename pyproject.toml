@@ -32,6 +32,7 @@ dependencies = [
 [project.optional-dependencies]
 test = [
   "pytest",
+  "geometric>=1.1",
 ]
 gpu = [
   "cupy",
@@ -57,7 +58,7 @@ docs = [
 
 [tool.setuptools]
 include-package-data = true
-packages = ["XTDDFT", "XTDDFT.XTDDFT", "XTDDFT.XTDDFT.soc", "XTDDFT.utils", "XTDDFT.experiment", "XTDDFT.experiment.MECI_op", "XTDDFT.experiment.nac", "XTDDFT.XTDDFT.grad", "XTDDFT.XTDDFT.nac"]
+packages = ["XTDDFT", "XTDDFT.XTDDFT", "XTDDFT.XTDDFT.soc", "XTDDFT.utils", "XTDDFT.experiment", "XTDDFT.experiment.MECI_op", "XTDDFT.experiment.nac", "XTDDFT.XTDDFT.grad", "XTDDFT.XTDDFT.optimize", "XTDDFT.XTDDFT.nac"]
 
 [tool.setuptools.package-dir]
 "XTDDFT" = "."

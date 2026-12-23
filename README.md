@@ -13,14 +13,13 @@ examples are in `examples/`.
 
 ## Installation
 
-The package declares Python 3.9 as its minimum version. Use Python 3.10 or
-newer for the MECI optimizer.
+The package requires Python 3.9 or newer.
 
 Install the CPU version from the repository root.
 
 ```bash
 pip install -e .
-pip install -e ".[test]"       # optional: pytest
+pip install -e ".[test]"       # optional: pytest and geomeTRIC
 ```
 
 GPU calculations use CuPy and GPU4PySCF. Select the extra matching the
@@ -163,6 +162,11 @@ routes are XTDA `method=0` and SF-TDA / XSF-TDA `method=0` (ALDA0), `1`
 require `SA=0` or `SA=3`. GPU gradients exclude MGGA functionals and
 positive `mcol_grad_shift` values. See the [gradient guide](docs/source/guide/gradients_meci.md)
 for derivative requirements at small spin polarization.
+
+Import `GeometryOptimizer` and `MECI` from `XTDDFT.XTDDFT.optimize`.
+Single-state optimization requires `pip install geometric`. The
+[geometry optimization example](examples/molecule/opt_geometry.py) follows
+one root by overlap and checks convergence before reporting its energy.
 
 On CPU and GPU, molecular MECI uses a [joint calculation](docs/source/guide/nac.md#two-gradients-and-one-nac-on-cpu-or-gpu)
 when a projection step needs two excited-state gradients and their analytic NAC.

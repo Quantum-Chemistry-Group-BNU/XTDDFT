@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 from pyscf import dft, gto
 
-mod = import_module("XTDDFT.XTDDFT.nac.MECI")
+mod = import_module("XTDDFT.XTDDFT.optimize.MECI")
 
 
 def test_stalled_gp_keeps_accepted_geometry(monkeypatch):

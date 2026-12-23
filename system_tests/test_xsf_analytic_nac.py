@@ -100,7 +100,7 @@ def test_mcol_and_fock_shifts_are_independent(mol):
 def test_fock_grad_shift_fixed_grid_derivatives(mol, method, sa, eta, mcol):
     if method == 1:
         pytest.importorskip("mcfun")
-    from XTDDFT.XTDDFT.nac.MECI import _build_solver_copy
+    from XTDDFT.XTDDFT.optimize.MECI import _build_solver_copy
     from XTDDFT.XTDDFT.nac.nac import align_amplitudes, align_mos, mo_overlap
 
     # Amplify the shift on this compact basis so missing derivative terms stand out.

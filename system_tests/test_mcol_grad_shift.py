@@ -14,7 +14,7 @@ PROJECT_PARENT = ROOT.parent
 if str(PROJECT_PARENT) not in sys.path:
     sys.path.insert(0, str(PROJECT_PARENT))
 
-from XTDDFT.XTDDFT.nac import MECI
+from XTDDFT.XTDDFT.optimize import _geometry
 from XTDDFT.XTDDFT.nac.nac import NAC
 from XTDDFT.XTDDFT.nac.nac_roks_sfu import AnalyticNAC as ROKS_SFU_NAC
 from XTDDFT.XTDDFT.nac.nac_roks_xsf import AnalyticNAC as ROKS_XSF_NAC
@@ -292,7 +292,7 @@ def test_mcol_grad_shift_analytic_nac_matches_finite_difference(xc, reference, s
 
 
 def test_mcol_grad_shift_propagation_helpers(monkeypatch):
-    # MECI._build_solver_copy
+    # _geometry._build_solver_copy
     coords = np.array([[0, 0, 0], [0, 0, 1.1], [0.1, 0.2, 3.2], [-0.1, 0.7, 5.7]])
     mf = _solver_mf("ROKS", coords=coords)
     for solver, extra in ((SF_TDA_up, {}), (XSF_TDA_down, {"SA": 0})):
@@ -301,7 +301,7 @@ def test_mcol_grad_shift_propagation_helpers(monkeypatch):
             davidson_verbose=False, mcol_grad_shift=1e-9, **extra,
         )
         td.kernel(nstates=2)
-        copy_td, _ = MECI._build_solver_copy(td, mf, 2)
+        copy_td, _ = _geometry._build_solver_copy(td, mf, 2)
         assert copy_td.mcol_grad_shift == 1e-9
 
     # NAC._solve_displaced

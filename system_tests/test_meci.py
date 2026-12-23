@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from importlib import import_module
 from io import StringIO
 from types import SimpleNamespace
 
@@ -21,7 +22,7 @@ import numpy as np
 from pyscf import dft, gto, lib
 
 import conftest  # noqa: F401
-from XTDDFT.XTDDFT.nac.MECI import (
+from XTDDFT.XTDDFT.optimize.MECI import (
     MECI,
     _analytic_nac_driver,
     _branching_plane_newton_step,
@@ -65,7 +66,7 @@ def test_unit_helpers():
     np.testing.assert_allclose(step, np.array([-0.001, 0.008, 0.0]), atol=1e-12)
 
     ov = np.array([[0.7, 0.7, 0.0], [0.0, 0.0, 0.6]])
-    import XTDDFT.XTDDFT.nac.MECI as meci_mod
+    meci_mod = import_module("XTDDFT.XTDDFT.optimize.MECI")
     orig = meci_mod._excited_overlap_matrix
     try:
         meci_mod._excited_overlap_matrix = lambda *_: ov
@@ -106,13 +107,15 @@ def test_unit_helpers():
         jk_batch_size=None, jk_block_split=False, use_delta_a=True, df_cache_config=None,
     )
     fake_td.mf.mol = mol_tmp
-    meci_stub = SimpleNamespace(
-        mol=mol_tmp, base=fake_td, reuse_scf_guess=False,
-        scf_guess_max_step=0.25, _needed_nstates=lambda pair: 2,
-    )
-    orig_builder = meci_mod._build_solver_copy
+    from XTDDFT.XTDDFT.optimize import _geometry
+    meci_stub = MECI.__new__(MECI)
+    meci_stub.mol, meci_stub.base = mol_tmp, fake_td
+    meci_stub.reuse_scf_guess = meci_stub.track_states = False
+    meci_stub._needed_nstates = lambda pair: 2
+    orig_builder = _geometry._build_solver_copy
     try:
         class DummyTD:
+            davidson = False
             mf = SimpleNamespace(converged=True, e_tot=-1.)
             converged = np.ones(2, dtype=bool)
             e = np.array([0.1, 0.2])
@@ -121,12 +124,12 @@ def test_unit_helpers():
             def kernel(self, **kw):
                 pass
 
-        meci_mod._build_solver_copy = lambda ref, mf, n: (DummyTD(), {})
-        solved = MECI._solve_at_coords(meci_stub, mol_tmp.atom_coords(), np.eye(2), (1, 2), 0.1)
+        _geometry._build_solver_copy = lambda ref, mf, n: (DummyTD(), {})
+        solved, _ = meci_stub._solve_at_coords(mol_tmp.atom_coords(), np.eye(2), (1, 2), 0.1, fake_td)
         assert fake_td.mf.calls == 0
         assert solved.e.shape == (2,)
     finally:
-        meci_mod._build_solver_copy = orig_builder
+        _geometry._build_solver_copy = orig_builder
 
     # UKS SF-down analytic NAC gating: all native methods and RI-JK DF are
     # accepted; NLC, RI-J DF, and unsupported SF-down options are rejected.
@@ -239,7 +242,6 @@ def _run_case(
     xc="bhhlyp",
     conv_gap=1e-4,
 ):
-    lib.num_threads(8)
     print(f"\n>>> Running {label} (PySCF threads={lib.num_threads()}) ...", flush=True)
     mf = mf_cls(mol, xc=xc)
     mf.conv_tol = 1e-10
@@ -285,7 +287,7 @@ def _run_case(
 
 def test_rejected_meci_trial_skips_derivatives():
     from unittest.mock import patch
-    import XTDDFT.XTDDFT.nac.MECI as mod
+    mod = import_module("XTDDFT.XTDDFT.optimize.MECI")
 
     solver = MECI.__new__(MECI)
     solver.track_states = False
@@ -294,7 +296,7 @@ def test_rejected_meci_trial_skips_derivatives():
     solver.conv_gap = 1e-4
     solver.conv_grms = 1e-3
     td = SimpleNamespace(mf=SimpleNamespace(e_tot=-1.), e=np.array([0.1, 0.12]))
-    solver._solve_at_coords = lambda *args: td
+    solver._solve_at_coords = lambda *args: (td, None)
     prev = SimpleNamespace(e_mean=-0.9, gap=0.01, g_seam_rms=1e-4)
     expected = [(0.5 * (-0.9 - 0.88), -0.88 - (-0.9))]
     for rule in (
@@ -391,7 +393,7 @@ def test_mcol_gradient_pair_reuses_reference_kernel():
         import pytest
         pytest.skip("mcfun is required for the mcol gradient")
     from unittest.mock import patch
-    from XTDDFT.XTDDFT.nac.MECI import _state_gradient_pair
+    from XTDDFT.XTDDFT.optimize.MECI import _state_gradient_pair
 
     mol = gto.M(
         atom=[("H", (0, 0, 0)), ("H", (0, 0, 1.1)),
