@@ -5,15 +5,16 @@
 
 import numpy as np
 
-from ..base import _get_hf_mo_fock, _get_jk, _get_mo_fock, mf_info
+from ..base import _get_jk, mf_info
 from ..xsf_tda_down import XSF_TDA_down
+from ..grad._backend import df_transition, is_gpu_mf
 from ...utils.backend import _asnumpy, xp
 from ...utils.hxc_part import b88_excitation_fock
 from ...utils.nac_tools import (
     _AnalyticNAC, _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
     _contract_xc_derivative, _nac_integrals, _nac_scf,
     _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
-    _roks_multipliers, _sym, _transition_potential,
+    _roks_multipliers, _sf_exchange_dms, _sf_exchange_terms, _sym, _transition_potential,
 )
 from .nac import _check_solution, _state_pairs
 
@@ -78,14 +79,16 @@ def _delta_weights(td, left, right):
     return td.fglobal * _sym(weights), td.fglobal * j, td.fglobal * k
 
 
+def _block_slices(td):
+    core, opened, virtual = slice(td.nc), slice(td.nc, td.nc + td.no), slice(td.nc + td.no, None)
+    return (core, virtual), (core, opened), (opened, virtual), (opened, opened)
+
+
 def _block_amplitudes(td, state, nmo):
     """按式 (2) 展开求解空间的列向量，返回四块振幅和补零后的四个 MO 方阵。"""
     blocks = td._state_analysis_blocks(state - 1)
-    core, opened, virtual = slice(td.nc), slice(td.nc, td.nc + td.no), slice(td.nc + td.no, None)
     matrices = np.zeros((4, nmo, nmo))
-    for matrix, amplitude, (holes, particles) in zip(
-        matrices, blocks, ((core, virtual), (core, opened), (opened, virtual), (opened, opened))
-    ):
+    for matrix, amplitude, (holes, particles) in zip(matrices, blocks, _block_slices(td)):
         matrix[holes, particles] = amplitude
     return blocks, xp.asarray(matrices)
 
@@ -156,7 +159,8 @@ class AnalyticNAC(_AnalyticNAC):
             nc, no = td.nc, td.no
 
             # 式 (10) 的参考 Fock 按 F^σ = C^T F_AO^σ C 回到 MO 基，两自旋共用 C。
-            fock = xp.asarray(_get_mo_fock(mf, spin_coeff, occ))
+            direct = is_gpu_mf(mf) and getattr(mf, "with_df", None) is None
+            fock = xp.asarray(td._get_fock_mo())
 
             mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
 
@@ -173,11 +177,10 @@ class AnalyticNAC(_AnalyticNAC):
             reference_exchange, transition_exchange = _nac_exchange_params(
                 omega, alpha, hyb, davidson=td.davidson, dense_omega_tol=1e-10,
             )
-            same_exchange = reference_exchange == transition_exchange
             hf_fock = None
             if td.fglobal and td.SA:
                 # 式 (16) 的有限自旋权重乘同组轨道上的全程 HF Fock f^σ。
-                hf_fock = xp.asarray(_get_hf_mo_fock(mf, spin_coeff, occ))
+                hf_fock = xp.asarray(td._get_hf_fock_mo())
 
         results = {}
         for pair_i, pair_j in pairs:
@@ -219,6 +222,11 @@ class AnalyticNAC(_AnalyticNAC):
             )
             # 式 (36) 的 V_X = C^T (𝒜_X - K_hyb[D_X]) C。源码的跃迁矩阵按空穴行存放，
             # 所以 vl、vr 存 V_L^T、V_R^T。对 D_L 求导乘 V_R，对 D_R 求导乘 V_L。
+            k_reference = reference_spin_density
+            if hybrid and not omega:
+                k_reference, left_ao, right_ao = _sf_exchange_dms(
+                    td, coeff, reference_spin_density, left, right, left_ao, right_ao,
+                )
             vl, vr = (
                 coeff.T @ _transition_potential(
                     mf, fx[0], dm, transition_exchange if hybrid else None,
@@ -252,7 +260,7 @@ class AnalyticNAC(_AnalyticNAC):
             q = q + matrix_q / gap
             # 式 (40)–(42) 在 VC、VO、OC 块解 HZ = (Q - Q^T)，再对称回代 W。
             # 同一态对的分自旋 AO 权重 Z^{S,σ} 和 MO 乘子 W 用于全部核坐标。
-            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, joint=joint)
+            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, mf=mf, joint=joint)
             # 式 (45) 的 P_rel^σ = Z^{S,σ} + T_AO^σ / Δ_IJ。
             relaxed = z_ao + t_ao / gap
 
@@ -270,18 +278,13 @@ class AnalyticNAC(_AnalyticNAC):
             metric = coeff @ (gamma.T - 2 * w) @ coeff.T
             relaxed_charge = relaxed.sum(axis=0)
             j_left, j_right = reference_charge[None], relaxed_charge[None]
-            k_left, k_right = reference_spin_density, relaxed
             # 式 (59) 的 d_J 和 d_K 对 AO 积分求 ∂_ξ，固定参考、弛豫和跃迁密度。
             # J 用总电荷，参考交换分自旋，跃迁交换乘 1/Δ_IJ。主基的四侧见式 (49)。
             eri_terms = [(j_left, j_right, None, 1.0)]
             if hybrid:
-                transition_left, transition_right = left_ao[None] / gap, right_ao[None]
-                if same_exchange:
-                    k_left = xp.concatenate((k_left, transition_left))
-                    k_right = xp.concatenate((k_right, transition_right))
-                eri_terms.append((k_left, k_right, reference_exchange, -1.0))
-                if not same_exchange:
-                    eri_terms.append((transition_left, transition_right, transition_exchange, -1.0))
+                eri_terms.extend(_sf_exchange_terms(
+                    k_reference, relaxed, left_ao, right_ao, gap, reference_exchange, transition_exchange,
+                ))
 
             # 式 (60) 加入 d_h、d_S 及两个格点收缩。
             # 2Σ_{σ,μ∈A,ν} [P_rel^σ[μ,ν] vxc[σ,k,μ,ν] + D^σ[μ,ν] 𝓕_den^L[σ,k,μ,ν]]。
@@ -310,13 +313,33 @@ class AnalyticNAC(_AnalyticNAC):
             # K_0 只在同自旋间交换，仍需保留 U_AO^σ / Δ_IJ 的两个自旋分量。
             if hf_fock is not None:
                 eri_terms.append((reference_charge[None], hf_charge[None], None, 1.0))
-                eri_terms.append((reference_spin_density, hf_ao / gap, _FULL_EXCHANGE, -1.0))
+                eri_terms.append((k_reference, hf_ao / gap, _FULL_EXCHANGE, -1.0))
                 # 式 (48) 的独立 ERI 项以 j_BD、k_BD 的非零分块系数乘全程积分导数。
                 for weights, exchange in ((j_weights, None), (k_weights, _FULL_EXCHANGE)):
                     x, y = np.nonzero(weights)
-                    if x.size:
-                        eri_terms.append((left_ao_by_block[x], right_ao_by_block[y],
-                                          exchange, weights[x, y] / gap))
+                    if not x.size:
+                        continue
+                    if direct:
+                        # 固定左块后先线性合并右块，避免为同一左块重复求四中心积分导数。
+                        rows = np.unique(x)
+                        rhs = xp.asarray(weights[rows]) @ right_ao_by_block.reshape(4, -1)
+                        eri_terms.append((left_ao_by_block[rows], rhs.reshape(-1, *left_ao.shape),
+                                          exchange, 1.0 / gap))
+                        continue
+                    if (exchange and is_gpu_mf(mf) and getattr(mf, "with_df", None) is not None
+                            and nc and no and td.nv and coeff.dtype == np.double):
+                        # 先给 CV、CO、OV、OO 各块附上因子，再按非零权重选取。
+                        # 列表保留每块各自的因子和列数，重复的 K 交叉项可直接复用。
+                        def factors(ao, mo, indices):
+                            blocks = [df_transition(d, coeff[:, h], m[h, p], coeff[:, p])
+                                      for d, m, (h, p) in zip(ao, mo, _block_slices(td))]
+                            return [blocks[u] for u in indices]
+
+                        lhs = factors(left_ao_by_block, left_by_block, x)
+                        rhs = factors(right_ao_by_block, right_by_block, y)
+                    else:
+                        lhs, rhs = left_ao_by_block[x], right_ao_by_block[y]
+                    eri_terms.append((lhs, rhs, exchange, weights[x, y] / gap))
             de += _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
             # 式 (60) 的完整 NAC，形状为 (natm, 3)，单位为 bohr^-1。
             results[i, j] = de

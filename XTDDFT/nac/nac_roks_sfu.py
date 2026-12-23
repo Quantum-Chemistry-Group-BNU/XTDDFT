@@ -2,14 +2,14 @@
 
 import numpy as np
 
-from ..base import _get_mo_fock, mf_info
+from ..base import mf_info
 from ..sf_tda_up import SF_TDA_up
 from ...utils.backend import _asnumpy, xp
 from ...utils.nac_tools import (
     _AnalyticNAC, _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
     _contract_xc_derivative, _nac_integrals, _nac_scf,
     _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
-    _roks_multipliers, _sym, _transition_potential,
+    _roks_multipliers, _sf_exchange_dms, _sf_exchange_terms, _sym, _transition_potential,
 )
 from .nac import _check_solution, _state_pairs
 
@@ -65,7 +65,7 @@ class AnalyticNAC(_AnalyticNAC):
             coeff = spin_coeff[0]
             nc, no = td.nc, td.no
             # 式 (11)–(13) 中 F^σ = C^T F_AO^σ C，α、β 共用 C。
-            fock = xp.asarray(_get_mo_fock(mf, spin_coeff, occ))
+            fock = xp.asarray(td._get_fock_mo())
 
             mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
 
@@ -82,7 +82,6 @@ class AnalyticNAC(_AnalyticNAC):
             reference_exchange, transition_exchange = _nac_exchange_params(
                 omega, alpha, hyb, davidson=td.davidson, dense_omega_tol=1e-10,
             )
-            same_exchange = reference_exchange == transition_exchange
 
         results = {}
         for pair_i, pair_j in pairs:
@@ -128,6 +127,11 @@ class AnalyticNAC(_AnalyticNAC):
             # (𝒱_X)_{μν} = Σ_{g,z,z'} w_g B^z_{μν} 𝒦_{zz'} ρ_{X,z'} - K_hyb[D_X]_{μν}
             # 再投影到 MO 基得到 V_X = C^T 𝒱_X C。
             # 源码的跃迁矩阵采用空穴在行、粒子在列，因此 vl、vr 存 V_L^T、V_R^T。
+            k_reference = reference_spin_density
+            if hybrid and not omega:
+                k_reference, left_ao, right_ao = _sf_exchange_dms(
+                    td, coeff, reference_spin_density, left, right, left_ao, right_ao,
+                )
             vl, vr = (
                 coeff.T @ _transition_potential(
                     mf, fx[0], dm, transition_exchange if hybrid else None,
@@ -158,7 +162,7 @@ class AnalyticNAC(_AnalyticNAC):
             # (HZ)_{pq} = G_{qp}[Z] - G_{pq}[Z]，相减消去对称的 W。
             # z_ao 存分自旋的对称 AO 权重 Z^{S,σ}，w 由式 (40) 对称回代。
             # W = sym(q + G[Z]) / 2，同一态对的 Z、W 用于所有核坐标。
-            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, joint=joint)
+            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, mf=mf, joint=joint)
             # 式 (44) 合并两项 Fock 导数权重，P_rel^σ = Z^{S,σ} + T_AO^σ / Δ_IJ。
             relaxed = z_ao + t_ao / gap
 
@@ -181,7 +185,6 @@ class AnalyticNAC(_AnalyticNAC):
             # 式 (44) 的 P_rel^ch = Σ_σ P_rel^σ。J 用总电荷，参考交换保留自旋。
             relaxed_charge = relaxed.sum(axis=0)
             j_left, j_right = reference_charge[None], relaxed_charge[None]
-            k_left, k_right = reference_spin_density, relaxed
 
             # 式 (46) 的 d_J^ξ = Σ_{μν} (P_rel^ch)_{μν} J^ξ[D^ch]_{μν}，用式 (47a) 计算。
             # 固定 AO 密度矩阵，对两电子积分求核导数。翻转自旋的跃迁电荷迹为零。
@@ -190,15 +193,9 @@ class AnalyticNAC(_AnalyticNAC):
                 # 式 (47) 依次扣除参考交换 (D^σ, P_rel^σ) 和跃迁交换 (D_L/Δ_IJ, D_R)。
                 # 式 (47b) 用 U、V 及其转置归并四个 AO 导数位置。
                 # 两组密度对使用同一交换算符时可合批，否则分别收缩。
-                transition_left, transition_right = left_ao[None] / gap, right_ao[None]
-                if same_exchange:
-                    k_left = xp.concatenate((k_left, transition_left))
-                    k_right = xp.concatenate((k_right, transition_right))
-                eri_terms.append((k_left, k_right, reference_exchange, -1.0))
-                if not same_exchange:
-                    eri_terms.append(
-                        (transition_left, transition_right, transition_exchange, -1.0),
-                    )
+                eri_terms.extend(_sf_exchange_terms(
+                    k_reference, relaxed, left_ao, right_ao, gap, reference_exchange, transition_exchange,
+                ))
 
             # 按式 (55) 加入 d_h^ξ、d_S^ξ 及两个格点收缩。
             # 格点项为 2Σ_{σ,μ∈A,ν} [(P_rel^σ)_{μν} vxc[σ,k,μ,ν]

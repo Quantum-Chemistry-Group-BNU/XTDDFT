@@ -24,6 +24,7 @@ from ..utils.hxc_part import (
 from .base import (
     XTDDFT_base,
     _ao2mo_full_gamma,
+    _ao_response_batches,
     _build_initial_guess_from_gaps,
     _df_ao2mo_pbc,
     _ensure_gamma_df,
@@ -34,6 +35,8 @@ from .base import (
     _get_k,
     _get_mo_fock,
     _get_ovlp,
+    _gpu_oom,
+    _gpu_ri_jk,
     _is_gpu4pyscf_df,
     _is_gpu_mf,
     _is_pbc_mf,
@@ -42,6 +45,7 @@ from .base import (
     _molecular_dipole_integrals,
     _normalize_davidson_method,
     _prepare_davidson_init_space,
+    _response_batches,
     _run_davidson,
     _spinflip_gaps,
     _as_cpu_mf,
@@ -50,7 +54,7 @@ from .base import (
     _make_reference_dm,
     _response_max_memory,
 )
-from ..utils.backend import _asarray, _asnumpy, backend, contract, get_array_module, require_cupy, xp
+from ..utils.backend import _asarray, _asnumpy, backend, contract, require_cupy, xp
 from ..utils.unit import ha2eV
 
 try:
@@ -129,6 +133,7 @@ def _convert_a2b_to_cv_co_ov_oo(amat, nc, no, nv):
 
     ordered = np.asarray(amat)[np.ix_(idx, idx)]
     return ordered
+
 
 def _df_delta_a_response(mf, core, opened):
     with_df = getattr(mf, "with_df", None)
@@ -218,13 +223,15 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
     delta_a_jk_batch_size : int, optional
         Maximum densities per call for full-range :math:`\\Delta A` J/K contractions.
     delta_a_diag_j_batch_size : int, optional
-        Batch size for diagonal Coulomb contractions in :math:`\\Delta A`.
+        Maximum batch size for diagonal Coulomb contractions in :math:`\\Delta A`.
+        The direct molecular projection batches open-shell densities.
     df_cache : DFCderiCacheConfig or dict or str, optional
         Optional CDERI cache configuration for density-fitted PBC calculations.
-    delta_a_diag_method : {'response', 'df', 'pbc_df', 'auto'}, default='response'
+    delta_a_diag_method : {'response', 'df', 'pbc_df', 'auto'}, optional
+        Defaults to auto for standard molecular CPU RI-JK and response otherwise.
         Algorithm used to build the diagonal preconditioner of :math:`\\Delta A`.
     delta_a_diag_df_aux_batch_size : int, default=256
-        Auxiliary-basis batch size when computing DF diagonal terms.
+        Maximum auxiliary-basis batch size when computing DF diagonal terms.
     delta_a_diag_df_backend : {'cpu', 'gpu', 'auto'}, default='auto'
         Backend for DF diagonal preconditioner evaluation.
     davidson_matvec_batch_size : int, optional
@@ -242,7 +249,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                  davidson_method="davidson",
                  collinear_samples=60, delta_a_jk_batch_size=None,
                  delta_a_diag_j_batch_size=None, df_cache=None,
-                 delta_a_diag_method="response", delta_a_diag_df_aux_batch_size=256,
+                 delta_a_diag_method=None, delta_a_diag_df_aux_batch_size=256,
                  delta_a_diag_df_backend="auto", davidson_matvec_batch_size=None,
                  *, davidson_verbose=True, mcol_grad_shift=0.0, fock_grad_shift=0.0):
         """SA=0: SF-TDA
@@ -285,6 +292,13 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         if delta_a_diag_j_batch_size is not None and delta_a_diag_j_batch_size < 1:
             raise ValueError("delta_a_diag_j_batch_size must be a positive integer or None")
         self.delta_a_diag_j_batch_size = delta_a_diag_j_batch_size
+        if delta_a_diag_method is None:
+            # 只给标准分子 CPU RI-JK 启用半变换，显式选路和其他后端保持原约定。
+            use_df = (not _is_gpu_mf(mf) and not _is_pbc_mf(mf)
+                      and type(getattr(mf, "with_df", None)) is df.DF
+                      and not getattr(mf, "only_dfj", False) and not self.type_u
+                      and self.mo_coeff.dtype == np.double)
+            delta_a_diag_method = "auto" if use_df else "response"
         delta_a_diag_method = delta_a_diag_method.lower()
         if delta_a_diag_method not in ("response", "df", "pbc_df", "auto"):
             raise ValueError("delta_a_diag_method must be 'response', 'df', 'pbc_df', or 'auto'")
@@ -875,15 +889,99 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             del b, bo
         return co, ov
 
+    def _gpu_df_j_diagonals(self, pair_limit, aux_limit, use_gpu):
+        """Project single-device GPU4PySCF RI factors onto shared ROKS orbitals."""
+        from .grad._backend import gpu_available_memory
+
+        cp = require_cupy()
+        df = self.mf.with_df
+        buf = df._cderi[0]
+        pairs = df._cderi_idx[0]
+        nao, nmo = self.mo_coeff.shape[-2:]
+        if df.nao != nao or buf.ndim != 2 or buf.shape[1] != len(pairs):
+            raise ValueError("Unexpected GPU4PySCF molecular CDERI shape")
+
+        def blocks(rows):
+            if rows:
+                # GPU4PySCF 负责筛选和对称展开。恢复底层 (i,j,L) 布局后再合并 j,L。
+                for b, _ in df.loop(blksize=rows, unpack=True):
+                    yield b.transpose(1, 2, 0)
+                return
+            # 显存不足时只取一个压缩行。两个方向都已存储的 AO 对只赋值，不重复累加。
+            i, j = np.divmod(_asnumpy(pairs), nao)
+            b = np.zeros((nao, nao, 1))
+            for row in buf:
+                b[i, j, 0] = b[j, i, 0] = _asnumpy(row)
+                yield b
+
+        def project(rows):
+            # 每次重试都从头累加，避免失败前已完成的辅助行被重复计算。
+            arr = cp if rows else np
+            c, ia, ib = self.mo_coeff[0], self.occidx_a, self.viridx_b
+            if not rows:
+                c, ia, ib = _asnumpy(c), _asnumpy(ia), _asnumpy(ib)
+            o = c[:, ia[self.nc:]]
+            out = arr.zeros((self.no, nmo))
+            # 同一组 O 同时用于 CO 和 OV。用户限制小于开壳层数时也要分批。
+            nu = min(self.no, pair_limit or self.no)
+            width = max(1, pair_limit // nu) if pair_limit else nmo
+            for b in blocks(rows):
+                n = b.shape[2]
+                # 先做 Oᵀ B_L，再投影到全部空间轨道，沿辅助指标累加实数投影的平方。
+                bo = o.T @ b.reshape(nao, -1)
+                bo = bo.reshape(self.no, nao, n).swapaxes(1, 2)
+                for u in range(0, self.no, nu):
+                    for p in range(0, nmo, width):
+                        q = bo[u:u+nu] @ c[:, p:p+width]
+                        arr.square(q, out=q)
+                        out[u:u+nu, p:p+width] += q.sum(axis=1)
+                        del q
+                del bo
+            return out[:, ia[:self.nc]].T, out[:, ib[self.no:]]
+
+        if use_gpu:
+            # 给 Davidson 和池外分配留余量。末块 reshape 可能复制一份 AO 方阵，
+            # 主存积分还需两个预取缓冲区和跨流分配的余量。
+            free = min(gpu_available_memory(), cp.cuda.runtime.memGetInfo()[0])
+            budget = free // 4
+            fixed = 2 * 1024**2 + 8 * (10 * nao * self.no + 4 * nao)
+            row_bytes = 8 * (2 * nao**2 + 6 * nao * self.no)
+            if not isinstance(buf, cp.ndarray):
+                budget = budget * 3 // 4
+                row_bytes += 16 * len(pairs)
+            rows = min(aux_limit or 256, len(buf), (budget - fixed) // row_bytes)
+            if rows >= 32:
+                rows = rows // 32 * 32
+            while rows > 0:
+                try:
+                    return project(rows)
+                except (MemoryError, RuntimeError) as err:
+                    if not _gpu_oom(err):
+                        raise
+                    rows //= 2
+            logger.warning("Insufficient GPU workspace for DF J diagonal, using CPU projection")
+        co, ov = project(0)
+        return xp.asarray(co), xp.asarray(ov)
+
     def _response_j_diagonals_from_df(
         self, mo_pair_batch_size=None, aux_batch_size=None, _single_device=False
     ):
-        data = self._df_cderi_data(aux_batch_size=aux_batch_size)
         df_backend = getattr(self, "delta_a_diag_df_backend", "auto")
         use_gpu = df_backend == "gpu" or (df_backend == "auto" and backend.is_gpu)
         arr = require_cupy() if use_gpu else np
 
         with_df = getattr(self.mf, "with_df", None)
+        # 新版分子 DF 使用原 AO 顺序的稀疏地址表，不能按旧版转置的下三角块读取。
+        if (backend.is_gpu and _gpu_ri_jk(self.mf) and not self.type_u
+                and self.no and self.mo_coeff.dtype == np.double):
+            if getattr(with_df, "_cderi", None) is None:
+                with_df.build()
+            if (getattr(with_df, "_cderi_idx", None) is not None
+                    and not hasattr(getattr(with_df, "intopt", None), "sort_orbitals")
+                    and len(with_df._cderi) == 1 and with_df._cderi[0].dtype == np.double):
+                return self._gpu_df_j_diagonals(mo_pair_batch_size, aux_batch_size, use_gpu)
+
+        data = self._df_cderi_data(aux_batch_size=aux_batch_size)
         cderi = getattr(with_df, "_cderi", None)
         if (
             use_gpu
@@ -998,6 +1096,28 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
 
         mo_coeff = _asarray(self.mo_coeff)
         nc, no, nv = self.nc, self.no, self.nv
+        if (getattr(self.mf, "with_df", None) is None and not _is_pbc_mf(self.mf)
+                and no and not self.type_u and mo_coeff.dtype == np.double):
+            # 虚轨道投影会放大 K 的筛选误差。单独构造积分缓存，避免改变 SCF 和响应的筛选阈值。
+            if backend.is_gpu:
+                from gpu4pyscf import scf as gpu_scf
+                mf = gpu_scf.ROHF(self.mf.mol)
+            else:
+                mf = scf.ROHF(self.mf.mol)
+                mf.max_memory = self.mf.max_memory
+            mf.direct_scf_tol = min(self.mf.direct_scf_tol, 1e-16)
+            c, ia, ib = mo_coeff[0], self.occidx_a, self.viridx_b
+
+            def project(i, j):
+                # 实数受限轨道满足 (pu|pu) = pᵀ K[u uᵀ] p。每个开壳层 u 只求一次全程 K，CO 和 OV 共用。
+                u = c[:, ia[nc+i:nc+j]].T
+                k = _get_k(mf, u[:, :, None] * u[:, None, :], hermi=1)
+                return xp.sum(c * (k @ c), axis=1)
+
+            work = 8 * c.shape[0]**2 * c.itemsize
+            diag = _response_batches(project, no, work, batch_size)
+            return diag[:, ia[:nc]].T, diag[:, ib[no:]]
+
         orbca = mo_coeff[0][:, self.occidx_a[:nc]]
         orboa_open = mo_coeff[0][:, self.occidx_a[nc:nc + no]]
         orbbo = mo_coeff[1][:, self.viridx_b[:no]]
@@ -1008,6 +1128,25 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         total = total_co + total_ov
         if batch_size is None:
             batch_size = self._response_j_batch_size(total)
+
+        if total and mo_coeff.dtype == np.double and _gpu_ri_jk(self.mf):
+            from gpu4pyscf.lib.cupy_helper import tag_array
+
+            def diagonal(left, right):
+                # GPU4PySCF 1.9.4 的 DF get_jk 在判断是否求 K 之前就分解密度。
+                # 每个轨道对的 D = l rᵀ 秩为 1，直接传入两列轨道即可跳过 SVD。
+                ncol = right.shape[1]
+                out = xp.empty(left.shape[1] * ncol, dtype=mo_coeff.dtype)
+                for p0, p1 in lib.prange(0, out.size, batch_size):
+                    idx = xp.arange(p0, p1)
+                    lcol = left.T[idx // ncol, :, None]
+                    rcol = right.T[idx % ncol, :, None]
+                    dm = tag_array(lcol @ rcol.swapaxes(1, 2), factor_l=lcol, factor_r=rcol)
+                    vj = self.mf.get_j(dm=dm, hermi=0)
+                    out[p0:p1] = xp.sum(lcol * (vj @ rcol), axis=(1, 2))
+                return out.reshape(left.shape[1], ncol)
+
+            return diagonal(orbca, orbbo), diagonal(orboa_open, orbvv)
 
         co_j = xp.zeros(total_co, dtype=mo_coeff.dtype)
         ov_j = xp.zeros(total_ov, dtype=mo_coeff.dtype)
@@ -1140,8 +1279,11 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
     def gen_response_sf_delta_A(self, hermi=0, max_memory=None):
         del max_memory
 
+        def response(dm):
+            return _get_jk(self.mf, dm, hermi=hermi, batch=True)
+
         def vind(dm1):
-            return _get_jk(self.mf, dm1, hermi=hermi, batch=True)
+            return _ao_response_batches(response, dm1) if dm1.ndim == 3 else response(dm1)
 
         return vind
 
@@ -1151,17 +1293,19 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         limit = self.delta_a_jk_batch_size
 
         def apply(get_v, blocks):
-            # 每个来源块都有 nvec 个密度。整批放得下时合并调用，省去重复遍历积分，
-            # 否则按块或按向量切分，确保每次交给 J/K 后端的密度数不超过 limit。
-            if limit is None or limit >= len(blocks) * nvec:
-                v = get_v(self.mf, xp.concatenate(blocks), hermi=0)
-                return xp.split(v, len(blocks))
-            if nvec <= limit:
-                return [get_v(self.mf, dm, hermi=0) for dm in blocks]
-            return [xp.concatenate([
-                get_v(self.mf, dm[i:i + limit], hermi=0)
-                for i in range(0, nvec, limit)
-            ]) for dm in blocks]
+            # 先决定密度数再打包，避免在显存不足时提前拼接全部来源块。
+            def evaluate(start, stop):
+                first, last = start // nvec, (stop - 1) // nvec
+                if first == last:
+                    dm = blocks[first][start % nvec:stop - first * nvec]
+                else:
+                    dm = xp.concatenate([blocks[k][max(0, start - k*nvec):stop - k*nvec]
+                                         for k in range(first, last + 1)])
+                return get_v(self.mf, dm, hermi=0)
+
+            work = 8 * blocks[0].shape[-1]**2 * blocks[0].itemsize
+            v = _response_batches(evaluate, len(blocks) * nvec, work, limit)
+            return xp.split(v, len(blocks))
 
         # 来源顺序固定为 CV、CO、OV、OO。表 3 的 J 只用 CO 和 OV，
         # SA=1 无交换耦合，SA=2 也无需 OO 的交换势。保留空位让各级 SA 共用解包顺序。
@@ -1173,18 +1317,11 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             kcv, kco, kov, koo = apply(_get_k, dm_blocks)
         return ((None, kcv), (jco, kco), (jov, kov), (None, koo))
 
-    def _apply_davidson_matvec_batch(self, vind, zs, batch_size=None):
-        if batch_size is None:
-            batch_size = getattr(self, "davidson_matvec_batch_size", None)
-        if batch_size is None or getattr(zs, "ndim", 1) == 1 or zs.shape[0] <= batch_size:
-            return vind(zs)
-
-        blocks = []
-        for start in range(0, zs.shape[0], batch_size):
-            stop = min(start + batch_size, zs.shape[0])
-            blocks.append(vind(zs[start:stop]))
-        arr = get_array_module(blocks[0])
-        return arr.concatenate(blocks, axis=0)
+    def _get_hf_fock_mo(self):
+        # ΔA 和联合导数使用同一参考态的全程交换，随本次求解的结果一起失效。
+        if self._hf_fock_mo is None:
+            self._hf_fock_mo = _get_hf_mo_fock(self.mf, self.mo_coeff, self.mo_occ)
+        return self._hf_fock_mo
 
     def gen_tda_operation_sf(self, foo=1.0, fglobal=1.0, hdiag_file=None):
         """构造 spin-flip-down TDA 的 Davidson 算子和预条件器对角元。
@@ -1220,7 +1357,6 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             )
 
         mo_coeff = _asarray(self.mo_coeff)
-        mo_occ = _asarray(self.mo_occ)
         orboa = mo_coeff[0][:, self.occidx_a]
         orbvb = mo_coeff[1][:, self.viridx_b]
         (fockA, fockB), _, _ = b88_excitation_fock(self, self._get_fock_mo())
@@ -1241,7 +1377,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         # Delta-A 只用于受限开壳层参考态；UHF/UKS 路径使用基础响应。
         use_delta_a = self.SA > 0 and _asnumpy(self.mf.mo_coeff).ndim != 3
         if use_delta_a:
-            fockA_hf, fockB_hf = _get_hf_mo_fock(self.mf, mo_coeff, mo_occ)
+            fockA_hf, fockB_hf = self._get_hf_fock_mo()
             fockS_hf = (fockB_hf - fockA_hf) * 0.5
             factor1 = xp.sqrt((2 * si + 1) / (2 * si)) - 1
             factor2 = xp.sqrt((2 * si + 1) / (2 * si - 1))
@@ -1284,9 +1420,29 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         df_delta = None
         if (use_delta_a and self.SA == 3 and self.delta_a_jk_batch_size is None
                 and self.omega == 0 and nc and mo_coeff.dtype == np.double
-                and isinstance(self.mf, roks.ROKS) and not _is_gpu_mf(self.mf)
                 and not _is_pbc_mf(self.mf)):
-            df_delta = _df_delta_a_response(self.mf, orbca, orboa_open)
+            if isinstance(self.mf, roks.ROKS) and not _is_gpu_mf(self.mf):
+                df_delta = _df_delta_a_response(self.mf, orbca, orboa_open)
+            elif nv and _gpu_ri_jk(self.mf):
+                def df_delta(right, densities):
+                    # 每块的试探向量共用 L，R 带批次轴。tag_array 在 D 的视图上附加因子，
+                    # RI-K 直接用 L、R 收缩。D = L Rᵀ 非对称，只有 CO、OV 还需要 J。
+                    left = (orbca, orbca, orboa_open, orboa_open)
+
+                    def jk(dm):
+                        return self.mf.get_jk(dm=dm, hermi=0)
+
+                    def k(dm):
+                        return self.mf.get_jk(dm=dm, hermi=0, with_j=False)
+
+                    return tuple(_ao_response_batches(jk if i in (1, 2) else k,
+                                                      tag_array(dm, factor_l=lhs, factor_r=rhs))
+                                 for i, (dm, lhs, rhs) in enumerate(zip(densities, left, right)))
+
+        ri_k = (_gpu_ri_jk(self.mf) and mo_coeff.dtype == np.double and self.omega == 0
+                and (df_delta is not None or not use_delta_a))
+        if ri_k:
+            from gpu4pyscf.lib.cupy_helper import tag_array
 
         def project_response_blocks(v1ao):
             return (
@@ -1302,7 +1458,8 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
 
             # 试探向量从 MO 激发空间变换到 AO transition density。
             use_df_delta = df_delta is not None and zs0.dtype == np.double
-            if not use_df_delta:
+            use_factors = ri_k and zs0.dtype == np.double
+            if not (use_df_delta or use_factors):
                 # 基础响应只需要密度之和，生成器可逐块释放。ΔA 还要按来源分别求 J/K，
                 # 因此仅在启用修正时保留各块，避免第二次从 MO 变换到 AO。
                 pairs = ((cv, orbca, orbvv), (co, orbca, orbbo),
@@ -1314,13 +1471,17 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             else:
                 right = (orbvv @ cv.swapaxes(1, 2), orbbo @ co.swapaxes(1, 2),
                          orbvv @ ov.swapaxes(1, 2), orbbo @ oo.swapaxes(1, 2))
-                densities = (orbca @ right[0].swapaxes(1, 2), orbca @ right[1].swapaxes(1, 2),
-                             orboa_open @ right[2].swapaxes(1, 2), orboa_open @ right[3].swapaxes(1, 2))
-            # 原位累加会覆盖后面求 K 所需的 CV 密度。即使 SA=2 的 ΔA 不用 OO，
-            # 基础响应仍要包含 OO，所以这里对四块做非原位求和。
-            dmov = reduce(add, densities)
+                if use_df_delta:
+                    densities = (orbca @ right[0].swapaxes(1, 2), orbca @ right[1].swapaxes(1, 2),
+                                 orboa_open @ right[2].swapaxes(1, 2), orboa_open @ right[3].swapaxes(1, 2))
+            if use_factors:
+                # CV 与 CO 共用 C，OV 与 OO 共用 O。无 ΔA 时只构造一次总 AO 密度。
+                rhs = xp.concatenate((right[0] + right[1], right[2] + right[3]), axis=2)
+                dmov = tag_array(orboa @ rhs.swapaxes(1, 2), factor_l=orboa, factor_r=rhs)
+            else:
+                dmov = reduce(add, densities)
             # 应用 Hartree-Fock/XC 响应势，并投影回四个 MO 激发块。
-            v1ao = vresp(dmov)
+            v1ao = _ao_response_batches(vresp, dmov)
             vs_cv, vs_co, vs_ov, vs_oo = project_response_blocks(v1ao)
             # ΔA 打包前释放已投影的整批 AO 密度与势，降低同时驻留的内存。
             del dmov, v1ao
@@ -1464,7 +1625,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
 
             return self._join_block_vectors(vs_cv, vs_co, vs_ov, vs_oo)
 
-        return vind, hdiag
+        return self._batched_vind(vind), hdiag
 
     def init_guess(self, nstates, hdiag=None):
         if hdiag is None:
@@ -1475,12 +1636,6 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         vind, hdiag = self.gen_tda_operation_sf(
             foo=foo, fglobal=fglobal, hdiag_file=hdiag_file
         )
-        matvec_batch_size = self.davidson_matvec_batch_size
-        if matvec_batch_size is not None:
-            base_vind = vind
-            vind = lambda zs: self._apply_davidson_matvec_batch(
-                base_vind, zs, matvec_batch_size
-            )
         nroots = min(nstates, int(hdiag.size))
         x0 = _prepare_davidson_init_space(self.init_guess(nroots, hdiag=hdiag), init_space)
         converged, e, x1 = _run_davidson(

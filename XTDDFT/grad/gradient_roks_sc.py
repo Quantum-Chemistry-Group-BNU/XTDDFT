@@ -18,69 +18,13 @@ from . import _validate_gradient_solution
 from ._zvector import roks_gradient_z
 from ._backend import (
     array_module, gpu_hcore_energy, is_gpu_mf, nuclear_gradient,
-    cpu_df_get_jk, cpu_df_td_aux, validate_gradient_backend, df_jk_energies_per_atom,
+    cpu_df_get_jk, cpu_df_td_aux, sc_jk_derivatives, sc_q_dm, sf_transition_pair, jk_energies_per_atom,
     cpu_td_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
-    reference_xc_derivatives,
+    gpu_sf_block_loop, reference_xc_derivatives, retry_xc,
 )
 
 
-def jk_energies_per_atom(
-        mf, dm_list, j_factor=None, k_factor=None,
-        omega=None, lr_factor=None, sr_factor=None,
-        hermi=0, sum_results=False, verbose=None
-    ):
-    """
-    Computes a set of first-order derivatives of J/K contributions for each
-    element (density matrix or a pair of density matrices) in dm_pairs.
-
-    This function supports evaluating multiple sets of energy derivatives in a
-    single call. Additionally, for each set, the two density matrices for the
-    four-index Coulomb integrals can be different.
-
-    Args:
-        dm_list :
-            A list of density-matrix-pairs [[dm, dm], [dm, dm], ...].
-            Each element corresponds to one set of energy derivative.
-        j_factor :
-            A list of factors for Coulomb (J) term
-        k_factor :
-            A list of factors for Coulomb (K) term
-        hermi :
-            No effects
-        sum_results : bool
-            If True, aggregate all sets of derivatives into a single result.
-
-    Returns:
-        An array of shape ``(*, Natm, 3)`` if ``sum_results`` is ``False``; otherwise,
-        an array of shape ``(Natm, 3)``.
-    """
-    if getattr(mf, "with_df", None) is not None:
-        validate_gradient_backend(mf)
-        if lr_factor is not None or sr_factor is not None:
-            raise NotImplementedError(
-                "DF derivatives use separate full-range and long-range calls"
-            )
-        return df_jk_energies_per_atom(
-            mf, dm_list, j_factor, k_factor, omega=omega, hermi=hermi,
-            sum_results=sum_results, verbose=verbose,
-        )
-    from gpu4pyscf.grad.tdrhf import _jk_energies_per_atom
-    xp = array_module(mf)
-    vhfopt = mf._opt_gpu.get(omega)
-    if vhfopt is None:
-        from gpu4pyscf.scf.jk import _VHFOpt
-        # For LDA and GGA, only mf._opt_jengine is initialized
-        mol = mf.mol
-        with mol.with_range_coulomb(omega):
-            vhfopt = mf._opt_gpu[omega] = _VHFOpt(mol, mf.direct_scf_tol).build()
-    if isinstance(dm_list, xp.ndarray) and dm_list.ndim == 2:
-        dm_list = dm_list[None]
-    ejk = _jk_energies_per_atom(vhfopt, dm_list, j_factor, k_factor,
-                                omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
-                                sum_results=sum_results, verbose=verbose)
-    return ejk
-
-
+@retry_xc
 def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                         with_kxc=True, max_memory=2000, *, xc_cache=None, with_value=True, combine_fock=False):
     """在固定格点上收缩参考态的纵向半局域 XC 势和核。
@@ -204,12 +148,13 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                                   "which will turn off NLC contribution in the whole TDDFT calculation.")
 
     if gpu:
-        block_loop = ni.block_loop(eval_mol, grids, nao, ao_deriv)
+        block_loop = gpu_sf_block_loop(ni, eval_mol, grids, nao, ao_deriv, int(xctype == "GGA"))
     else:
         block_loop = ni.block_loop(mol, grids, nao, ao_deriv, max_memory)
 
     combine_fock = combine_fock and not gpu and xctype == 'GGA' and dmoo is not None and with_kxc
     gradient_cache = getattr(td_grad.base, "_meci_xc_blocks", None)
+    start = 0
     for block, (ao, mask, weight, coords) in enumerate(block_loop):
         if xctype == 'LDA':
             ao0 = ao[0]
@@ -240,7 +185,8 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
         if xc_cache is None:
             vxc, fxc, kxc = reference_xc()
         else:
-            vxc, fxc, kxc = xc_cache.get(("longitudinal", deriv, block), reference_xc)
+            vxc, fxc, kxc = xc_cache.get(("longitudinal", deriv, start, weight.size), reference_xc)
+            start += weight.size
 
         rho1 = xp.asarray((
             ni.eval_rho(eval_mol, ao0, dmvo_a, mask, xctype, hermi=1, with_lapl=False),
@@ -395,14 +341,7 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
     dmvv += xp.einsum('ai,bi->ab', vb_cc, vb_cc) * c2
     dmcorrao = orbo_b @ dmcc @ orbo_b.T + orbv_a @ dmvv @ orbv_a.T  # dm correct ao
     scorrao = orbo_a[:, nc:ni] @ (xp.eye(no)/2) @ orbo_a[:, nc:ni].T  # s correct ao
-    # ROKS fock 
-    dm = xp.asarray(mf.make_rdm1())
-    vhf = xp.asarray(mf.get_veff(mol, dm))
-    h1e = xp.asarray(mf.get_hcore())
-    focka = h1e + vhf[0]
-    fockb = h1e + vhf[1]
-    fockamo = mo_coeff[0].T @ focka @ mo_coeff[0]
-    fockbmo = mo_coeff[1].T @ fockb @ mo_coeff[1]
+    fockamo, fockbmo = td.base._get_fock_mo()
     time1 = log.timer("prepare stage", *time1)
 
     # 2. functional derivative, include derivative respect to mo_coeff and coordinate
@@ -425,10 +364,13 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
 
     # 3.1 construct Q matrix
     with_k = ni_.libxc.is_hybrid_xc(mf.xc)
+    if gpu:
+        transition = (sf_transition_pair(mf, dmxa, orbv_a, va, orbo_a),
+                      sf_transition_pair(mf, dmxb, orbv_b, vb, orbo_b))
     if with_k:
         dm = xp.stack((dmza, dmzb, dmxa, dmxb))
-        # TODO(WHB): dmza and dmzb is hermitian but dmxa and dmxb is not.
-        #  how it influence time usage.
+        if gpu and not omega:
+            dm = sc_q_dm(dm, transition, (dooa, doob), (dvva, dvvb))
         vj, vk = mf.get_jk(mol, dm, hermi=0)  # g_{\mu\nu}^{\sigma}[T]
         vk *= hyb
         if omega != 0:
@@ -575,58 +517,16 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
         )[0]
 
     if gpu:
-        from gpu4pyscf.grad import tduks as gpu_tduks_grad
         from gpu4pyscf.grad import rhf as gpu_rhf_grad
 
         mf_grad = gpu_rhf_grad.Gradients(mf)
-
-        if getattr(mf, "with_df", None) is not None:
-            from gpu4pyscf.df.grad import tduks as df_tduks_grad
-            get_veff = df_tduks_grad.Gradients.get_veff
-        else:
-            get_veff = gpu_tduks_grad.Gradients.get_veff
-        k_factor = hyb if with_k else 0.0
-        dvhf = get_veff(
-            td, mol,
-            xp.stack(((dmz1dvva + dmz1dvva.T) * .5 + oo0a,
-                      (dmz1doob + dmz1doob.T) * .5 + oo0b)),
-            1.0, k_factor, hermi=1,
+        de = gpu_hcore_energy(mf_grad, as_dm1, (im0 + im0.T) * 0.5)
+        de += sc_jk_derivatives(
+            td, (oo0a, oo0b),
+            (dmz1dvva, dmz1doob),
+            transition,
+            hyb, alpha, omega, (scorrao, dmcorrao) if uda else None
         )
-        dvhf -= get_veff(
-            td, mol,
-            xp.stack(((dmz1dvva + dmz1dvva.T) * .5,
-                      (dmz1doob + dmz1doob.T) * .5)),
-            1.0, k_factor, hermi=1,
-        )
-        dvhf += 2 * get_veff(
-            td, mol,
-            xp.stack(((dmxa + dmxa.T) * .5, (dmxb + dmxb.T) * .5)),
-            1.0, k_factor, hermi=1,
-        )
-        dvhf -= 2 * get_veff(
-            td, mol,
-            xp.stack(((dmxa - dmxa.T) * .5, (dmxb - dmxb.T) * .5)),
-            0.0, k_factor, hermi=2,
-        )
-        if with_k and omega != 0:
-            j_factor = 0.0
-            k_factor = alpha - hyb  # =beta
-
-            dvhf += get_veff(td, mol,
-                    xp.stack(((dmz1dvva + dmz1dvva.T) * 0.5 + oo0a,
-                               (dmz1doob + dmz1doob.T) * 0.5 + oo0b)),
-                    j_factor=0.0, k_factor = k_factor, omega=omega, hermi=1)
-            dvhf -= get_veff(td, mol,
-                    xp.stack(((dmz1dvva + dmz1dvva.T) * 0.5, (dmz1doob + dmz1doob.T) * 0.5)),
-                    j_factor=0.0, k_factor = k_factor, omega=omega, hermi=1)
-            dvhf += 2 * get_veff(td, mol,
-                    xp.stack(((dmxa + dmxa.T) * 0.5, (dmxb + dmxb.T) * 0.5)),
-                    j_factor=0.0, k_factor = k_factor, omega=omega, hermi=1)
-            dvhf -= 2 * get_veff(td, mol,
-                    xp.stack(((dmxa - dmxa.T) * 0.5, (dmxb - dmxb.T) * 0.5)),
-                    j_factor=0.0, k_factor = k_factor, omega=omega, hermi=2)
-        de = gpu_hcore_energy(mf_grad, as_dm1, (im0 + im0.T) * 0.5) + 2 * dvhf
-
         dveff1_0 = gpu_rhf_grad.contract_h1e_dm(mol, vxc1[0, 1:], oo0a + dmz1dvva, hermi=0)
         dveff1_0 += gpu_rhf_grad.contract_h1e_dm(mol, vxc1[1, 1:], oo0b + dmz1doob, hermi=0)
         veff1_1 = f1oo[:, 1:] + fxcz1[:, 1:] + k1ao[:, 1:]
@@ -635,23 +535,6 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
         dveff1_2 = gpu_rhf_grad.contract_h1e_dm(mol, f1vo[0, 1:] * 2, dmxa, hermi=0)
         dveff1_2 += gpu_rhf_grad.contract_h1e_dm(mol, f1vo[1, 1:] * 2, dmxb, hermi=0)
 
-        # correct term
-        if uda:
-            # Pair backend contracts -k/4 Tr[A K(B)]; k=-4 gives
-            # the full derivative of Tr[scorrao K(dmcorrao)]. The DF
-            # spin-resolved get_veff cannot accept these 2-D densities.
-            # ΔA 修正密度可能小于 GPU4PySCF 的 DF 分解阈值，导致零列因子。
-            # K 对第二个密度线性，先归一化再把尺度乘回系数。严格为零时无需计算。
-            scale = 1.
-            if getattr(mf, "with_df", None) is not None:
-                scale = float(xp.max(abs(dmcorrao)))
-                if scale:
-                    dmcorrao = dmcorrao / scale
-            if scale:
-                de += jk_energies_per_atom(
-                    mf, [[scorrao, dmcorrao]], j_factor=[0.0], k_factor=[-4.0 * scale],
-                    hermi=1, sum_results=True,
-                )
         de += dveff1_0 + dveff1_1 + dveff1_2
         de = xp.asarray(de)
         if atmlst is not None:

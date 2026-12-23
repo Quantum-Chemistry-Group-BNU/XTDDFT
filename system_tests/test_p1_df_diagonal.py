@@ -62,8 +62,11 @@ def test_df_hdiag_file_and_fallback(tmp_path):
     mf.run(conv_tol=1e-11)
     assert mf.converged
     td = xsf.XSF_TDA_down(mf, method=0, SA=3)
-    assert td.delta_a_diag_method == "response"
+    assert td.delta_a_diag_method == "auto"
+    _, automatic = td.gen_tda_operation_sf()
+    td.delta_a_diag_method = "response"
     _, ref = td.gen_tda_operation_sf()
+    np.testing.assert_allclose(automatic, ref, atol=1e-10, rtol=0)
     td.delta_a_diag_method = "df"
     target = tmp_path / "hdiag.npy"
     _, diag = td.gen_tda_operation_sf(hdiag_file=target)
@@ -81,3 +84,22 @@ def test_df_hdiag_file_and_fallback(tmp_path):
                 td._response_j_diagonals()
         td.delta_a_diag_method = "auto"
         np.testing.assert_allclose(td.gen_tda_operation_sf()[1], ref, atol=1e-10, rtol=0)
+
+
+def test_direct_open_shell_projection():
+    mol = gto.M(atom="O 0 0 0; O 0 0 1.2075", basis="sto-3g", spin=2, verbose=0)
+    mf = dft.ROKS(mol, xc="b3lyp")
+    mf.grids.level = 0
+    mf.run(conv_tol=1e-11)
+    assert mf.converged
+    td = xsf.XSF_TDA_down(mf, method=0, SA=3)
+    c = mf.mo_coeff
+    opened = c[:, td.nc:td.nc+td.no]
+    ref = np.einsum("pqrs,pi,qu,ri,su->iu", mol.intor("int2e"), c, opened, c, opened,
+                    optimize=True)
+    tol = mf.direct_scf_tol
+    for batch in (None, 1):
+        co, ov = td._response_j_diagonals(batch_size=batch)
+        np.testing.assert_allclose(co, ref[:td.nc], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(ov, ref[td.nc+td.no:].T, atol=1e-12, rtol=0)
+    assert mf.direct_scf_tol == tol

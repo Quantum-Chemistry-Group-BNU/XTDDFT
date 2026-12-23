@@ -354,9 +354,10 @@ def test_mcol_grad_shift_propagation_helpers(monkeypatch):
     keys = []
     original = uks_sfd.reference_xc_derivatives
 
-    def record(cache, key, rho, evaluate):
+    def record(cache, key, rho, evaluate, *, coords):
+        assert coords.shape[0] == rho.shape[-1]
         keys.append(key)
-        return original(cache, key, rho, evaluate)
+        return original(cache, key, rho, evaluate, coords=coords)
 
     monkeypatch.setattr(uks_sfd, "reference_xc_derivatives", record)
     from XTDDFT.XTDDFT.grad.gradient_uks_sfu import SFU_gradient as UKS_SFU
@@ -380,4 +381,4 @@ def test_mcol_grad_shift_propagation_helpers(monkeypatch):
         grad, uk_mf.xc, np.eye(uk_mf.mol.nao),
         with_vxc=False, with_kxc=False,
     )
-    assert keys and all(len(key) == 6 and key[-1] == 1e-9 for key in keys)
+    assert keys and all(key[0] == "spin_flip" and key[-1] == 1e-9 for key in keys)

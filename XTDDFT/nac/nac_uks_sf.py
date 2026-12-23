@@ -8,7 +8,7 @@ COL、纯 HF 与 DF 参考态均直接使用本模块的原生解析实现。
 
 import numpy as np
 
-from ..base import _get_mo_fock, mf_info
+from ..base import mf_info
 from ..sf_tda_up import SF_TDA_up
 from ..xsf_tda_down import XSF_TDA_down
 from ...utils.backend import _asnumpy, xp
@@ -16,7 +16,7 @@ from ...utils.nac_tools import (
     _AnalyticNAC, _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
     _contract_xc_derivative, _nac_integrals, _nac_scf,
     _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
-    _uks_multipliers, _sym, _transition_potential,
+    _uks_multipliers, _sf_exchange_dms, _sf_exchange_terms, _sym, _transition_potential,
 )
 from .nac import _check_solution, _state_pairs
 
@@ -93,7 +93,7 @@ class AnalyticNAC(_AnalyticNAC):
             # α、β 轨道独立变分，两个自旋都保留 VO 响应块。
             blocks = (xp.ix_(viridx[0], occidx[0]), xp.ix_(viridx[1], occidx[1]))
             # 式 (11)–(13) 中 F^σ = (C^σ)^T F_AO^σ C^σ。
-            fock = xp.asarray(_get_mo_fock(mf, spin_coeff, occ))
+            fock = xp.asarray(td._get_fock_mo())
 
             mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
 
@@ -110,7 +110,6 @@ class AnalyticNAC(_AnalyticNAC):
             reference_exchange, transition_exchange = _nac_exchange_params(
                 omega, alpha, hyb, davidson=td.davidson, dense_omega_tol=1e-10,
             )
-            same_exchange = reference_exchange == transition_exchange
 
         results = {}
         for pair_i, pair_j in pairs:
@@ -147,6 +146,10 @@ class AnalyticNAC(_AnalyticNAC):
             fl, fr, kxc = _contract_mixed_sf_xc(
                 td, spin_coeff, occ, left_ao, right_ao, xctype, xc_cache, parallel=True, joint=joint,
             )
+            k_reference = reference_spin_density
+            if hybrid and not omega:
+                k_reference, left_ao, right_ao = _sf_exchange_dms(
+                    td, spin_coeff, reference_spin_density, left, right, left_ao, right_ao)
             # 式 (36) 的 V_X = C^T (𝒜_X - K_hyb[D_X]) C，按空穴/粒子自旋投影。
             vl, vr = (
                 spin_coeff[hole_spin].T @ _transition_potential(
@@ -167,7 +170,7 @@ class AnalyticNAC(_AnalyticNAC):
             q += matrix_q / gap
 
             # 式 (26) 联立 α、β 的 VO 响应方程，回代得到 W^σ。
-            z_ao, w = _uks_multipliers(q, spin_coeff, occ, fock, response, blocks, joint=joint)
+            z_ao, w = _uks_multipliers(q, spin_coeff, occ, fock, response, blocks, mf=mf, joint=joint)
             # 式 (27) 的弛豫密度还包含 Fock 权重 T_AO^σ / Δ_IJ。
             relaxed = z_ao + t_ao / gap
             # 式 (49) 求参考 XC 势矩阵元对核坐标的显式偏导，固定 D^σ、P_rel^σ 与格点。
@@ -178,20 +181,11 @@ class AnalyticNAC(_AnalyticNAC):
             metric = (spin_coeff @ (gamma_t - 2 * w) @ spin_coeff_t).sum(axis=0)
             relaxed_charge = relaxed.sum(axis=0)
             j_left, j_right = reference_charge[None], relaxed_charge[None]
-            k_left, k_right = reference_spin_density, relaxed
-            # 式 (46) 的 J 项使用总电荷。翻转自旋的跃迁电荷迹为零。
+            # 式 (46)–(47) 的 J 项只用参考电荷与弛豫电荷，跃迁只贡献交换项。
             eri_terms = [(j_left, j_right, None, 1.0)]
             if hybrid:
-                # 式 (47) 扣除参考交换及跃迁交换，两组对使用各自的积分度量。
-                transition_left, transition_right = left_ao[None] / gap, right_ao[None]
-                if same_exchange:
-                    k_left = xp.concatenate((k_left, transition_left))
-                    k_right = xp.concatenate((k_right, transition_right))
-                eri_terms.append((k_left, k_right, reference_exchange, -1.0))
-                if not same_exchange:
-                    eri_terms.append(
-                        (transition_left, transition_right, transition_exchange, -1.0),
-                    )
+                eri_terms.extend(_sf_exchange_terms(
+                    k_reference, relaxed, left_ao, right_ao, gap, reference_exchange, transition_exchange))
 
             # 式 (55) 加入 d_h、d_S 及参考 XC 势和参考密度的格点收缩。
             de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)

@@ -342,6 +342,11 @@ def _ensure_gamma_df(mf, prepare_cache=True):
 def _is_gpu4pyscf_df(with_df):
     return with_df is not None and with_df.__class__.__module__.startswith("gpu4pyscf")
 
+def _gpu_ri_jk(mf):
+    return (_is_gpu4pyscf_df(getattr(mf, "with_df", None))
+            and not getattr(mf, "only_dfj", False) and not _is_pbc_mf(mf))
+
+
 def _get_df_cache_config(mf):
     return getattr(mf, "_xtddft_df_cderi_cache_config", None)
 
@@ -805,15 +810,22 @@ def _make_spinflip_problem(ctx, fock_mo, isf):
         )
     raise ValueError(f"Unsupported isf={isf!r}; expected -1 or 1.")
 
-def _make_spinflip_vind(problem, vresp):
+def _make_spinflip_vind(problem, vresp, mf):
+    use_factors = _gpu_ri_jk(mf) and problem.orbo.dtype == problem.orbv.dtype == np.double
+
+
     def vind(zs0):
         zs = xp.asarray(zs0).reshape(-1, *problem.ndim)
-        # 转成AO下的transition density matrix， 这里是对系数做变换
-        dmov = contract(
-            'xov,qv,po->xpq',
-            zs, problem.orbv.conj(), problem.orbo,
-        )
-        v1ao = xp.asarray(vresp(dmov))
+        if use_factors and zs.dtype == np.double:
+            from gpu4pyscf.lib.cupy_helper import tag_array
+
+            # SF-up 的 D = Cβ_occ X Cα_virᵀ。整批共用左因子，RI-K 无需重新分解 D。
+            right = problem.orbv @ zs.swapaxes(1, 2)
+            dmov = tag_array(problem.orbo @ right.swapaxes(1, 2),
+                             factor_l=problem.orbo, factor_r=right)
+        else:
+            dmov = contract('xov,qv,po->xpq', zs, problem.orbv.conj(), problem.orbo)
+        v1ao = xp.asarray(_ao_response_batches(vresp, dmov))
         vs = contract(
             'xpq,po,qv->xov',
             v1ao, problem.orbo.conj(), problem.orbv,
@@ -901,6 +913,87 @@ def _krylov(vind, hdiag, x0, nroots, *, verbose=lib.logger.DEBUG):
         verbose=verbose,
         **restart,
     )
+
+
+def _gpu_oom(err):
+    if not backend.is_gpu:
+        return False
+    cuda = require_cupy().cuda
+    # GPU4PySCF 的大数组可绕过 CuPy 池，直接返回 cudaErrorMemoryAllocation (2)。
+    return (isinstance(err, cuda.memory.OutOfMemoryError)
+            or isinstance(err, cuda.runtime.CUDARuntimeError) and err.status == 2)
+
+
+def _response_batches(apply, count, bytes_per_vector, limit=None, axis=0):
+    """Assemble independent response slices in order, or sum their derivatives for axis=None."""
+    if count <= 1:
+        return apply(0, count)
+    size = min(count, limit or count)
+    if backend.is_gpu:
+        from .grad._backend import gpu_available_memory
+
+        cp = require_cupy()
+        # 整批能放下时直接返回。估算只用可用显存的 1/4，给积分工作区和子空间留余量。
+        free = min(gpu_available_memory(), cp.cuda.runtime.memGetInfo()[0])
+        size = min(size, max(1, free // (4 * bytes_per_vector)))
+
+    start = 0
+    out = None
+    while True:
+        stop = min(start + size, count)
+        try:
+            result = apply(start, stop)
+        except (MemoryError, RuntimeError) as err:
+            # 只重试尚未完成的切片。单向量失败交还外层收缩或调用方。
+            if stop - start <= 1 or not _gpu_oom(err):
+                raise
+            size = (stop - start) // 2
+            continue
+        if start == 0 and stop == count:
+            return result
+
+        if axis is None:
+            # 每批已按密度对权重求和，只累加成功批次的原子导数。
+            out = result if out is None else out + result
+            if stop == count:
+                return out
+            start = stop
+            continue
+
+        # 分批时直接写入最终位置，避免拼接时同时保留两份完整 AO 势。
+        pair = isinstance(result, tuple)
+        parts = result if pair else (result,)
+        if out is None:
+            out = []
+            for part in parts:
+                if part is None:
+                    out.append(None)
+                else:
+                    shape = list(part.shape)
+                    shape[axis] = count
+                    out.append(get_array_module(part).empty(shape, dtype=part.dtype))
+        for target, part in zip(out, parts):
+            if part is not None:
+                target.swapaxes(0, axis)[start:stop] = part.swapaxes(0, axis)
+        del result, parts, part
+        if stop == count:
+            return tuple(out) if pair else out[0]
+        start = stop
+
+
+def _ao_response_batches(vresp, dm):
+    """Batch a spin-flip response without losing the right factor of each trial."""
+    def apply(i, j):
+        if j - i == len(dm):
+            return vresp(dm)
+        part = dm[i:j]
+        if hasattr(dm, "factor_r"):
+            from gpu4pyscf.lib.cupy_helper import tag_array
+            # 共享占据轨道保持不变，右因子必须和非对称跃迁密度同步切片。
+            part = tag_array(part, factor_l=dm.factor_l, factor_r=dm.factor_r[i:j])
+        return vresp(part)
+
+    return _response_batches(apply, len(dm), 8 * dm.shape[-1]**2 * dm.itemsize)
 
 
 def _gpu_davidson(vind, hdiag, x0, nroots, positive_eig_threshold=None,
@@ -1024,6 +1117,21 @@ class XTDDFT_base:
 
     davidson_verbose = True
 
+    def _batched_vind(self, vind):
+        limit = getattr(self, "davidson_matvec_batch_size", None)
+        if limit is None and not backend.is_gpu:
+            return vind
+
+        def apply(zs):
+            zs = xp.asarray(zs)
+            if zs.ndim == 1:
+                return vind(zs)
+            # 在生成 AO 密度前切分。按每向量 16 个 AO 方阵估算双自旋或四块 ΔA 的密度、势和临时量。
+            work = 16 * self.mo_coeff.shape[-2]**2 * zs.itemsize
+            return _response_batches(lambda i, j: vind(zs[i:j]), len(zs), work, limit)
+
+        return apply
+
     def __init__(self, mf, method, davidson=True, df_cache=None, *, davidson_verbose=True):
         mf = backend.cast(mf)
         self.mf = _ordered_reference(mf, _validated_occupations(mf))
@@ -1034,7 +1142,6 @@ class XTDDFT_base:
         orbitals = _spin_orbitals(self.mf, _asarray(self.mf.mo_occ))
         self.ctx = _build_sf_context(self.mf, *orbitals)
         self.__dict__.update(vars(self.ctx))
-        self._fock_mo = None
         self._reset_results()
         # 在这里先给出泛函参数
         if _is_ks_mf(self.mf):
@@ -1060,6 +1167,7 @@ class XTDDFT_base:
             self.xctype = None
 
     def _reset_results(self):
+        self._fock_mo = self._hf_fock_mo = None
         self.A = self.e = self.v = self._raw_v = None
         self.nstates = self.converged = self.result_file = None
         self.dS2 = self.symmetry_report = None

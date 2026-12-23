@@ -36,7 +36,7 @@ from .base import (
     _make_reference_dm,
     _response_max_memory,
 )
-from ..utils.backend import _asnumpy, backend, contract, get_array_module, require_cupy, set_backend, xp
+from ..utils.backend import _asnumpy, backend, contract, require_cupy, set_backend, xp
 from ..utils.unit import ha2eV
 
 try:
@@ -333,30 +333,15 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
                 self.mf, hermi=0, ctx=self.ctx, with_xc=self.method == 0
             )
         problem = _make_spinflip_problem(self.ctx, self._get_fock_mo(), self.isf)
-        return _make_spinflip_vind(problem, vresp), problem.hdiag
-    
-    def _apply_davidson_matvec_batch(self, vind, zs, batch_size=None):
-        if batch_size is None:
-            batch_size = getattr(self, "davidson_matvec_batch_size", None)
-        if batch_size is None or getattr(zs, "ndim", 1) == 1 or zs.shape[0] <= batch_size:
-            return vind(zs)
-
-        blocks = []
-        for start in range(0, zs.shape[0], batch_size):
-            blocks.append(vind(zs[start:start + batch_size]))
-        return get_array_module(blocks[0]).concatenate(blocks, axis=0)
+        vind = _make_spinflip_vind(problem, vresp, self.mf)
+        # 先按试探向量分批，构造密度后再按剩余显存切分 AO 响应。
+        return self._batched_vind(vind), problem.hdiag
 
     def init_guess(self, nstates):
         return _build_initial_guess_from_gaps(_spinflip_gaps(self.ctx, self.isf), nstates)
     
     def davidson_process(self, nstates, init_space=None):
         vind, hdiag = self.gen_tda_operation_sf()
-        matvec_batch_size = self.davidson_matvec_batch_size
-        if matvec_batch_size is not None:
-            base_vind = vind
-            vind = lambda zs: self._apply_davidson_matvec_batch(
-                base_vind, zs, matvec_batch_size
-            )
         nroots = min(nstates, int(hdiag.size))
         x0 = _prepare_davidson_init_space(self.init_guess(nroots), init_space)
 

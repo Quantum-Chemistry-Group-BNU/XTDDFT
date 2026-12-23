@@ -2,14 +2,14 @@
 
 import numpy as np
 
-from ..base import _get_mo_fock, mf_info
+from ..base import mf_info
 from ..xtda import XTDA
 from ...utils.backend import _asnumpy, xp
 from ...utils.nac_tools import (
     _AnalyticNAC, _NACXCCache, _contract_eri_terms, _contract_mixed_xc_kernel, _contract_one_electron,
     _contract_xc_derivative, _nac_integrals, _nac_scf,
     _nac_exchange_params, _nac_reference_response, _nac_xc_kernel, _roks_multipliers,
-    _sym, _transition_potential,
+    _sc_exchange_dm, _sc_exchange_terms, _sym, _transition_potential,
 )
 from .nac import _check_solution, _state_pairs
 
@@ -75,7 +75,7 @@ class AnalyticNAC(_AnalyticNAC):
             _, occ, spin_coeff = mf_info(mf)
             coeff = spin_coeff[0]
             nc, no = td.nc, td.no
-            fock = xp.asarray(_get_mo_fock(mf, spin_coeff, occ))
+            fock = xp.asarray(td._get_fock_mo())
 
             mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
 
@@ -89,7 +89,6 @@ class AnalyticNAC(_AnalyticNAC):
             reference_exchange, transition_exchange = _nac_exchange_params(
                 omega, alpha, hyb, davidson=td.davidson,
             )
-            same_exchange = reference_exchange == transition_exchange
             # 与解析梯度共用 XTDA 的开关，使矩阵求解和导数使用同一设置。
             has_excited_pair = any(i > 0 and j > 0 and i != j for i, j in pairs)
             delta_a = has_excited_pair and td._should_use_delta_a(
@@ -136,6 +135,9 @@ class AnalyticNAC(_AnalyticNAC):
                 # 对 S = L、R，给 f_xc[D_S] 的 AO 矩阵值加总电荷 J，减同自旋 K_hyb。
                 # V_S^sigma = C^T (f_xc[D_S]^sigma + J[D_S^alpha + D_S^beta]
                 #                         - K_hyb[D_S^sigma]) C，供 Q 的左右轨道偏导使用。
+                if hybrid and not omega:
+                    left_ao = _sc_exchange_dm(td, spin_coeff, left, left_ao)
+                    right_ao = _sc_exchange_dm(td, spin_coeff, right, right_ao)
                 vl, vr = (
                     coeff.T @ _transition_potential(
                         mf, fx[:, 0], dm, transition_exchange if hybrid else None, with_j=True,
@@ -162,7 +164,7 @@ class AnalyticNAC(_AnalyticNAC):
                     q[opened] += (coeff.T @ mf.get_k(mol, delta_dm) @ coeff)[opened]
 
             # 重叠和矩阵项已合进同一个 Q，每个态对只求解一次轨道响应。
-            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, joint=joint)
+            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, mf=mf, joint=joint)
             # 两个不同的激发态之间，弛豫密度还包含 Fock 权重 T_ao / gap。
             relaxed = z_ao if i == 0 else z_ao + t_ao / gap
             # \mathrm{fz}[\tau,0,\mu,\nu]=\sum_{g,y}u_Z^{\tau y}(g)B_{\mu\nu}^y(g).
@@ -179,7 +181,6 @@ class AnalyticNAC(_AnalyticNAC):
             metric = coeff @ (gamma.T - 2 * w) @ coeff.T
             relaxed_charge = relaxed.sum(axis=0)
             j_left, j_right = reference_charge[None], relaxed_charge[None]
-            k_left, k_right = reference_spin_density, relaxed
             if i:
                 j_left = xp.stack((reference_charge, left_ao.sum(axis=0) / gap))
                 j_right = xp.stack((relaxed_charge, right_ao.sum(axis=0)))
@@ -188,17 +189,12 @@ class AnalyticNAC(_AnalyticNAC):
             # d_J = J^xi(P_ch, P_rel_ch) + J^xi(D_L_ch / gap, D_R_ch)，后项只在 i > 0 时加入。
             eri_terms = [(j_left, j_right, None, 1.0)]
             if hybrid:
-                # SC 的跃迁交换对两个同自旋块分别收缩，基态态对只含参考态项。
                 if i:
-                    transition_left, transition_right = left_ao / gap, right_ao
-                    if same_exchange:
-                        k_left = xp.concatenate((k_left, transition_left))
-                        k_right = xp.concatenate((k_right, transition_right))
-                eri_terms.append((k_left, k_right, reference_exchange, -1.0))
-                if i and not same_exchange:
-                    eri_terms.append(
-                        (transition_left, transition_right, transition_exchange, -1.0),
-                    )
+                    eri_terms.extend(_sc_exchange_terms(
+                        td, spin_coeff, reference_spin_density, relaxed, reference_exchange, transition_exchange,
+                        left_ao, right_ao, gap))
+                else:
+                    eri_terms.append((reference_spin_density, relaxed, reference_exchange, -1.))
             if i and delta_a:
                 # 加上 ΔA 的全程交换积分导数 K_full^xi(D_O, D_delta)，D_delta 已包含 1/gap。
                 eri_terms.append((open_dm[None], delta_dm[None], (0, 1, 1), 1.0))

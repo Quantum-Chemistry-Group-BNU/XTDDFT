@@ -24,3 +24,6 @@ result/
 docs/_build/
 docs/source/autoapi/
 docs/locale/**/*.mo
+
+# 本地性能优化与交接记录，请勿提交
+/docs/xtddft_gpu_cpu_optimizations.md

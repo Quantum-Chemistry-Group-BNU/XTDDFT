@@ -204,7 +204,7 @@ def test_xsf_sa0_skips_finite_spin_correction(mol, monkeypatch):
     monkeypatch.setattr(xsf_tda_down, "_make_rohf_reference_mf", unexpected_correction)
     monkeypatch.setattr(xsf_tda_down, "_ao2mo_full_gamma", unexpected_correction)
     monkeypatch.setattr(xsf_tda_down, "_get_hf_mo_fock", unexpected_correction)
-    monkeypatch.setattr(nac_roks_xsf, "_get_hf_mo_fock", unexpected_correction)
+    monkeypatch.setattr(xsf_tda_down.XSF_TDA_down, "_get_hf_fock_mo", unexpected_correction)
     td = XSF_TDA_down(mf, method=2, SA=0, davidson=False, davidson_verbose=False)
     td.kernel(nstates=6, fglobal=0.79)
 

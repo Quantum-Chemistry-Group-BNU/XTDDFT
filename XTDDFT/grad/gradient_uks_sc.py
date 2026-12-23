@@ -14,62 +14,13 @@ from . import _validate_gradient_solution
 from ._zvector import uks_gradient_z
 from ._backend import (
     array_module, gpu_hcore_energy, is_gpu_mf, nuclear_gradient,
-    cpu_df_get_jk, cpu_df_td_aux,
+    cpu_df_get_jk, cpu_df_td_aux, sc_jk_derivatives, sc_q_dm, sf_transition_pair,
     cpu_td_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
-    reference_xc_derivatives,
+    gpu_sf_block_loop, reference_xc_derivatives, retry_xc,
 )
 
 
-def jk_energies_per_atom(
-        mf, dm_list, j_factor=None, k_factor=None,
-        omega=None, lr_factor=None, sr_factor=None,
-        hermi=0, sum_results=False, verbose=None
-    ):
-    """
-    Computes a set of first-order derivatives of J/K contributions for each
-    element (density matrix or a pair of density matrices) in dm_pairs.
-
-    This function supports evaluating multiple sets of energy derivatives in a
-    single call. Additionally, for each set, the two density matrices for the
-    four-index Coulomb integrals can be different.
-
-    Args:
-        dm_list :
-            A list of density-matrix-pairs [[dm, dm], [dm, dm], ...].
-            Each element corresponds to one set of energy derivative.
-        j_factor :
-            A list of factors for Coulomb (J) term
-        k_factor :
-            A list of factors for Coulomb (K) term
-        hermi :
-            No effects
-        sum_results : bool
-            If True, aggregate all sets of derivatives into a single result.
-
-    Returns:
-        An array of shape ``(*, Natm, 3)`` if ``sum_results`` is ``False``; otherwise,
-        an array of shape ``(Natm, 3)``.
-    """
-    from gpu4pyscf.grad.tdrhf import _jk_energies_per_atom
-    xp = array_module(mf)
-    vhfopt = mf._opt_gpu.get(omega)
-    if vhfopt is None:
-        from gpu4pyscf.scf.jk import _VHFOpt
-        # For LDA and GGA, only mf._opt_jengine is initialized
-        mol = mf.mol
-        with mol.with_range_coulomb(omega):
-            vhfopt = mf._opt_gpu[omega] = _VHFOpt(mol, mf.direct_scf_tol).build()
-    if isinstance(dm_list, xp.ndarray) and dm_list.ndim == 2:
-        dm_list = dm_list[None]
-    ejk = _jk_energies_per_atom(vhfopt, dm_list, j_factor, k_factor,
-                                omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
-                                sum_results=sum_results, verbose=verbose)
-    return ejk
-
-
-# dmov, dmoo in AO-representation
-# Note spin-trace is applied for fxc, kxc
-#TODO: to include the response of grids
+@retry_xc
 def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                         with_kxc=True, max_memory=2000, *,
                         with_value=True, combine_fock=False):
@@ -153,7 +104,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
                                   "which will turn off NLC contribution in the whole TDDFT calculation.")
 
     if gpu:
-        block_loop = ni.block_loop(eval_mol, grids, nao, ao_deriv)
+        block_loop = gpu_sf_block_loop(ni, eval_mol, grids, nao, ao_deriv, int(xctype == "GGA"))
     else:
         block_loop = ni.block_loop(mol, grids, nao, ao_deriv, max_memory)
 
@@ -181,6 +132,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmvo, dmoo=None, with_vxc=True,
         key = ("longitudinal", block, xc_code, xctype, deriv)
         vxc, fxc, kxc = reference_xc_derivatives(
             cache, key, rho, lambda: ni.eval_xc_eff(xc_code, rho, deriv, xctype=xctype)[1:],
+            coords=coords,
         )
 
         rho1 = xp.asarray((
@@ -343,10 +295,13 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
 
     # 3. construct Q matrix
     with_k = ni.libxc.is_hybrid_xc(mf.xc)
+    if gpu:
+        transition = (sf_transition_pair(mf, dmxa, orbv_a, va, orbo_a),
+                      sf_transition_pair(mf, dmxb, orbv_b, vb, orbo_b))
     if with_k:
         dm = xp.stack((dmza, dmzb, dmxa, dmxb))
-        # TODO(WHB): dmza and dmzb is hermitian but dmxa and dmxb is not.
-        #  how it influence time usage.
+        if gpu and not omega:
+            dm = sc_q_dm(dm, transition, (dooa, doob), (dvva, dvvb))
         vj, vk = mf.get_jk(mol, dm, hermi=0)  # g_{\mu\nu}^{\sigma}[T]
         vk *= hyb
         if omega != 0:
@@ -434,58 +389,15 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
 
     if gpu:
         # gpu4pyscf-v1.8.1 not refactor grad/tduhf.py
-        from gpu4pyscf.grad import tduks as gpu_tduks_grad
         from gpu4pyscf.grad import rhf as gpu_rhf_grad
 
-
-        if getattr(mf, "with_df", None) is not None:
-            # Match gpu4pyscf.df.grad.tduks: this contracts both three-center
-            # and metric derivatives, with auxiliary centers moving as well.
-            from gpu4pyscf.df.grad import tduks as df_tduks_grad
-            get_veff = df_tduks_grad.Gradients.get_veff
-        else:
-            get_veff = gpu_tduks_grad.Gradients.get_veff
-        k_factor = hyb if with_k else 0.0
-        dvhf = get_veff(
-            td, mol,
-            xp.stack(((dmz1dooa + dmz1dooa.T) * .5 + oo0a,
-                      (dmz1doob + dmz1doob.T) * .5 + oo0b)),
-            1.0, k_factor, hermi=1,
+        de = gpu_hcore_energy(mf_grad, as_dm1, (im0 + im0.T) * 0.5)
+        de += sc_jk_derivatives(
+            td, (oo0a, oo0b),
+            (dmz1dooa, dmz1doob),
+            transition,
+            hyb, alpha, omega,
         )
-        dvhf -= get_veff(
-            td, mol,
-            xp.stack(((dmz1dooa + dmz1dooa.T) * .5,
-                      (dmz1doob + dmz1doob.T) * .5)),
-            1.0, k_factor, hermi=1,
-        )
-        dvhf += 2 * get_veff(
-            td, mol,
-            xp.stack(((dmxa + dmxa.T) * .5, (dmxb + dmxb.T) * .5)),
-            1.0, k_factor, hermi=1,
-        )
-        dvhf -= 2 * get_veff(
-            td, mol,
-            xp.stack(((dmxa - dmxa.T) * .5, (dmxb - dmxb.T) * .5)),
-            0.0, k_factor, hermi=2,
-        )
-        if with_k and omega != 0:
-            j_factor = 0.0
-            k_factor = alpha - hyb  # =beta
-
-            dvhf += get_veff(td, mol,
-                    xp.stack(((dmz1dooa + dmz1dooa.T) * 0.5 + oo0a,
-                               (dmz1doob + dmz1doob.T) * 0.5 + oo0b)),
-                    j_factor=0.0, k_factor = k_factor, omega=omega, hermi=1)
-            dvhf -= get_veff(td, mol,
-                    xp.stack(((dmz1dooa + dmz1dooa.T) * 0.5, (dmz1doob + dmz1doob.T) * 0.5)),
-                    j_factor=0.0, k_factor = k_factor, omega=omega, hermi=1)
-            dvhf += 2 * get_veff(td, mol,
-                    xp.stack(((dmxa + dmxa.T) * 0.5, (dmxb + dmxb.T) * 0.5)),
-                    j_factor=0.0, k_factor = k_factor, omega=omega, hermi=1)
-            dvhf -= 2 * get_veff(td, mol,
-                    xp.stack(((dmxa - dmxa.T) * 0.5, (dmxb - dmxb.T) * 0.5)),
-                    j_factor=0.0, k_factor = k_factor, omega=omega, hermi=2)
-        de = gpu_hcore_energy(mf_grad, as_dm1, (im0 + im0.T) * 0.5) + 2 * dvhf
         dveff1_0 = gpu_rhf_grad.contract_h1e_dm(mol, vxc1[0, 1:], oo0a + dmz1dooa, hermi=0)
         dveff1_0 += gpu_rhf_grad.contract_h1e_dm(mol, vxc1[1, 1:], oo0b + dmz1doob, hermi=0)
         veff1_1 = f1oo[:, 1:] + fxcz1[:, 1:] + k1ao[:, 1:]

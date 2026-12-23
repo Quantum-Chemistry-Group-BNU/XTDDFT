@@ -112,18 +112,27 @@ def solve_td():
     ("roks", "sc", 0), ("uks", "sc", 0),
     ("roks", "sfu", 1), ("uks", "sfu", 1), ("uks", "sfd", 1),
 ))
-def test_gradient_pair_reuses_reference_xc(reference, channel, method, solve_td):
-    from XTDDFT.XTDDFT.nac.MECI import _state_gradient_pair
+def test_gradient_pair_reuses_reference_xc(reference, channel, method, solve_td, monkeypatch):
+    from XTDDFT.XTDDFT.nac.MECI import _analytic_nac_driver, _gradient_pair_scope, _state_gradient_pair
 
     if method == 1:
         pytest.importorskip("mcfun")
     td = solve_td(reference, channel, method, nstates=2)
     assert np.all(td.converged)
+    assert td._fock_mo is not None
+    monkeypatch.setattr("XTDDFT.XTDDFT.base._get_mo_fock", lambda *a: pytest.fail("duplicate Fock"))
     expected = _state_gradient_pair(td, (1, 2), reuse_xc=False)
     stats = {}
-    actual = _state_gradient_pair(td, (1, 2), xc_stats=stats)
+    driver = _analytic_nac_driver(td)
+    ref = driver(td, (1, 2)).kernel()[1, 2]
+    with _gradient_pair_scope(td, (1, 2), xc_stats=stats) as actual:
+        cache = td._meci_xc_blocks
+        hits = cache["hits"]
+        d = driver(td, (1, 2)).kernel()[1, 2]
+        assert cache["hits"] > hits
+        np.testing.assert_allclose(d, ref, atol=1e-9, rtol=0)
     np.testing.assert_allclose(actual, expected, atol=1e-10, rtol=0)
-    assert 0 < stats["hits"] <= stats["misses"]
+    assert 0 < hits <= stats["misses"]
     assert not hasattr(td, "_meci_xc_blocks")
 
 
@@ -138,13 +147,8 @@ def test_analytic_gradient_smoke(reference, channel, method, solve_td):
     gradient_method.stdout = StringIO()
     gradient = gradient_method.kernel()
     output = gradient_method.stdout.getvalue()
-    solver = "GMRES inner" if reference == "roks" else "UCPHF Krylov"
-    match = re.search(r"Z-vector iterations \(" + solver + r"\): (\d+)", output)
-    assert match is not None, output
-    assert int(match[1]) > 0
-    if reference == "roks":
-        matvecs = re.search(r"matvec calls: (\d+)", output)
-        assert int(matvecs[1]) >= int(match[1])
+    match = re.search(r"Z-vector GMRES matvec calls: (\d+)", output)
+    assert match is not None and int(match[1]) > 0, output
 
     assert gradient.shape == (len(ATOM), 3)
     assert np.isfinite(gradient).all()
@@ -801,3 +805,55 @@ def test_unprojected_xsf_gradient_oo_trace(xc, df, foo, fglobal):
                        for d in (delta, -delta)]
         fd = (plus.mf.e_tot - minus.mf.e_tot + plus.e - minus.e) / (2 * step)
         np.testing.assert_allclose(gradients, fd[[0, 2]], atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("uks", [False, True])
+def test_cpu_z_aux_blocks(monkeypatch, uks):
+    from pyscf import df
+    from XTDDFT.utils import nac_tools
+
+    mol = gto.M(atom=ATOM, basis="6-31g", spin=2, verbose=0)
+    mf = dft.UKS(mol) if uks else dft.ROKS(mol)
+    aux = df.addons.make_auxmol(mol, "sto-3g")
+    rng = np.random.default_rng(19)
+    c = np.linalg.qr(rng.normal(size=(mol.nao, mol.nao)))[0]
+    ni, nc = mol.nelec
+    if uks:
+        c = np.stack((c, c[:, ::-1]))
+        options = dict(blocks=[np.ix_(np.arange(n, mol.nao), np.arange(n)) for n in (ni, nc)])
+    else:
+        options = dict(nc=nc, no=mol.spin)
+    size = ni * (mol.nao - ni) + nc * (mol.nao - nc if uks else mol.spin)
+    d = np.linspace(.1, 3., size)
+    rhs = rng.normal(size=3 * size)
+    ref = nac_tools._z_precond(mf, c, d, **options)(rhs)
+    # 仅留一个 p 壳层的工作区，跨块后须保持自旋与轨道对的排列。
+    resident = (2 * size + 3 * aux.nao) * aux.nao * 8
+    budget = resident + 3 * 4 * mol.nao**2 * 8
+    monkeypatch.setattr(nac_tools, "xc_cache_budget", lambda mf: budget)
+    actual = nac_tools._z_precond(mf, c, d, **options)(rhs)
+    np.testing.assert_allclose(actual, ref, atol=1e-11, rtol=1e-11)
+    assert nac_tools._z_precond(mf, c, -d, **options) is None
+    budget = resident
+    assert nac_tools._z_precond(mf, c, d, **options) is None
+
+
+def test_cpu_df_exchange_pairs(monkeypatch):
+    from XTDDFT.utils import nac_tools
+
+    mol = gto.M(atom=ATOM, basis="sto-3g", spin=2, verbose=0)
+    grad = dft.UKS(mol).density_fit(auxbasis="weigend").nuc_grad_method()
+    rows = [slice(i, j) for i, j in mol.aoslice_by_atom()[:, 2:]]
+    a, b = np.random.default_rng(31).normal(size=(2, 3, mol.nao, mol.nao))
+    weights = np.array([.5, -1., 2.])
+    exchange = (0., .25, .25)
+    contract = nac_tools._contract_eri
+    ref = contract(grad, rows, a * weights[:, None, None], b, exchange)
+
+    def one_pair(mf_grad, rows, left, right, op):
+        assert len(left) == len(right) == 1
+        return contract(mf_grad, rows, left, right, op)
+
+    monkeypatch.setattr(nac_tools, "_contract_eri", one_pair)
+    actual = nac_tools._contract_eri_terms(grad, rows, [(a, b, exchange, weights)])
+    np.testing.assert_allclose(actual, ref, atol=1e-10, rtol=0)

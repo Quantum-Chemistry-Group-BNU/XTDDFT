@@ -5,14 +5,14 @@ Equation numbers in the comments refer to utda_analytic_nac.pdf.
 
 import numpy as np
 
-from ..base import _get_mo_fock, mf_info
+from ..base import mf_info
 from ..xtda import XTDA
 from ...utils.backend import _asnumpy, xp
 from ...utils.nac_tools import (
     _AnalyticNAC, _NACXCCache, _contract_eri_terms, _contract_mixed_xc_kernel, _contract_one_electron,
     _contract_xc_derivative, _nac_integrals, _nac_scf,
     _nac_exchange_params, _nac_reference_response, _nac_xc_kernel, _uks_multipliers,
-    _sym, _transition_potential,
+    _sc_exchange_dm, _sc_exchange_terms, _sym, _transition_potential,
 )
 from .nac import _check_solution, _state_pairs
 
@@ -65,7 +65,7 @@ class AnalyticNAC(_AnalyticNAC):
             ctx = td.ctx
             # 振幅的两个 VO 块沿用求解 A 时的轨道索引和顺序。
             blocks = (xp.ix_(ctx.viridx_a, ctx.occidx_a), xp.ix_(ctx.viridx_b, ctx.occidx_b))
-            fock = xp.asarray(_get_mo_fock(mf, coeff, occ))
+            fock = xp.asarray(td._get_fock_mo())
 
             mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
 
@@ -79,7 +79,6 @@ class AnalyticNAC(_AnalyticNAC):
             reference_exchange, transition_exchange = _nac_exchange_params(
                 omega, alpha, hyb, davidson=td.davidson,
             )
-            same_exchange = reference_exchange == transition_exchange
 
         results = {}
         for pair_i, pair_j in pairs:
@@ -112,10 +111,14 @@ class AnalyticNAC(_AnalyticNAC):
                 # fock_xc 合并 T_ao 和混合核的三个单侧 AO 中心导数。
                 fl, fr, fock_xc, vxc, mixed_xc = _contract_mixed_xc_kernel(
                     mf, coeff, occ, left_ao, right_ao, t_ao, xctype, xc_cache, joint=joint,
+                    reference_cache=getattr(td, "_meci_xc_blocks", None),
                 )
                 # 式 (22)。对 S = L、R，给 f_xc[D_S] 加总电荷 J，减同自旋 K_hyb。
                 # V_S^sigma = (C^sigma)^T (f_xc[D_S]^sigma + J[D_S^alpha + D_S^beta]
                 #                         - K_hyb[D_S^sigma]) C，供 Q 的左右轨道偏导使用。
+                if hybrid and not omega:
+                    left_ao = _sc_exchange_dm(td, coeff, left, left_ao)
+                    right_ao = _sc_exchange_dm(td, coeff, right, right_ao)
                 vl, vr = (
                     coeff_t @ _transition_potential(
                         mf, fx[:, 0], dm, transition_exchange if hybrid else None, with_j=True,
@@ -136,7 +139,7 @@ class AnalyticNAC(_AnalyticNAC):
                 q += matrix_q / gap
 
             # 式 (26)。两个自旋的 VO 方程通过 J 和 XC 核联立求解，再回代 W^σ。
-            z_ao, w = _uks_multipliers(q, coeff, occ, fock, response, blocks, joint=joint)
+            z_ao, w = _uks_multipliers(q, coeff, occ, fock, response, blocks, mf=mf, joint=joint)
             # 式 (27)。激发态对的弛豫密度还包含 Fock 权重 T_ao / gap。
             relaxed = z_ao if i == 0 else z_ao + t_ao / gap
             # 式 (14)、(40)。u_Z[τ,y,g] = w_g Σ_{σ,z} ρ_Z[σ,z,g] f[σ,z,τ,y,g]。
@@ -152,7 +155,6 @@ class AnalyticNAC(_AnalyticNAC):
             metric = (coeff @ (gamma_t - 2 * w) @ coeff_t).sum(axis=0)
             relaxed_charge = relaxed.sum(axis=0)
             j_left, j_right = reference_charge[None], relaxed_charge[None]
-            k_left, k_right = reference_spin_density, relaxed
             if i:
                 j_left = xp.stack((reference_charge, left_ao.sum(axis=0) / gap))
                 j_right = xp.stack((relaxed_charge, right_ao.sum(axis=0)))
@@ -161,17 +163,12 @@ class AnalyticNAC(_AnalyticNAC):
             # d_J = J^xi(P_ch, P_rel_ch) + J^xi(D_L_ch / gap, D_R_ch)，后项只在 i > 0 时加入。
             eri_terms = [(j_left, j_right, None, 1.0)]
             if hybrid:
-                # SC 的跃迁交换对两个同自旋块分别收缩，基态态对只含参考态项。
                 if i:
-                    transition_left, transition_right = left_ao / gap, right_ao
-                    if same_exchange:
-                        k_left = xp.concatenate((k_left, transition_left))
-                        k_right = xp.concatenate((k_right, transition_right))
-                eri_terms.append((k_left, k_right, reference_exchange, -1.0))
-                if i and not same_exchange:
-                    eri_terms.append(
-                        (transition_left, transition_right, transition_exchange, -1.0),
-                    )
+                    eri_terms.extend(_sc_exchange_terms(
+                        td, coeff, reference_spin_density, relaxed, reference_exchange, transition_exchange,
+                        left_ao, right_ao, gap))
+                else:
+                    eri_terms.append((reference_spin_density, relaxed, reference_exchange, -1.))
 
             # 式 (30)、(31)、(41)。收缩重叠、核芯及参考 XC 势和参考密度的核偏导。
             de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)

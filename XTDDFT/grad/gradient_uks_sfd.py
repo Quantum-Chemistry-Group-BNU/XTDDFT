@@ -3,14 +3,12 @@
 
 from pyscf import __config__
 from pyscf.lib import logger
-from pyscf.dft import numint2c
 from pyscf.grad import uhf as uhf_grad
 from pyscf.grad import tdrks as tdrks_grad
 from pyscf.grad import tduks as tduks_grad
-# from pyscf.sftda.numint2c_sftd import mcfun_eval_xc_adapter_sf
 from ...utils.hxc_part import (
-    alda0_weighted_potentials, cpu_tda_gga_eval_mat, mcfun_eval_xc_adapter_sf,
-    normalize_mcol_grad_shift,
+    alda0_weighted_potentials, cpu_tda_gga_eval_mat,
+    _mcol_derivatives, normalize_mcol_grad_shift,
 )
 
 from ...utils.backend import asnumpy
@@ -18,69 +16,13 @@ from . import _validate_gradient_solution
 from ._zvector import uks_gradient_z
 from ._backend import (
     array_module, gpu_hcore_energy, is_gpu_mf, nuclear_gradient,
-    cpu_df_get_jk, cpu_df_td_aux, validate_gradient_backend, df_jk_energies_per_atom,
+    cpu_df_get_jk, cpu_df_td_aux, jk_energies_per_atom,
     cpu_td_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
-    gpu_sf_block_loop, reference_xc_derivatives,
+    gpu_sf_block_loop, reference_xc_derivatives, retry_xc, df_occupied, sf_transition_pair,
 )
 
 
-def jk_energies_per_atom(
-        mf, dm_list, j_factor=None, k_factor=None,
-        omega=None, lr_factor=None, sr_factor=None,
-        hermi=0, sum_results=False, verbose=None
-    ):
-    """
-    Computes a set of first-order derivatives of J/K contributions for each
-    element (density matrix or a pair of density matrices) in dm_pairs.
-
-    This function supports evaluating multiple sets of energy derivatives in a
-    single call. Additionally, for each set, the two density matrices for the
-    four-index Coulomb integrals can be different.
-
-    Args:
-        dm_list :
-            A list of density-matrix-pairs [[dm, dm], [dm, dm], ...].
-            Each element corresponds to one set of energy derivative.
-        j_factor :
-            A list of factors for Coulomb (J) term
-        k_factor :
-            A list of factors for Coulomb (K) term
-        hermi :
-            No effects
-        sum_results : bool
-            If True, aggregate all sets of derivatives into a single result.
-
-    Returns:
-        An array of shape ``(*, Natm, 3)`` if ``sum_results`` is ``False``; otherwise,
-        an array of shape ``(Natm, 3)``.
-    """
-    if getattr(mf, "with_df", None) is not None:
-        validate_gradient_backend(mf)
-        if lr_factor is not None or sr_factor is not None:
-            raise NotImplementedError(
-                "DF derivatives use separate full-range and long-range calls"
-            )
-        return df_jk_energies_per_atom(
-            mf, dm_list, j_factor, k_factor, omega=omega, hermi=hermi,
-            sum_results=sum_results, verbose=verbose,
-        )
-    from gpu4pyscf.grad.tdrhf import _jk_energies_per_atom
-    xp = array_module(mf)
-    vhfopt = mf._opt_gpu.get(omega)
-    if vhfopt is None:
-        from gpu4pyscf.scf.jk import _VHFOpt
-        # For LDA and GGA, only mf._opt_jengine is initialized
-        mol = mf.mol
-        with mol.with_range_coulomb(omega):
-            vhfopt = mf._opt_gpu[omega] = _VHFOpt(mol, mf.direct_scf_tol).build()
-    if isinstance(dm_list, xp.ndarray) and dm_list.ndim == 2:
-        dm_list = dm_list[None]
-    ejk = _jk_energies_per_atom(vhfopt, dm_list, j_factor, k_factor,
-                                omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
-                                sum_results=sum_results, verbose=verbose)
-    return ejk
-
-
+@retry_xc
 def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
                           with_vxc=True, with_kxc=True, max_memory=2000):
     """Spin-flip XC-kernel contraction.
@@ -130,9 +72,6 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
             )
         from gpu4pyscf.grad import tdrks as gpu_tdrks_grad
         from gpu4pyscf.lib.cupy_helper import contract as gpu_contract
-        from gpu4pyscf.tdscf._uhf_resp_sf import (
-            mcfun_eval_xc_adapter_sf as gpu_mcfun_eval_xc_adapter_sf,
-        )
 
         opt = getattr(ni, "gdftopt", None)
         if opt is None:
@@ -160,23 +99,10 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
     else:
         k1ao = None
 
-    if td_grad.base.collinear_samples > 0:
+    samples = td_grad.base.collinear_samples
+    if samples > 0:
         shift = normalize_mcol_grad_shift(getattr(td_grad.base, "mcol_grad_shift", 0.0))
-        if gpu:
-            if shift > 0.0 and xctype in ("GGA", "MGGA"):
-                raise NotImplementedError(
-                    "mcol_grad_shift is not implemented for GPU molecular MCOL"
-                )
-            eval_xc_eff = gpu_mcfun_eval_xc_adapter_sf(
-                ni, xc_code, td_grad.base.collinear_samples
-            )
-        else:
-            nimc = numint2c.NumInt2C()
-            nimc.collinear = 'mcol'
-            nimc.collinear_samples = td_grad.base.collinear_samples
-            eval_xc_eff = mcfun_eval_xc_adapter_sf(
-                nimc, xc_code, parallel=True, mcol_grad_shift=shift,
-            )
+        transverse = _mcol_derivatives(ni, xc_code, samples, xctype, deriv, shift, gpu=gpu)
 
     if xctype == 'HF':
         return f1vo, f1oo, v1ao, k1ao
@@ -202,7 +128,7 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
     cache = None if not with_kxc else getattr(td_grad.base, "_meci_xc_blocks", None)
     if gpu:
         block_loop = gpu_sf_block_loop(
-            ni, eval_mol, grids, nao, ao_deriv, td_grad.base.collinear_samples, cache)
+            ni, eval_mol, grids, nao, ao_deriv, samples, cache)
     else:
         block_loop = ni.block_loop(mol, grids, nao, ao_deriv, max_memory)
 
@@ -225,11 +151,11 @@ def _contract_xc_kernel(td_grad, xc_code, dmt, dmoo=None,
             ni.eval_rho2(eval_mol, ao0, coeff_a, mo_occ[0], mask, xctype, with_lapl=False),
             ni.eval_rho2(eval_mol, ao0, coeff_b, mo_occ[1], mask, xctype, with_lapl=False),
         )
-        if td_grad.base.collinear_samples > 0:
+        if samples > 0:
             rho_z = xp.asarray([rho[0] + rho[1], rho[0] - rho[1]])
-            key = (block, xc_code, xctype, deriv, td_grad.base.collinear_samples, shift)
+            key = ("spin_flip", block, xc_code, xctype, deriv, samples, shift)
             fxc_sf, kxc_sf = reference_xc_derivatives(
-                cache, key, rho_z, lambda: eval_xc_eff(xc_code, rho_z, deriv, xctype=xctype)[2:4],
+                cache, key, rho_z, lambda: transverse(rho_z), coords=coords,
             )
             rho1 = ni.eval_rho(eval_mol, ao0, dmvo_block, mask, xctype, hermi=1, with_lapl=False)
             if xctype == 'LDA':
@@ -424,13 +350,14 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
             mol, xp.stack((dmzooa, dmzvvb)), hermi=1
         )
         vj0 = xp.asarray(vj0)
-        vk1 = xp.asarray(mf.get_k(mol, dmt, hermi=0)) * hyb
+        transition = sf_transition_pair(mf, dmt, orbvb, v, orboa)
+        vk1 = xp.asarray(mf.get_k(mol, transition[0], hermi=0)) * hyb
         vk0 = xp.asarray(vk0) * hyb
         if omega != 0:
             vk0 += xp.asarray(mf.get_k(
                 mol, xp.stack((dmzooa, dmzvvb)), hermi=1, omega=omega
             ) * (alpha - hyb))
-            vk1 += xp.asarray(mf.get_k(mol, dmt, hermi=0, omega=omega) * (alpha - hyb))
+            vk1 += xp.asarray(mf.get_k(mol, transition[0], hermi=0, omega=omega) * (alpha - hyb))
 
         veff0doo = vj0[0] + vj0[1] - vk0 + f1oo[:, 0] + k1ao[:, 0]
         wvoa = orbva.T @ veff0doo[0] @ orboa  # part of Q_{ia}^{\alpha}
@@ -500,18 +427,17 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
     mf_grad = mf.nuc_grad_method()
 
     if gpu:
-        from gpu4pyscf.grad import tduks as gpu_tduks_grad
+        from .gradient_roks_sc import _contract_xc_kernel as longitudinal_xc
         from gpu4pyscf.grad import rhf as gpu_rhf_grad
 
         
         dmz1doo = dmz1dooa + dmz1dvvb
         oo0 = oo0a + oo0b
         if with_k:
-            dmt_T = dmt.T
             dms = [[dmz1doo + oo0, oo0],
-                [dmz1dooa + oo0a, oo0a],
-                [dmz1dvvb + oo0b, oo0b],
-                [dmt, dmt_T]]
+                [dmz1dooa + oo0a, df_occupied(mf, oo0a, orboa)],
+                [dmz1dvvb + oo0b, df_occupied(mf, oo0b, orbob)],
+                transition]
             j_factors = [0.5, 0, 0, 0]
             k_factors = [0, hyb, hyb, 2 * hyb]
             dvhf = jk_energies_per_atom(mf, dms, j_factors, k_factors, sum_results=True)
@@ -528,7 +454,7 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
 
         if not joint_xc:
             z1ao = z1ao.view(xp.ndarray)
-            fxcz1 = gpu_tduks_grad._contract_xc_kernel(td, mf.xc, 2*z1ao, None, False, False)[0]
+            fxcz1 = longitudinal_xc(td, mf.xc, 2*z1ao, None, False, False)[0]
         veff1_0 = vxc1[:, 1:]
         veff1_1 = (f1oo[:, 1:] + fxcz1[:, 1:] + k1ao[:, 1:]) * 4
         veff1_0_a, veff1_0_b = veff1_0

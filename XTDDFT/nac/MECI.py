@@ -162,13 +162,9 @@ def _reference_xc_scope(td, states, *, xc_stats=None, reuse_xc=True):
 
 @contextmanager
 def _gradient_pair_scope(td, states, *, xc_stats=None, reuse_xc=True):
-    with _reference_xc_scope(td, states, xc_stats=xc_stats, reuse_xc=reuse_xc) as cached:
-        gradients = tuple(_state_gradient(td, s) for s in states)
-        # ROKS 的 NAC 与梯度共享参考核布局。UKS 在返回梯度前清理缓存。
-        if not cached or _reference_family(td.mf) == "roks":
-            yield gradients
-            return
-    yield gradients
+    # 两个梯度和随后请求的独立 NAC 共用本构型的参考核，离开作用域即释放。
+    with _reference_xc_scope(td, states, xc_stats=xc_stats, reuse_xc=reuse_xc):
+        yield tuple(_state_gradient(td, s) for s in states)
 
 
 def _state_gradient_pair(td, states, *, xc_stats=None, reuse_xc=True):

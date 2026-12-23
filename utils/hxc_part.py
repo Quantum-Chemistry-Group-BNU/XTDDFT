@@ -17,10 +17,13 @@ from pyscf.dft.numint import _dot_ao_ao_sparse,_scale_ao_sparse,_tau_dot_sparse
 from pyscf.pbc.dft import numint as pbc_numint
 from pyscf.pbc.dft import numint2c as pbc_numint2c
 
+from ..XTDDFT.grad._backend import gpu_sf_block_loop, retry_xc
 from ..XTDDFT.base import (
+    _response_batches,
     _get_gamma_kpt,
     _ensure_gamma_df,
     _as_cpu_mf,
+    _gpu_ri_jk,
     _get_j,
     _get_jk,
     _get_k,
@@ -84,6 +87,45 @@ _ALDA0_GL_NODES, _ALDA0_GL_WEIGHTS = (
 )(*np.polynomial.legendre.leggauss(4))
 
 
+def _gpu_alda0_gga(fun, rho, with_kxc):
+    """在零梯度处直接投影 LibXC 的自旋密度导数，保留原 GGA 泛函。"""
+    def evaluate(density, deriv):
+        inp = dict(rho=density, sigma=xp.zeros((len(density), 3), dtype=density.dtype))
+        return fun.compute(inp, do_fxc=deriv >= 2, do_kxc=deriv == 3)
+
+    n = rho[0] + rho[1]
+    m = rho[0] - rho[1]
+    # 整块求值后逐点选择，避免布尔索引的扫描和主机同步。小磁化点不参与除法。
+    small = xp.abs(m) <= xp.maximum(1e-2 * xp.abs(n), 1e-15)
+    denom = xp.where(small, 1., m)
+    values = evaluate(xp.ascontiguousarray(rho.T), 2 if with_kxc else 1)
+    va, vb = values["vrho"].T
+    f = (va - vb) / denom
+
+    # 固定 n 沿 t*m 做四点求积。LibXC 按 aa、ab、bb 存储二阶密度导数。
+    t = xp.asarray(_ALDA0_GL_NODES)[:, None]
+    w = xp.asarray(_ALDA0_GL_WEIGHTS)[:, None]
+    tm = t * m
+    spin = xp.stack((n + tm, n - tm), axis=-1).reshape(-1, 2) * .5
+    quad = evaluate(spin, 3 if with_kxc else 2)
+    aa, ab, bb = quad["v2rho2"].T
+    g = .5 * (aa - ab - ab + bb).reshape(len(t), -1)
+    kernel = xp.where(small, (w * g).sum(axis=0), f)
+    if not with_kxc:
+        return kernel, None, None
+
+    aa, ab, bb = values["v2rho2"].T
+    da = (aa - ab) / denom - f / denom
+    db = (ab - bb) / denom + f / denom
+    # 前两个指标沿 (1,-1) 投影，第三个指标按采样密度对原密度的链式法则求导。
+    aaa, aab, abb, bbb = quad["v3rho3"].T
+    ga = .5 * (aaa - aab - aab + abb).reshape(g.shape)
+    gb = .5 * (aab - abb - abb + bbb).reshape(g.shape)
+    qa = (w * (.5 * (1 + t) * ga + .5 * (1 - t) * gb)).sum(axis=0)
+    qb = (w * (.5 * (1 - t) * ga + .5 * (1 + t) * gb)).sum(axis=0)
+    return kernel, xp.where(small, qa, da), xp.where(small, qb, db)
+
+
 def alda0_kernel_values(ni, xc_code, rho, xctype, *, omega=None, with_kxc=False,
                         array_api=np):
     """Evaluate the ALDA0 kernel and optional density derivatives.
@@ -95,6 +137,16 @@ def alda0_kernel_values(ni, xc_code, rho, xctype, *, omega=None, with_kxc=False,
     rho_beta`` using 4-point Gauss-Legendre quadrature and differentiate the
     same quadrature formula for ``df_alpha`` and ``df_beta``.
     """
+    # 分子 GPU 路径只传两行自旋密度。组合泛函仍由 NumInt 处理各分量及权重。
+    if xctype == "GGA" and rho.ndim == 2:
+        if rho.dtype == np.double and hasattr(ni, "_init_xcfuns"):
+            funs = ni._init_xcfuns(xc_code, 1, omega)
+            if len(funs) == 1 and funs[0][1] == 1 and funs[0][0].on_gpu:
+                return _gpu_alda0_gga(funs[0][0], rho, with_kxc)
+        full = array_api.zeros((2, 4, rho.shape[-1]), dtype=rho.dtype)
+        full[:, 0] = rho
+        rho = full
+
     rho_a = rho[0] if xctype == "LDA" else rho[0, 0]
     rho_b = rho[1] if xctype == "LDA" else rho[1, 0]
     total = rho_a + rho_b
@@ -475,6 +527,23 @@ def _add_hybrid_k(mf, v1, dm1, hybrid, hyb, omega, alpha, hermi):
     return v1 - _hybrid_k(mf, dm1, hyb, omega, alpha, hermi)
 
 def _add_spin_conserving_jk(mf, v1, dm1, hybrid, hyb, omega, alpha, hermi, with_j=True):
+    if (with_j and hermi == 0 and not omega and _gpu_ri_jk(mf)
+            and hasattr(dm1, "mo1") and dm1.ndim == 4 and dm1.dtype == np.double):
+        from gpu4pyscf.lib.cupy_helper import tag_array
+
+        # XTDA 的 Dσ = (Cσ_vir Xσᵀ) Cσ_occᵀ。两自旋占据数可不同，仅在因子末尾补零。
+        rank = max(c.shape[1] for c in dm1.occ_coeff)
+        left = xp.zeros((*dm1.shape[:3], rank))
+        right = xp.zeros((2, dm1.shape[2], rank))
+        for spin, (mo1, occ) in enumerate(zip(dm1.mo1, dm1.occ_coeff)):
+            left[spin, :, :, :occ.shape[1]] = mo1
+            right[spin, :, :occ.shape[1]] = occ
+        dm = tag_array(dm1, factor_l=left, factor_r=right)
+        vj, vk = mf.get_jk(dm=dm, hermi=0, with_k=hybrid)
+        # J 对两自旋求和，K 保留各自非对称的跃迁密度。
+        v1 = v1 + vj.sum(axis=0)
+        return v1 - hyb * vk if hybrid else v1
+
     dm1 = _asarray(dm1)
     if dm1.ndim == 4 and dm1.shape[0] == 2:
         nset = int(dm1.shape[1])
@@ -521,7 +590,9 @@ def _make_gpu_response_vind(mf, xctype, hybrid, omega, alpha, hyb, hermi, apply_
     cp = require_cupy()
 
     def vind(dm1):
-        dm1 = cp.asarray(dm1)
+        # cp.asarray 会移除 CuPy 子类的标签。给 RI-K 保留原密度及因子，XC 单独取数组。
+        if not isinstance(dm1, cp.ndarray):
+            dm1 = cp.asarray(dm1)
         v1 = cp.zeros_like(dm1) if xctype == "HF" or not with_xc else apply_xc(dm1)
         return _add_hybrid_k(mf, v1, dm1, hybrid, hyb, omega, alpha, hermi)
 
@@ -651,6 +722,7 @@ def embed_alda0_rks_kernel(kernel, xctype, ngrids=None):
     return fxc
 
 
+@retry_xc
 def _cache_xc_kernel_sf_gpu_mol(mf, mo_coeff, mo_occ, max_memory=2000):
     del max_memory
     cp = require_cupy()
@@ -663,7 +735,9 @@ def _cache_xc_kernel_sf_gpu_mol(mf, mo_coeff, mo_occ, max_memory=2000):
         return None
     if xctype not in ("LDA", "GGA", "MGGA"):
         raise NotImplementedError(f"GPU ALDA0 response is not implemented for {xctype}.")
-    ao_deriv = _xc_ao_deriv(xctype)
+    # 只用 LDA 的 AO 求值方式，横向核仍按原 GGA 泛函计算。
+    rho_type = "LDA" if xctype == "GGA" else xctype
+    ao_deriv = _xc_ao_deriv(rho_type)
 
     mo_coeff = cp.asarray(mo_coeff)
     mo_occ = cp.asarray(mo_occ)
@@ -676,22 +750,138 @@ def _cache_xc_kernel_sf_gpu_mol(mf, mo_coeff, mo_occ, max_memory=2000):
 
     rhoa = []
     rhob = []
-    for block in _iter_ao_blocks(mf, ni, ao_deriv, mol=sorted_mol, nao=mol.nao_nr()):
-        rhoa.append(eval_rho2(sorted_mol, block.ao, mo_coeff[0, block.idx, :], mo_occ[0], None, xctype, False))
-        rhob.append(eval_rho2(sorted_mol, block.ao, mo_coeff[1, block.idx, :], mo_occ[1], None, xctype, False))
+    for ao, idx, _, _ in gpu_sf_block_loop(ni, sorted_mol, mf.grids, mol.nao_nr(), ao_deriv):
+        rhoa.append(eval_rho2(sorted_mol, ao, mo_coeff[0, idx, :], mo_occ[0], None, rho_type, False))
+        rhob.append(eval_rho2(sorted_mol, ao, mo_coeff[1, idx, :], mo_occ[1], None, rho_type, False))
 
     rho_a = cp.hstack(rhoa)
     rho_b = cp.hstack(rhob)
-    rho, _ = _alda0_rho_and_denom(cp, rho_a, rho_b, xctype)
-    kernel = alda0_kernel_values(
-        ni, mf.xc, rho, xctype, with_kxc=False, array_api=cp,
-    )[0]
+    rho, _ = _alda0_rho_and_denom(cp, rho_a, rho_b, rho_type)
+    if xctype == "GGA":
+        from ..XTDDFT.grad._backend import gpu_available_memory, mcol_block_size
+
+        # 和显式导数共用格点预算，避免同时存放全网格的四套 LibXC 导数。
+        size = mcol_block_size(gpu_available_memory(), mol.nao, len(_ALDA0_GL_NODES))
+
+        def evaluate(i, j):
+            return alda0_kernel_values(ni, mf.xc, rho[:, i:j], xctype, array_api=cp)[0]
+
+        kernel = _response_batches(evaluate, rho.shape[-1], rho.itemsize, size)
+    else:
+        kernel = alda0_kernel_values(ni, mf.xc, rho, xctype, array_api=cp)[0]
     # Half of the response kernel. The nr_rks_fxc fallback multiplies by 2,
     # which is the same factor gpu4pyscf applies to its multicollinear kernel.
     fxc_ab = 0.5 * kernel
     ngrids = int(cp.asarray(mf.grids.weights).size) if mf.grids.weights is not None else None
     return embed_alda0_rks_kernel(fxc_ab, xctype, ngrids)
 
+def _mcol_gga_projection(s, weights):
+    """将 LibXC 的自旋导数变换和 MCOL 求积合并为每种对称导数的投影矩阵。"""
+    def symmetric(matrix, order):
+        # LibXC 只存对称导数的上三角，变换时要累加所有等价排列。
+        if not order:
+            return np.ones((1, 1)), np.zeros(1, dtype=int)
+        axes = range(len(matrix))
+        indices = list(itertools.combinations_with_replacement(axes, order))
+        columns = np.array(indices).T
+        transform = np.zeros((len(indices), len(indices)))
+        for row in itertools.product(axes, repeat=order):
+            values = np.prod(matrix[np.array(row)[:, None], columns], axis=0)
+            transform[indices.index(tuple(sorted(row)))] += values
+        return transform, columns.sum(axis=0)
+
+    # 从 n,m 及其三个梯度内积变换到 α,β 及 σαα, σαβ, σββ。
+    spin = np.array([[1, 1], [1, -1]]) * .5
+    sigma = np.array([[1, 2, 1], [1, 0, -1], [1, -2, 1]]) * .25
+
+    def projection(nrho, nsigma):
+        a, i = symmetric(spin, nrho)
+        b, j = symmetric(sigma, nsigma)
+        p = np.kron(a, b)
+        # m→s m。前两次横向求导对采样后的 m 进行，故只保留其余 m 的 s 因子。
+        degree = (i[:, None] + j).ravel()
+        w = weights[:, None] * .5 * s[:, None] ** np.maximum(degree - 2, 0)
+        w[:, degree < 2] = 0
+        return xp.asarray((p * w[:, None, :]).reshape(-1, len(degree)))
+
+    return [projection(0, 1), projection(2, 0), projection(1, 1), projection(0, 2),
+            projection(3, 0), projection(2, 1), projection(1, 2), projection(0, 3)]
+
+
+def _gpu_mcol_gga(ni, xc, samples, *, with_kxc=True):
+    # 与 GPU4PySCF 的主轴积分相同。各格点块共用 [0,1] 上的节点和权重。
+    nodes, weights = np.polynomial.legendre.leggauss(samples)
+    nodes = (nodes + 1) * .5
+    s = xp.asarray(nodes)
+
+    # 单个 GPU GGA 泛函可直接取得 LibXC 的压缩导数。混合表达式仍由 NumInt 组合。
+    funs = ni._init_xcfuns(xc, 1, ni.omega)
+    fun = funs[0][0] if len(funs) == 1 and funs[0][0].on_gpu else None
+    if fun is not None:
+        from gpu4pyscf.dft import xc_deriv
+        from gpu4pyscf.lib.cupy_helper import batched_vec_dot, batched_vec_norm2
+
+        mats = _mcol_gga_projection(nodes, weights)
+        labels = ("vsigma", "v2rho2", "v2rhosigma", "v2sigma2",
+                  "v3rho3", "v3rho2sigma", "v3rhosigma2", "v3sigma3")
+        if not with_kxc:
+            labels = labels[:4]
+    elif not with_kxc:
+        return None
+    else:
+        w = xp.asarray(weights * .5)
+
+    def mm(tensor):
+        # 只需前两个自旋指标的 m,m 投影，避免变换、存储其余三组分量。
+        diff = tensor[0] - tensor[1]
+        return (diff[:, 0] - diff[:, 1]) * .25
+
+    def evaluate(rho):
+        n, m = rho[..., None]
+        ms = m * s
+        spin = xp.stack((n + ms, n - ms)).reshape(2, 4, -1) * .5
+        if fun is not None:
+            a, b = spin[:, 1:].transpose(0, 2, 1)
+            sigma = xp.stack((batched_vec_norm2(a), batched_vec_dot(a, b), batched_vec_norm2(b)), axis=1)
+            raw = fun.compute(dict(rho=xp.ascontiguousarray(spin[:, 0].T), sigma=sigma),
+                              do_fxc=True, do_kxc=with_kxc)
+            # 先在 LibXC 压缩表示下沿采样轴求和，笛卡尔变换只对原格点做一次。
+            values = [raw[key].reshape(rho.shape[-1], -1) @ mat for key, mat in zip(labels, mats)]
+            # 投影后的两个分量是 n、m，取两个 m 指标得到横向核，第三个指标留给导数。
+            f = xc_deriv.transform_fxc(rho, (None, values[0]), values[1:4], "GGA", spin=1)
+            if not with_kxc:
+                return f[1, :, 1]
+            k = xc_deriv.transform_kxc(rho, values[1:4], values[4:], "GGA", spin=1)
+            return f[1, :, 1], k[1, :, 1]
+
+        _, _, f, k = ni.eval_xc_eff(xc, spin, deriv=3, xctype="GGA", spin=1)
+        f = mm(f).reshape(4, 4, -1, samples).dot(w)
+        k = mm(k).reshape(4, 4, 2, 4, -1, samples)
+        # 对 m 求导须额外乘投影因子 s，对 n 求导则不需要。
+        a, b = k[:, :, 0], k[:, :, 1]
+        return f, xp.stack(((a + b).dot(w), (a - b).dot(w * s)), axis=2) * .5
+
+    return evaluate
+
+
+def _mcol_derivatives(ni, xc, samples, xctype, deriv, shift, *, gpu, parallel=True):
+    """独立梯度、NAC 和联合积分共用同一横向核及自旋采样。"""
+    if gpu:
+        if shift and xctype in ("GGA", "MGGA"):
+            raise NotImplementedError("mcol_grad_shift is not implemented for GPU molecular MCOL")
+        if xctype == "GGA" and deriv == 3 and samples > 0:
+            return _gpu_mcol_gga(ni, xc, samples)
+        from gpu4pyscf.tdscf._uhf_resp_sf import mcfun_eval_xc_adapter_sf as gpu_mcfun
+        evaluate = gpu_mcfun(ni, xc, samples)
+    else:
+        nimc = numint2c.NumInt2C()
+        nimc.collinear = "mcol"
+        nimc.collinear_samples = samples
+        evaluate = mcfun_eval_xc_adapter_sf(nimc, xc, parallel=parallel, mcol_grad_shift=shift)
+    return lambda rho: evaluate(xc, rho, deriv=deriv, xctype=xctype)[2:4]
+
+
+@retry_xc
 def _cache_xc_kernel_sf_mc_gpu_mol(mf, mo_coeff, mo_occ, collinear_samples, max_memory=2000,
                                    mcol_grad_shift=0.0):
     shift = normalize_mcol_grad_shift(mcol_grad_shift)
@@ -718,12 +908,21 @@ def _cache_xc_kernel_sf_mc_gpu_mol(mf, mo_coeff, mo_occ, collinear_samples, max_
 
     rhoa = []
     rhob = []
-    for block in _iter_ao_blocks(mf, ni, ao_deriv, mol=sorted_mol, nao=mol.nao_nr()):
-        rhoa.append(eval_rho2(sorted_mol, block.ao, mo_coeff[0, block.idx, :], mo_occ[0], None, xctype, False))
-        rhob.append(eval_rho2(sorted_mol, block.ao, mo_coeff[1, block.idx, :], mo_occ[1], None, xctype, False))
+    for ao, idx, _, _ in gpu_sf_block_loop(ni, sorted_mol, mf.grids, mol.nao_nr(), ao_deriv):
+        rhoa.append(eval_rho2(sorted_mol, ao, mo_coeff[0, idx, :], mo_occ[0], None, xctype, False))
+        rhob.append(eval_rho2(sorted_mol, ao, mo_coeff[1, idx, :], mo_occ[1], None, xctype, False))
 
     rho_ab = (cp.hstack(rhoa), cp.hstack(rhob))
     rho_z = cp.asarray([rho_ab[0] + rho_ab[1], rho_ab[0] - rho_ab[1]])
+    if xctype == "GGA" and collinear_samples > 0 and rho_z.dtype == np.double:
+        from ..XTDDFT.grad._backend import gpu_available_memory, mcol_block_size
+
+        evaluate = _gpu_mcol_gga(ni, mf.xc, collinear_samples, with_kxc=False)
+        if evaluate is not None:
+            # 与联合导数共用压缩投影，只生成 Davidson 需要的二阶横向核。
+            size = mcol_block_size(gpu_available_memory(), mol.nao, collinear_samples)
+            return _response_batches(lambda i, j: evaluate(rho_z[..., i:j]),
+                                     rho_z.shape[-1], 16 * rho_z.itemsize, size, axis=-1)
     eval_xc_eff = mcfun_eval_xc_adapter_sf(ni, mf.xc, collinear_samples)
     return eval_xc_eff(mf.xc, rho_z, deriv=2, xctype=xctype)[2]
 
@@ -1070,8 +1269,7 @@ def gen_response_tda(mf, mo_coeff=None, mo_occ=None, hermi=0,
 
         if xctype == "HF":
             def vind(dm1):
-                dm1 = _asarray(dm1)
-                v1 = xp.zeros_like(dm1)
+                v1 = xp.zeros_like(_asarray(dm1))
                 return _add_spin_conserving_jk(
                     mf, v1, dm1, hybrid, hyb, omega, alpha, hermi,
                     with_j=with_j,
@@ -1091,18 +1289,24 @@ def gen_response_tda(mf, mo_coeff=None, mo_occ=None, hermi=0,
                 system, mf.grids, mf.xc, mo_coeff, mo_occ, 1,
             )
         dm0 = None
+        batch = (xctype == "GGA" and hermi == 0 and _is_gpu_mf(mf) and not _is_pbc_mf(mf)
+                 and xp.cuda.runtime.getDeviceCount() == 1)
 
         def vind(dm1):
-            dm1 = _asarray(dm1)
+            dm = _asarray(dm1)
             if _is_pbc_mf(mf):
                 v1 = ni.nr_uks_fxc(
-                    system, mf.grids, mf.xc, dm0, dm1, 0, hermi,
+                    system, mf.grids, mf.xc, dm0, dm, 0, hermi,
                     rho0, vxc, fxc, kpts=kpts,
                     max_memory=max_memory,
                 )
+            elif (batch and dm.ndim == 4 and dm.shape[0] == 2 and ni.gdftopt is not None
+                  and fxc is not None and _gpu_gga_fits(dm, mf.grids)):
+                # 纵向格点密度只取对称部分，J/K 仍用带原始轨道因子的 dm1。
+                v1 = _gpu_gga_response(ni, mf.grids, (dm + dm.swapaxes(-1, -2)) * .5, fxc)
             else:
                 v1 = ni.nr_uks_fxc(
-                    system, mf.grids, mf.xc, dm0, dm1, 0, hermi,
+                    system, mf.grids, mf.xc, dm0, dm, 0, hermi,
                     rho0, vxc, fxc, max_memory=max_memory,
                 )
             return _add_spin_conserving_jk(
@@ -1113,8 +1317,7 @@ def gen_response_tda(mf, mo_coeff=None, mo_occ=None, hermi=0,
 
     if with_j:
         def vind(dm1):
-            dm1 = _asarray(dm1)
-            v1 = xp.zeros_like(dm1)
+            v1 = xp.zeros_like(_asarray(dm1))
             return _add_spin_conserving_jk(
                 mf, v1, dm1, True, 1.0, 0.0, 0.0, hermi,
                 with_j=True,
@@ -1125,6 +1328,71 @@ def gen_response_tda(mf, mo_coeff=None, mo_occ=None, hermi=0,
         dm1 = _asarray(dm1)
         return -_get_k(mf, dm1, hermi=hermi)
     return vind
+
+
+def _gpu_gga_fits(dms, grids):
+    from gpu4pyscf.dft import numint
+    from ..XTDDFT.grad._backend import gpu_available_memory
+
+    # 为重排的密度、势和整批 AO 格点临时量预留空间。
+    size = getattr(numint, "MIN_BLK_SIZE", grids.size)
+    work = 4 * dms.nbytes + 4 * dms.size // dms.shape[-1] * size * dms.itemsize
+    return dms.dtype == np.double and hasattr(numint, "_scale_ao") and work < gpu_available_memory() // 2
+
+
+@retry_xc
+def _gpu_gga_response(ni, grids, dms, fxc):
+    """批量收缩 ALDA0、MCOL 的横向响应或联合 Z 的两自旋纵向响应。"""
+    from gpu4pyscf.dft.numint import _scale_ao
+    from gpu4pyscf.lib.cupy_helper import add_sparse, contract, take_last2d
+
+    opt = ni.gdftopt
+    # ALDA0 只传 fxc[0,0,:]，MCOL 传完整横向核。联合 Z 的密度另有自旋轴。
+    density_only = fxc.ndim == 1
+    transverse = dms.ndim == 3
+    nao = dms.shape[-1]
+    dm = opt.sort_orbitals(dms.reshape(-1, nao, nao), axis=[1, 2])
+    if transverse and not density_only:
+        # AO 乘积只取对称部分，省去的 1/2 与横向核的因子 2 抵消。交换仍用原密度。
+        dm = dm + dm.swapaxes(1, 2)
+    dm = xp.ascontiguousarray(dm)
+    v = xp.zeros_like(dm)
+    start = 0
+    for ao, mask, weight, _ in gpu_sf_block_loop(ni, opt._sorted_mol, grids, nao, 0 if density_only else 1):
+        stop = start + len(weight)
+        n = len(mask)
+        if not n:
+            start = stop
+            continue
+        # 同一格点块的各右端共用 AO，把批次并入行指标做一次矩阵乘法。
+        sub = take_last2d(dm, mask)
+        ao0 = ao if density_only else ao[0]
+        prod = (sub.reshape(-1, n) @ ao0).reshape(len(dm), n, len(weight))
+        if density_only:
+            # ALDA0 只需 χ D χ。末尾补转置正好恢复横向核的因子 2。
+            rho = contract("nig,ig->ng", prod, ao0)
+            rho *= weight * fxc[start:stop]
+            xp.multiply(rho[:, None, :], ao0, out=prod)
+        else:
+            rho = contract("nig,xig->nxg", prod, ao)
+            rho[:, 1:] *= 2
+            if transverse:
+                field = contract("nyg,xyg->nxg", rho, fxc[..., start:stop])
+            else:
+                field = contract("snyg,sytxg->tnxg", rho.reshape(2, -1, 4, len(weight)),
+                                 fxc[..., start:stop]).reshape(rho.shape)
+            field *= weight
+            # 势在格点循环结束后补转置，密度分量先减半。
+            field[:, 0] *= .5
+            # GPU4PySCF 的 GGA 专用核直接写回已用完的 D χ 缓冲区。
+            for w, out in zip(field, prod):
+                _scale_ao(ao, w, out=out)
+        block = prod.reshape(-1, len(weight)) @ ao0.T
+        add_sparse(v, block.reshape(len(dm), n, n), mask)
+        start = stop
+    v = opt.unsort_orbitals(v, axis=[1, 2])
+    return (v + v.swapaxes(1, 2)).reshape(dms.shape)
+
 
 def _gen_response_sf_mc_gpu_mol(mf, mo_coeff, mo_occ, hermi=0, collinear_samples=60, max_memory=None,
                                mcol_grad_shift=0.0):
@@ -1150,9 +1418,14 @@ def _gen_response_sf_mc_gpu_mol(mf, mo_coeff, mo_occ, hermi=0, collinear_samples
                 0, hermi, None, None, fxc,
             )
     else:
+        batch = xctype == "GGA" and hermi == 0 and xp.cuda.runtime.getDeviceCount() == 1
+
         def apply_xc(dm1):
+            if (batch and dm1.ndim == 3 and ni.gdftopt is not None
+                    and _gpu_gga_fits(dm1, mf.grids)):
+                return _gpu_gga_response(ni, mf.grids, dm1, fxc)
             return ni.nr_rks_fxc(
-                mf.mol, mf.grids, mf.xc, None, dm1, 
+                mf.mol, mf.grids, mf.xc, None, dm1,
                 0, hermi, None, None, 2.0 * fxc,
             )
 
@@ -1276,15 +1549,17 @@ def _gen_response_sf_gpu(mf, mo_coeff, mo_occ, hermi=0, max_memory=None,
                 def apply_xc(dm1):
                     return _uhf_resp_sf.nr_uks_fxc_sf(ni, mf.mol, mf.grids, mf.xc, None, dm1, 0, hermi, None, None, vxc,)
             else:
-                # gpu4pyscf has no nr_uks_fxc_sf. nr_rks_fxc consumes the
-                # (ncomp, ncomp, ngrids) tensor built above. SF_TDA_up (USF)
-                # and XSF_TDA_down both arrive here for method=0.
                 cp = require_cupy()
+                batch = xctype == "GGA" and hermi == 0 and cp.cuda.runtime.getDeviceCount() == 1
 
                 def apply_xc(dm1):
                     dm1 = cp.asarray(dm1)
                     if dm1.ndim == 2:
                         dm1 = dm1.reshape(1, *dm1.shape)
+                    if (batch and dm1.ndim == 3 and ni.gdftopt is not None
+                            and _gpu_gga_fits(dm1, mf.grids)):
+                        # 仅横向响应省去 AO 梯度。保留原核的形状供低显存回退使用。
+                        return _gpu_gga_response(ni, mf.grids, dm1, vxc[0, 0])
                     return ni.nr_rks_fxc(mf.mol, mf.grids, mf.xc, None, dm1, 0, hermi, None, None, 2.0 * vxc,)
                 
         return _make_gpu_response_vind(

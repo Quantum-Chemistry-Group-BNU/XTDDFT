@@ -16,6 +16,7 @@ from .base import (
     _molecular_ground_dipole,
     _normalize_davidson_method,
     _prepare_davidson_init_space,
+    _response_batches,
     _run_davidson,
     _system,
 )
@@ -210,28 +211,23 @@ class XTDA(XTDDFT_base):
         return xp.hstack([e_ia_a.reshape(-1), e_ia_b.reshape(-1)])
 
     def _apply_response_in_batches(self, vresp, dms):
-        batch_size = self.jk_batch_size
-        if batch_size is None:
-            return vresp(dms)
+        spin = dms.ndim == 4 and dms.shape[0] == 2
+        axis = int(spin)
+        ntrial = dms.shape[axis]
 
-        if dms.ndim == 4 and dms.shape[0] == 2:
-            ntrial = dms.shape[1]
-            if ntrial <= batch_size:
+        def apply(start, stop):
+            if stop - start == ntrial:
                 return vresp(dms)
-            blocks = []
-            for start in range(0, ntrial, batch_size):
-                stop = min(start + batch_size, ntrial)
-                blocks.append(vresp(dms[:, start:stop]))
-            return get_array_module(blocks[0]).concatenate(blocks, axis=1)
+            part = dms[:, start:stop] if spin else dms[start:stop]
+            if spin and hasattr(dms, "mo1"):
+                # 切片不会同步裁剪标签中的试探向量，分批时需重新配对。
+                a, b = dms.mo1
+                part = self._tag_transition_dm(part, a[start:stop], b[start:stop], *dms.occ_coeff)
+            return vresp(part)
 
-        ntrial = dms.shape[0]
-        if ntrial <= batch_size:
-            return vresp(dms)
-        blocks = []
-        for start in range(0, ntrial, batch_size):
-            stop = min(start + batch_size, ntrial)
-            blocks.append(vresp(dms[start:stop]))
-        return get_array_module(blocks[0]).concatenate(blocks, axis=0)
+        # 两自旋必须同批求 J，每份密度按 8 个 AO 方阵估算 J/K、XC 和中间量。
+        work = 8 * (2 if spin else 1) * dms.shape[-1]**2 * dms.itemsize
+        return _response_batches(apply, ntrial, work, self.jk_batch_size, axis)
 
     def _apply_response_blocks(self, vresp, dms_blocks):
         response = None
@@ -250,17 +246,6 @@ class XTDA(XTDDFT_base):
             and _system(mf).spin != 0
         )
 
-    def _apply_davidson_matvec_batch(self, vind, zs, batch_size=None):
-        if batch_size is None:
-            batch_size = getattr(self, "davidson_matvec_batch_size", None)
-        if batch_size is None or getattr(zs, "ndim", 1) == 1 or zs.shape[0] <= batch_size:
-            return vind(zs)
-
-        blocks = []
-        for start in range(0, zs.shape[0], batch_size):
-            blocks.append(vind(zs[start:start + batch_size]))
-        return get_array_module(blocks[0]).concatenate(blocks, axis=0)
-
     def gen_tda_operation(self, mf=None, ctx=None, use_delta_a=None):
         mf = self.mf if mf is None else mf
         ctx = self.ctx if ctx is None else ctx
@@ -272,7 +257,11 @@ class XTDA(XTDDFT_base):
         orbob = mo_coeff[1][:, ctx.occidx_b]
         orbvb = mo_coeff[1][:, ctx.viridx_b]
 
-        focka_mo, fockb_mo = _get_mo_fock(mf, mo_coeff, mo_occ)
+        # 仅默认参考态的 Fock 可供本次求根后的联合导数复用。
+        if mf is self.mf and ctx is self.ctx:
+            focka_mo, fockb_mo = self._get_fock_mo()
+        else:
+            focka_mo, fockb_mo = _get_mo_fock(mf, mo_coeff, mo_occ)
         vresp = gen_response_tda(mf, hermi=0, ctx=ctx)
 
         # 仅 use_delta_a=True 的非零自旋 RO 开壳层启用额外修正；UHF/UKS 不启用。
@@ -381,7 +370,7 @@ class XTDA(XTDDFT_base):
                 v1b[:, :, -nv:] += factor_b * vb + factor_a * cb - factor_ab * (va + ca)
             return xp.hstack([v1a.reshape(nz, -1), v1b.reshape(nz, -1)])
 
-        return vind, hdiag
+        return self._batched_vind(vind), hdiag
 
     def init_guess(self, nstates, hdiag=None):
         if hdiag is None:
@@ -390,12 +379,6 @@ class XTDA(XTDDFT_base):
 
     def davidson_process(self, nstates, init_space=None):
         vind, hdiag = self.gen_tda_operation()
-        matvec_batch_size = self.davidson_matvec_batch_size
-        if matvec_batch_size is not None:
-            base_vind = vind
-            vind = lambda zs: self._apply_davidson_matvec_batch(
-                base_vind, zs, matvec_batch_size
-            )
         nroots = min(nstates, int(hdiag.size))
         x0 = _prepare_davidson_init_space(self.init_guess(nroots, hdiag=hdiag), init_space)
         converged, e, x1 = _run_davidson(
