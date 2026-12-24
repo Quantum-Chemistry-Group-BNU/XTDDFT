@@ -78,6 +78,78 @@ def test_geometry_convergence(tmp_path):
     assert opt.history[-1].energy == _geometry._state_energy(opt.td_opt, opt.history[-1].state)
 
 
+@pytest.mark.parametrize("disp", ["d3zero", "d3bj"])
+def test_dispersion_energy_and_gradient(disp):
+    pytest.importorskip("geometric")
+    dftd3 = pytest.importorskip("pyscf.dispersion.dftd3")
+    mol = gto.M(atom="C 0 0 0; H .9 0 .6; H -.9 0 .6", spin=2, basis="6-31g", verbose=0)
+    mf = dft.ROKS(mol, xc="pbe0").density_fit()
+    mf.grids.level = 0
+    mf.disp = disp
+    mf.run(conv_tol=1e-11)
+    td = XTDA(mf, davidson_verbose=False)
+    td.kernel(nstates=3)
+    opt = GeometryOptimizer(td, max_steps=1)
+    opt.kernel()
+    assert len(opt.history) == 2
+    for step, solution in zip(opt.history, (td, opt.td_opt)):
+        mf = solution.mf
+        d3 = dftd3.DFTD3Dispersion(mf.mol, xc="pbe0", version=disp).get_dispersion(grad=True)
+        bare = mf.energy_elec()[0] + mf.energy_nuc() + solution.e[step.state - 1]
+        assert step.energy - bare == pytest.approx(float(d3["energy"]), abs=1e-9)
+        grad = _geometry._state_gradient(solution, step.state) + d3["gradient"]
+        assert step.grms == pytest.approx(np.linalg.norm(grad) / np.sqrt(mol.natm), abs=1e-10)
+
+
+def test_dispersion_requires_consistent_scf():
+    pytest.importorskip("geometric")
+    td = _response()
+    td.mf.disp = "d3bj"
+    with pytest.raises(ValueError, match="before SCF"):
+        GeometryOptimizer(td, max_steps=0).kernel()
+
+
+def test_frozen_atoms(tmp_path):
+    pytest.importorskip("geometric")
+    td = _response()
+    initial = td.mol.atom_coords()
+    path = tmp_path / "constraints.txt"
+    path.write_text("$freeze\nxyz 2-3\n$end\n")
+    opt = GeometryOptimizer(td, constraints=path)
+    opt.stdout = StringIO()
+    opt.verbose = 4
+    mol = opt.kernel()
+    assert opt.converged and "Max constraint" in opt.stdout.getvalue()
+    for step in opt.history:
+        np.testing.assert_allclose(step.coords_bohr.reshape(-1, 3)[1:], initial[1:], rtol=0, atol=1e-6)
+        assert step.cmax < 1e-6
+    assert np.linalg.norm(mol.atom_coords()[0] - initial[0]) > 1e-3
+    grad = _geometry._state_gradient(opt.td_opt, opt.history[-1].state)
+    # Only carbon can move, so its full gradient must match the projected maximum.
+    assert opt.history[-1].gmax == pytest.approx(np.linalg.norm(grad[0]), abs=1e-8)
+
+
+def test_set_distance(tmp_path):
+    pytest.importorskip("geometric")
+    path = tmp_path / "constraints.txt"
+    path.write_text("$set\ndistance 1 2 1.12\n$end\n")
+    opt = GeometryOptimizer(_response(), constraints=str(path))
+    coords = opt.kernel().atom_coords(unit="Angstrom")
+    assert opt.converged and opt.history[0].cmax > 0.01
+    assert np.linalg.norm(coords[0] - coords[1]) == pytest.approx(1.12, abs=1e-6)
+
+
+@pytest.mark.parametrize("text", ["$freeze\n$end", "$scan\ndistance 1 2 1.0 1.1 2\n$end"])
+def test_invalid_constraints(tmp_path, text):
+    pytest.importorskip("geometric")
+    path = tmp_path / "constraints.txt"
+    path.write_text(text)
+    opt = GeometryOptimizer(_response(), constraints=path)
+    with pytest.raises(ValueError, match="No constraints|Unsupported section"):
+        opt.kernel()
+    assert not opt.history
+
+
 def test_rejected_step_does_not_change_root_or_guess(monkeypatch):
     pytest.importorskip("geometric")
 

@@ -78,6 +78,38 @@ Only accepted geometries enter the XYZ file and `history`. The step table report
 
 Both optimizers reuse the last accepted SCF density by default. Set `reuse_td_guess=True` to augment the default Davidson guesses with projected amplitudes. This is enabled by default for single-state optimization and optional for MECI. The extra vectors can increase work per iteration. Both guesses are skipped above `scf_guess_max_step` (default maximum atomic displacement of 0.25 Bohr). If a reused guess fails to converge, the solver retries with its standard guess.
 
+### Constrained optimization
+
+Pass `constraints="constraints.txt"` to `GeometryOptimizer` to use a [geomeTRIC constraint file](https://geometric.readthedocs.io/en/latest/constraints.html). Atom numbers start at 1 in the input geometry. For example, if atoms 1–30 are the active region and 31–120 are the surrounding matrix, freeze the matrix at its initial coordinates with this file.
+
+```text
+$freeze
+xyz 31-120
+$end
+```
+
+Use `$set` with a target value to constrain a distance (Å), angle or dihedral (degrees). For example, `distance 1 2 1.12` under `$set` targets 1.12 Å. The single-state optimizer accepts one set of targets per run and rejects `$scan` and `$options`. Omit `constraints` for an unconstrained run.
+
+Constrained steps report projected gradients and the maximum absolute constraint error (`step.cmax`, Å or degrees). geomeTRIC enforces constraints precisely once all errors are within 0.1 Bohr or radians. Check the final error and `opt.converged` before using the geometry.
+
+### D3 dispersion in single-state optimization
+
+Install `pyscf-dispersion` and set `mf.disp` before the first SCF calculation. Use `"d3zero"` for D3(0) or `"d3bj"` for D3(BJ). Match the damping model to the reference calculation. Both work with the same constraint files.
+
+```python
+mf = dft.ROKS(mol, xc="pbe0").density_fit()  # build mol with basis="def2-tzvp"
+mf.disp = "d3zero"
+mf.kernel()
+assert mf.converged
+td = XTDA(mf)
+td.kernel(nstates=3)
+opt = GeometryOptimizer(td, state=1, constraints="constraints.txt")
+mol_opt = opt.kernel()
+assert opt.converged
+```
+
+At each geometry, PySCF includes the state-independent dispersion energy in `mf.e_tot`. The log lists this contribution as `E(disp)`. The total energy is `mf.e_tot + td.e[state - 1]`. The single-state optimizer adds the dispersion derivative to the XTDDFT gradient before constraint projection. A standalone `td.nuc_grad_method(...).kernel()` still returns the gradient without D3.
+
 ## Single-Ended MECI Optimization
 
 `XTDDFT.XTDDFT.optimize.MECI.MECI` optimizes Minimum Energy Conical Intersections directly from a completed molecular CPU or GPU response object (inheriting the analytic gradient `SA=0` or `SA=3` restriction for restricted `XSF_TDA_down`):

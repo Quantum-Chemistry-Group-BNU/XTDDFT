@@ -31,6 +31,7 @@ class GeometryStep:
     gmax: float
     drms: float
     dmax: float
+    cmax: float = np.nan
 
 
 class GeometryOptimizer(_GeometrySolver):
@@ -40,12 +41,18 @@ class GeometryOptimizer(_GeometrySolver):
     amplitude overlap with the last accepted root among the computed roots.
     Otherwise follow a fixed energy index. Both guesses use the maximum atomic
     displacement cutoff in Bohr. Displacement convergence thresholds are in Å.
+    As in PySCF, constraints is a geomeTRIC file path ($freeze and $set,
+    one-based atom indices). Constrained steps report projected gradients
+    and the maximum constraint violation in Å or degrees.
+    Set mf.disp (e.g. 'd3zero' or 'd3bj') before SCF. The reference energy
+    includes dispersion and the optimizer adds its gradient before projection.
     """
 
     def __init__(self, td, state=1, *, track_states=True, buffer_states=2,
                  max_steps=50, conv_energy=1e-6, conv_grms=3e-4, conv_gmax=4.5e-4,
                  conv_drms=1.2e-3, conv_dmax=1.8e-3, reuse_scf_guess=True,
-                 reuse_td_guess=True, scf_guess_max_step=0.25, trajectory_file=None):
+                 reuse_td_guess=True, scf_guess_max_step=0.25, trajectory_file=None,
+                 constraints=None):
         self.state = _positive_integer(state, "state")
         _validate_gradient_solution(td, self.state)
         _check_solution(td, self.state)
@@ -66,6 +73,7 @@ class GeometryOptimizer(_GeometrySolver):
         self.reuse_td_guess = reuse_td_guess
         self.scf_guess_max_step = scf_guess_max_step
         self.trajectory_file = Path(trajectory_file) if trajectory_file is not None else None
+        self.constraints = Path(constraints) if constraints is not None else None
         self.thresholds = dict(energy=conv_energy, grms=conv_grms, gmax=conv_gmax,
                                drms=conv_drms, dmax=conv_dmax)
         if any(not np.isfinite(x) or x <= 0 for x in self.thresholds.values()):
@@ -102,7 +110,14 @@ class GeometryOptimizer(_GeometrySolver):
             if overlap < 0.5:
                 logger.warn(self, "Weak root overlap %.4f, check the target state", overlap)
         start = perf_counter()
+        with_disp = td.mf.do_disp()
+        if with_disp != ("dispersion" in td.mf.scf_summary):
+            raise ValueError("Set dispersion before SCF and rerun the reference and response calculations")
         grad = _state_gradient(td, state)
+        if with_disp:
+            # Only the dispersion derivative is missing. GPU ROKS may lack a full gradient driver.
+            from pyscf.grad.rhf import GradientsBase
+            grad += GradientsBase(td.mf).get_dispersion()
         self.timings["gradient"].append(perf_counter() - start)
         if grad.shape != (self.mol.natm, 3) or not np.isfinite(grad).all():
             raise RuntimeError("Invalid excited-state gradient")
@@ -131,9 +146,15 @@ class GeometryOptimizer(_GeometrySolver):
         rows = [f"\n===== Geometry Step {rec.step}   Root {state}   |Overlap| {score}   E {opt.E:.12f} Ha =====",
                 f" E(SCF)={float(td.mf.e_tot):.12f} Ha    omega[{state}]={float(td.e[state - 1]):.12f} Ha",
                 " Item                           Value      Threshold     Converged?"]
+        if "dispersion" in td.mf.scf_summary:
+            rows.insert(2, f" E(disp)={float(td.mf.scf_summary['dispersion']):.12f} Ha (included in E(SCF))")
         labels = ("|Energy change| (Ha)", "RMS gradient (Ha/Bohr)", "Max gradient (Ha/Bohr)",
                   "RMS displacement (Å)", "Max displacement (Å)")
-        for label, value, limit in zip(labels, (abs(de), grms, gmax, drms, dmax), self.thresholds.values()):
+        checks = list(zip(labels, (abs(de), grms, gmax, drms, dmax), self.thresholds.values()))
+        if opt.IC.haveConstraints():
+            rec.cmax = opt.IC.maxConstraintViolation(opt.X)
+            checks.append(("Max constraint (Å/deg)", rec.cmax, opt.params.Convergence_cmax))
+        for label, value, limit in checks:
             if np.isfinite(value):
                 rows.append(f" {label:24s} {value:13.6e}  {limit:13.6e}     {'YES' if value < limit else 'NO'}")
             else:
@@ -163,9 +184,26 @@ class GeometryOptimizer(_GeometrySolver):
 
         engine = Engine(self)
         engine.M.build_topology()
-        ic = DelocalizedInternalCoordinates(engine.M, build=True, connect=False, addcart=False)
+        constraints = targets = None
+        if self.constraints is not None:
+            from geometric.prepare import parse_constraints
+
+            text = self.constraints.read_text(encoding="utf-8")
+            for line in text.splitlines():
+                section = line.partition("#")[0].strip().lower()
+                if section.startswith("$") and section not in ("$freeze", "$set", "$end"):
+                    raise ValueError(f"Unsupported section {section}. Use $freeze or $set for one optimization.")
+            constraints, (targets,) = parse_constraints(engine.M, text)
+            if not constraints:
+                raise ValueError(f"No constraints found in {self.constraints}")
+            logger.note(self, "Constraints from %s (projected gradients)", self.constraints)
+        # Keep constrained primitives explicit so frozen-atom forces cannot bias free atoms.
+        ic = DelocalizedInternalCoordinates(engine.M, build=True, connect=False, addcart=False,
+                                           constraints=constraints, cvals=targets,
+                                           conmethod=1 if constraints else 0)
         # geomeTRIC checks maxiter before rejection. Let the last trial finish its acceptance test.
-        params = OptParams(maxiter=self.max_steps + 1,
+        # Enforce frozen coordinates precisely once within 0.1 Bohr/radian of all targets.
+        params = OptParams(maxiter=self.max_steps + 1, enforce=0.1 if constraints else 0.0,
                            **{"convergence_" + k: v for k, v in self.thresholds.items()})
         with TemporaryDirectory(dir=lib.param.TMPDIR) as work:
             opt = Optimizer(self.mol.atom_coords().ravel(), engine.M, ic, engine, work,

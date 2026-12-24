@@ -146,6 +146,34 @@ msgstr "激发态几何优化"
 msgid "Run the molecular response calculation first. Install geomeTRIC with `pip install geometric` for single-state optimization. See `examples/molecule/opt_geometry.py` for the full example."
 msgstr "先完成分子响应计算。单态优化需要通过 `pip install geometric` 安装 geomeTRIC。完整示例见 `examples/molecule/opt_geometry.py`。"
 
+#: ../../source/guide/gradients_meci.md:81
+msgid "Constrained optimization"
+msgstr "限制性优化"
+
+#: ../../source/guide/gradients_meci.md:83
+msgid "Pass `constraints=\"constraints.txt\"` to `GeometryOptimizer` to use a [geomeTRIC constraint file](https://geometric.readthedocs.io/en/latest/constraints.html). Atom numbers start at 1 in the input geometry. For example, if atoms 1–30 are the active region and 31–120 are the surrounding matrix, freeze the matrix at its initial coordinates with this file."
+msgstr "向 `GeometryOptimizer` 传入 `constraints=\"constraints.txt\"` 即可使用 [geomeTRIC 约束文件](https://geometric.readthedocs.io/en/latest/constraints.html)。原子按输入构型中的顺序从 1 开始编号。例如，若 1–30 号原子为活性区，31–120 号原子为周围基质，以下文件可将基质固定在初始坐标。"
+
+#: ../../source/guide/gradients_meci.md:91
+msgid "Use `$set` with a target value to constrain a distance (Å), angle or dihedral (degrees). For example, `distance 1 2 1.12` under `$set` targets 1.12 Å. The single-state optimizer accepts one set of targets per run and rejects `$scan` and `$options`. Omit `constraints` for an unconstrained run."
+msgstr "在 `$set` 下指定距离（Å）、键角或二面角（度）的目标值。例如，`distance 1 2 1.12` 将 1、2 号原子的距离约束为 1.12 Å。单态优化器每次运行接受一组目标值，不支持 `$scan` 或 `$options`。省略 `constraints` 即可进行无约束优化。"
+
+#: ../../source/guide/gradients_meci.md:93
+msgid "Constrained steps report projected gradients and the maximum absolute constraint error (`step.cmax`, Å or degrees). geomeTRIC enforces constraints precisely once all errors are within 0.1 Bohr or radians. Check the final error and `opt.converged` before using the geometry."
+msgstr "限制性优化的每一步都会报告投影梯度和最大绝对约束偏差（`step.cmax`，单位为 Å 或度）。所有偏差均在 0.1 Bohr 或弧度以内时，geomeTRIC 会启用精确约束。使用优化构型前，请检查最终偏差和 `opt.converged`。"
+
+#: ../../source/guide/gradients_meci.md:95
+msgid "D3 dispersion in single-state optimization"
+msgstr "单态几何优化中的 D3 色散修正"
+
+#: ../../source/guide/gradients_meci.md:97
+msgid "Install `pyscf-dispersion` and set `mf.disp` before the first SCF calculation. Use `\"d3zero\"` for D3(0) or `\"d3bj\"` for D3(BJ). Match the damping model to the reference calculation. Both work with the same constraint files."
+msgstr "安装 `pyscf-dispersion`，在首次 SCF 计算前设置 `mf.disp`。D3(0) 使用 `\"d3zero\"`，D3(BJ) 使用 `\"d3bj\"`。请按参考计算选择阻尼模型。两者均可使用相同的约束文件。"
+
+#: ../../source/guide/gradients_meci.md:111
+msgid "At each geometry, PySCF includes the state-independent dispersion energy in `mf.e_tot`. The log lists this contribution as `E(disp)`. The total energy is `mf.e_tot + td.e[state - 1]`. The single-state optimizer adds the dispersion derivative to the XTDDFT gradient before constraint projection. A standalone `td.nuc_grad_method(...).kernel()` still returns the gradient without D3."
+msgstr "PySCF 在每个构型的 `mf.e_tot` 中计入与电子态无关的色散能。日志用 `E(disp)` 单独列出这一项。激发态总能量为 `mf.e_tot + td.e[state - 1]`。单态优化器在约束投影前将色散梯度加到 XTDDFT 梯度中。单独调用 `td.nuc_grad_method(...).kernel()` 得到的梯度仍不含 D3。"
+
 #: ../../source/guide/gradients_meci.md:64
 msgid "Single-Ended MECI Optimization"
 msgstr "单端 MECI 优化"
