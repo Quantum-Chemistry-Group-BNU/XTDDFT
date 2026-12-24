@@ -124,6 +124,72 @@ conventional SF-TDA space; restricted `SA>0` calculations project out the
 $S_-|\Phi_0\rangle$ reference component. Pass `remove=True` or `False`
 to override this default.
 
+## Direct spin-spin contribution to zero-field splitting
+
+Use a converged molecular ROHF/ROKS reference or a completed restricted
+`XTDA`, `SF_TDA_up`, or `XSF_TDA_down` calculation. For XSF use `SA=3` and
+`remove=True`. See [the four-branch example](examples/molecule/run_ssc.py).
+
+```python
+from XTDDFT.XTDDFT.ssc import SSC
+
+ground = SSC(mf)
+ground.kernel()
+excited = SSC(td)
+tensor = excited.kernel()  # use kernel(state=1) to select the first excited root
+print(excited.states, excited.D, excited.E, excited.axes)
+```
+
+`SSC(obj)` follows the project backend. Pass `backend="cpu"` or
+`backend="gpu"` to override it. The GPU path uses four-centre Rys
+derivatives from GPU4PySCF (tested with 1.7.0 and 1.9.4) and requires one visible
+CUDA device. Both paths return NumPy arrays.
+
+Each root retains all configuration interference terms. The calculation
+uses real spatial orbitals and excludes SOC and coupling
+between electronic roots. The Cartesian tensor has shape `(nroots, 3, 3)`,
+including for the reference (state 0). Tensor elements and D, E are in
+cm⁻¹. Columns of `axes` form a right-handed frame ordered by increasing
+absolute principal value. With this choice, D = 3Z/2 and E = (X − Y)/2.
+For S below 1 the tensor vanishes and axes are undefined (NaN).
+
+## Zero-field splitting from SOC and SSC
+
+Use a completed molecular `SOCSI` calculation. The default includes the
+target root's direct SSC and all SOC couplings in the retained SI space.
+See the [O₂ example](examples/molecule/run_zfs.py) for separate SOC and SSC runs.
+
+```python
+from XTDDFT.XTDDFT.soc import SOCSI
+from XTDDFT.XTDDFT.ssc import ZFS
+
+soc = SOCSI(mf, nstates=(8, 8, 4), cal_osc=False)
+soc.kernel(printnum=0)
+zfs = ZFS(soc)
+tensor = zfs.kernel()                  # reference, state 0
+print(zfs.D, zfs.E, zfs.axes, zfs.levels)
+tensor = zfs.kernel("|So>", state=1)   # first XTDA root
+```
+
+`ZFS(soc)` inherits the backend of `SOCSI`. For example, use
+`ZFS(soc, backend="cpu")` to compute SSC and solve the joint matrix on
+the CPU with existing GPU SOC results. The GPU path uses CuPy for joint
+matrices of dimension 256 or larger. Projection stays on the CPU.
+Run the single-GPU example with
+`CUDA_VISIBLE_DEVICES=0 XTDDFT_BACKEND=gpu python examples/molecule/run_zfs.py`.
+
+The excited blocks are `|S->` (XSF), `|So>` (XTDA) and `|S+>` (UP).
+For several targets, use `zfs.kernel(ssc="all")` to include each root's
+own SSC block, then `zfs.project("|So>", state=1)` to reuse the eigensystem.
+Direct SSC between different roots is excluded. Use `ssc=None` for SOC
+alone or `include_soc=False` for SSC alone.
+
+The full SI spectrum `e` is in Hartree. For the selected multiplet,
+`levels` gives the relative splittings in cm⁻¹. The 3×3 tensor, D and E
+are in cm⁻¹ and use the SSC axis convention. Check `weights` for mixing
+with other roots and `residual` for splitting beyond the rank-two fit.
+Compare increasing root counts to check convergence.
+
 ## Transition densities, dipoles, and NTOs
 
 For a completed `XTDA` calculation, state 0 denotes the reference and
