@@ -1194,13 +1194,17 @@ class XTDDFT_base:
             self._fock_mo = _get_mo_fock(self.mf, self.mo_coeff, self.mo_occ)
         return self._fock_mo
 
-    def nuc_grad_method(self, state=1):
+    def nuc_grad_method(self, state=1, *, engine="manual", grid_response=False):
         """Create an analytic excited-state nuclear gradient driver.
 
         Parameters
         ----------
         state : int, default=1
             One-based excited-state index (``1`` selects the lowest excited root).
+        engine : {"manual", "ad"}
+            Hand-written gradient or static automatic differentiation.
+        grid_response : bool
+            Include moving Becke grids in the AD response.
 
         Returns
         -------
@@ -1208,30 +1212,101 @@ class XTDDFT_base:
             Configured nuclear gradient driver whose ``kernel()`` method returns
             the nuclear gradient array of shape ``(natm, 3)`` in Hartree/Bohr.
         """
-        from .grad import nuc_grad_method
-        return nuc_grad_method(self, state=state)
+        if not isinstance(grid_response, (bool, np.bool_)):
+            raise TypeError("grid_response must be a boolean")
+        if engine == "manual" and not grid_response:
+            from .grad import nuc_grad_method
+            return nuc_grad_method(self, state=state)
+        from .properties import StateProperty
+        return StateProperty(self, "gradient", state, engine, grid_response)
 
-    def nac_method(self, pairs=(0, 1), step=1e-4, align_threshold=0.5):
-        """Create a central finite-difference non-adiabatic coupling driver.
+    def hessian_method(self, state=1, *, engine="ad", grid_response=False):
+        """Return a driver for the total (3N, 3N) energy Hessian of one root."""
+        from .properties import StateProperty
+        return StateProperty(self, "hessian", state, engine, grid_response)
 
-        Parameters
-        ----------
-        pairs : tuple of int or sequence of tuple of int, default=(0, 1)
-            Physical state pairs ``(i, j)`` where ``0`` denotes the reference
-            ground state and ``1, 2, ...`` denote excited roots.
-        step : float, default=1e-4
-            Cartesian nuclear displacement step size in Angstrom.
-        align_threshold : float, default=0.5
-            Minimum absolute overlap required to match displaced orbitals and
-            excitation vectors to the reference geometry.
+    def nac_grad_method(self, pairs, *, engine="ad", grid_response=False):
+        """Return a driver for the (3N, 3N) Jacobian of each NAC vector."""
+        from .properties import PairProperty
+        return PairProperty(self, "nac_gradient", pairs, engine, grid_response)
 
-        Returns
-        -------
-        XTDDFT.XTDDFT.nac.nac.NAC
-            Finite-difference derivative coupling driver in ``bohr^-1``.
+    def transition_dipole_method(self, pairs, *, engine="manual"):
+        """Return a driver for the three length-gauge components of each requested pair."""
+        from .properties import PairProperty
+        return PairProperty(self, "transition_dipole", pairs, engine, False)
+
+    def transition_dipole_grad_method(self, pairs, *, engine="ad", grid_response=False):
+        """Return a driver for the (N, 3, 3) nuclear derivative of each transition dipole."""
+        from .properties import PairProperty
+        return PairProperty(self, "dipole_gradient", pairs, engine, grid_response)
+
+    def property_method(self, properties, *, states=None, pairs=None, engine="ad", grid_response=False):
+        """Build a joint property driver. Its kernel returns results by property and state or pair."""
+        from .properties import PropertyDriver
+        return PropertyDriver(self, properties, states=states, pairs=pairs,
+                              engine=engine, grid_response=grid_response)
+
+    def nac_method(self, pairs=(0, 1), step=1e-4, align_threshold=0.5, *,
+                   engine="fd", grid_response=False):
+        """Build a NAC driver. Its kernel returns a dict keyed by state pairs.
+
+        The historical default ``engine="fd"`` takes central differences with
+        ``step`` in Angstrom and matches roots above ``align_threshold``.
+        Choose ``"manual"`` or ``"ad"`` for analytic vectors in bohr⁻¹.
+        State 0 denotes the reference and positive labels start at 1.
         """
-        from .nac import NAC
-        return NAC(self, pairs, step, align_threshold)
+        if not isinstance(grid_response, (bool, np.bool_)):
+            raise TypeError("grid_response must be a boolean")
+        if engine == "fd":
+            from .nac import NAC
+            if grid_response:
+                raise ValueError("grid_response is an analytic AD option")
+            return NAC(self, pairs, step, align_threshold)
+        if step != 1e-4 or align_threshold != 0.5:
+            raise ValueError("step and align_threshold apply only to engine='fd'")
+        if engine == "manual":
+            from .nac import analytic_nac_driver
+            if grid_response:
+                raise NotImplementedError("Moving grids require engine='ad'")
+            driver = analytic_nac_driver(self)
+            if driver is None:
+                raise NotImplementedError("No manual analytic NAC for this reference and solver")
+            return driver(self, pairs=pairs)
+        from .properties import AdNAC
+        return AdNAC(self, "nac", pairs, engine, grid_response)
+
+    def analytic_gradient(self, state=1, *, program=None):
+        """Total open-shell gradient from one fixed-grid static adjoint."""
+        from .ad_property.molecular import analytic_pair
+
+        return analytic_pair(self, state, program=program)
+
+    def analytic_pair(self, i, j, *, program=None, use_etfs=False):
+        """Fixed-grid open-shell adjoints. Return (gradient_i, gradient_j, NAC_ij)."""
+        from .ad_property.molecular import analytic_pair
+
+        return analytic_pair(self, i, j, program=program, use_etfs=use_etfs)
+
+    def analytic_nac(self, i, j, *, program=None, use_etfs=False):
+        """Return the fixed-grid NAC vector in Bohr^-1 using one off-diagonal adjoint."""
+        from .ad_property.molecular import analytic_pair
+
+        return analytic_pair(self, i, j, program=program, use_etfs=use_etfs, nac_only=True)
+
+    def analytic_derivatives(self, nstates=None, *, order=2, ground=None, program=None, refine=None,
+                             grid_response=None):
+        """Evaluate molecular responses for the first nstates isolated roots.
+
+        Run kernel() first. Order 1 gives total energy gradients, NAC vectors
+        and transition dipoles with nuclear derivatives. Order 2 also gives
+        Hessians and NAC Jacobians. State 0 is the reference in pair queries.
+        The default DFT grid is fixed. Set grid_response=True for moving
+        atom-centered Becke grids, or inherit the supplied ground response.
+        This dense solver uses atomic units.
+        """
+        from .ad_property.molecular import Derivatives
+        return Derivatives(self, nstates, order=order, ground=ground, program=program, refine=refine,
+                           grid_response=grid_response)
 
     def get_Amat(self):  # 完整的A矩阵
         raise NotImplementedError

@@ -145,6 +145,14 @@ def test_gpu_z_response_batches(gpu, monkeypatch):
     result = _z_response(single, dm[:, :1], left[:, :1], right)
     gpu.testing.assert_array_equal(result, dm[:, :1])
 
+    def one_adjoint(part):
+        assert not part.z_split and part.mo1.shape == left[:, :1].shape
+        x = part.mo1 @ part.occ_coeff[:, None].swapaxes(-1, -2)
+        return x + x.swapaxes(-1, -2)
+
+    result = _z_response(one_adjoint, dm[:, :1], left[:, :1], right, batched=True)
+    gpu.testing.assert_array_equal(result, dm[:, :1])
+
 
 def test_gpu_direct_derivative_batches(gpu, monkeypatch):
     from gpu4pyscf.grad import tdrhf
@@ -188,7 +196,7 @@ def test_gpu_sc_jk_derivatives(gpu, fitted):
         mf.with_df.build()
     else:
         from gpu4pyscf.grad.tduks import Gradients
-    td = SimpleNamespace(base=SimpleNamespace(_scf=mf), auxbasis_response=True)
+    td = SimpleNamespace(base=SimpleNamespace(_scf=mf), auxbasis_response=True, verbose=mf.verbose)
     a, b, x, y = gpu.asarray(np.random.default_rng(101).normal(size=(4, 2, mol.nao, mol.nao)) * .2)
     r = a @ a.swapaxes(-1, -2)
     z = (b + b.swapaxes(-1, -2)) * .5
@@ -209,6 +217,10 @@ def test_gpu_sc_jk_derivatives(gpu, fitted):
         expected += jk_energies_per_atom(mf, [list(delta)], [0.], [-4.], hermi=1, sum_results=True)
         actual = sc_jk_derivatives(td, r, z, [[d, d.T] for d in x], hyb, alpha, omega, delta)
         np.testing.assert_allclose(asnumpy(actual), asnumpy(expected), atol=1e-9, rtol=1e-10)
+        if fitted:
+            paired = sc_jk_derivatives(td, r, z, [[d, d.T] for d in x], hyb, alpha, omega, delta,
+                                       occupied=tuple(a))
+            np.testing.assert_allclose(asnumpy(paired), asnumpy(expected), atol=1e-9, rtol=1e-10)
 
 
 def test_gpu_xsf_direct_diagonal(gpu, monkeypatch):
@@ -397,6 +409,51 @@ def test_gpu_transition_response(gpu, monkeypatch, solver, reference):
     ref, expected = build()
     gpu.testing.assert_allclose(diag, expected, atol=1e-10, rtol=0)
     gpu.testing.assert_allclose(actual, ref(z), atol=1e-8, rtol=0)
+
+
+def test_gpu_df_long_range_response(gpu):
+    # CAM 的长程度量正定，最小本征值约为 3e-12。提前截断会改变 SCF 所用的 RI 近似。
+    mol = gto.M(atom=ATOM, basis="sto-3g", spin=2, verbose=0)
+    mf = dft.ROKS(mol, xc="cam-b3lyp").to_gpu().density_fit(auxbasis="weigend")
+    mf.grids.level = 0
+    mf.small_rho_cutoff = 0
+    mf.direct_scf_tol = 1e-16
+    mf.run(conv_tol=1e-12, conv_tol_grad=2e-11)
+    assert mf.converged
+    for solver in (XTDA, SF_TDA_up):
+        td = solver(mf, method=0, davidson=False)
+        td.kernel(nstates=2)
+        result = td.analytic_derivatives(1, order=1)
+        grad = td.nuc_grad_method(state=1)
+        grad.cphf_conv_tol = 1e-12
+        np.testing.assert_allclose(asnumpy(grad.kernel()), asnumpy(result.gradient[0]), atol=1e-9, rtol=0)
+
+
+def test_gpu_df_nac_small_response(gpu):
+    from XTDDFT.XTDDFT.base import mf_info
+    from XTDDFT.utils.nac_tools import _gpu_eri_terms, _nac_reference_response
+
+    mol = gto.M(atom=ATOM, basis="sto-3g", spin=2, verbose=0)
+    mf = dft.ROKS(mol, xc="HF").to_gpu().density_fit(auxbasis="weigend")
+    mf.run(conv_tol=1e-11)
+    assert mf.converged
+    dm = gpu.asarray(np.random.default_rng(73).normal(size=(2, mol.nao, mol.nao)))
+    dm += dm.transpose(0, 2, 1).copy()
+    scale = 1e-12
+    response = nac_roks_xsf._hf_response(mf, dm)
+    j, k = mf.get_jk(mol, dm, hermi=1)
+    gpu.testing.assert_allclose(response, j.sum(axis=0) - k, atol=1e-11, rtol=0)
+    small = nac_roks_xsf._hf_response(mf, scale * dm)
+    np.testing.assert_allclose(asnumpy(small / scale), asnumpy(response), atol=1e-11, rtol=0)
+    _, occ, coeff = mf_info(mf)
+    apply = _nac_reference_response(None, mf, coeff, occ)[0]
+    np.testing.assert_allclose(asnumpy(apply(scale * dm) / scale), asnumpy(response), atol=1e-11, rtol=0)
+
+    def exchange(factor):
+        return _gpu_eri_terms(mf, [(dm[:1], factor * dm[1:], (0., 1., 1.), 1.)])
+
+    np.testing.assert_allclose(exchange(scale) / scale, exchange(1.), atol=1e-11, rtol=0)
+    np.testing.assert_array_equal(exchange(0.), 0.)
 
 
 def test_gpu_df_transition_derivatives(gpu, monkeypatch):
@@ -756,7 +813,9 @@ def test_gpu_joint_z(gpu, reference, solver, driver, method, xc, fitted, monkeyp
     if fitted:
         mf = mf.density_fit()
     mf.grids.level = 1
-    mf.run(conv_tol=1e-11)
+    # 手写 UKS 梯度取轨道能量，AD 使用完整 Fock。二者的比较需要轨道也收敛。
+    mf.run(conv_tol=1e-11, conv_tol_grad=1e-11, max_cycle=200)
+    assert mf.converged
     options = {} if solver is XTDA else dict(collinear_samples=12 * method)
     td = solver(mf, method=method, davidson_backend="gpu", davidson_verbose=False, **options)
     td.kernel(nstates=3)
@@ -805,7 +864,24 @@ def test_gpu_joint_z(gpu, reference, solver, driver, method, xc, fitted, monkeyp
     np.testing.assert_allclose(joint, (gradients[1], gradients[0], -d), atol=2e-8, rtol=2e-7)
     assert not hasattr(td, "_meci_xc_blocks")
     # 两个态的 LL、RR 与 NAC 的 LR 共用第一轮，三个 Z 共用第二轮。
-    assert passes == ["spin_conserving" if solver is XTDA else "spin_flip", "longitudinal"]
+    expected_passes = ["spin_conserving" if solver is XTDA else "spin_flip", "longitudinal"]
+    assert passes == expected_passes
+    if fitted:
+        passes.clear()
+        with patch.object(nac_roks_xsf, "_delta_weights", side_effect=AssertionError("manual weights")), \
+             patch.object(nac_roks_xsf, "_delta_q", side_effect=AssertionError("manual response")):
+            actual = td.analytic_pair(2, 1, use_etfs=bool(method))
+            assert passes == expected_passes
+            passes.clear()
+            single = td.analytic_gradient(state=1)
+            assert passes == expected_passes
+            passes.clear()
+            nac = td.analytic_nac(2, 1, use_etfs=bool(method))
+            assert passes == expected_passes
+        assert all(isinstance(a, gpu.ndarray) for a in actual)
+        np.testing.assert_allclose(gpu.stack(actual).get(), joint, atol=2e-8, rtol=2e-7)
+        np.testing.assert_allclose(single.get(), gradients[0], atol=1e-8, rtol=1e-8)
+        np.testing.assert_allclose(nac.get(), -d, atol=2e-8, rtol=2e-7)
     if solver is XSF_TDA_down and reference is dft.ROKS and method == 0:
         # 进入 GP 时应直接使用联合结果，不能再单独计算一次 NAC。
         monkeypatch.setattr(driver, "kernel", lambda self: pytest.fail("duplicate NAC"))
@@ -817,3 +893,116 @@ def test_gpu_joint_z(gpu, reference, solver, driver, method, xc, fitted, monkeyp
         assert rec.bp_source == "analytic"
     td._reset_results()
     assert td._hf_fock_mo is None
+
+
+@pytest.fixture
+def gpu_ad_si(gpu):
+    pytest.importorskip("gpu4pyscf.dft.libxc4")
+    from XTDDFT.XTDDFT.soc import SOCSI
+
+    mol = gto.M(atom=ATOM, basis="def2-svp", spin=2, verbose=0)
+    mf = dft.ROKS(mol, xc="pbe0").to_gpu().density_fit(auxbasis="weigend")
+    mf.grids.level = 0
+    mf.run(conv_tol=1e-12, conv_tol_grad=1e-10, direct_scf_tol=1e-16, max_cycle=180)
+    assert mf.converged
+    si = SOCSI(mf, nstates=(3, 3, 3), cal_osc=False, backend="gpu", davidson_backend="gpu",
+               xsf_kwargs={"SA": 3, "delta_a_diag_method": "df"}, davidson_verbose=False)
+    si.kernel(printnum=0)
+    return si
+
+
+def test_gpu_ad_properties(gpu, gpu_ad_si, tmp_path, monkeypatch):
+    """The packed two-root GPU solver must agree with the full molecular response."""
+    from XTDDFT.XTDDFT.ad_property import gpu_derivatives
+
+    si = gpu_ad_si
+    mf = si.mf
+    monkeypatch.chdir(tmp_path)
+    original = mf.mo_coeff.copy()
+    with pytest.raises(ValueError, match="Duplicate"):
+        gpu_derivatives(si.xtda, si.xtda)
+    fast = gpu_derivatives(si.xtda, si.sf, si.xsf)
+    separate = gpu_derivatives(si.xsf, pair_batch=False, with_soc=False)
+    assert set(separate) == {"xsf"}
+    for a, b in zip(separate["xsf"], fast["xsf"]):
+        gpu.testing.assert_allclose(a, b, rtol=0, atol=1e-9)
+    gpu.testing.assert_array_equal(mf.mo_coeff, original)
+    assert not list(tmp_path.iterdir())
+
+    responses = {}
+    ground = None
+    for key in ("xtda", "sf", "xsf"):
+        td = getattr(si, key)
+        ref = responses[key] = td.analytic_derivatives(3, ground=ground)
+        ground = ref.ground
+        expected = (ref.omega[:2], ref.gradient[:2], ref.hessian[:2],
+                    *ref.nac(1, 2), *ref.transition_dipole(1, 2))
+        for field, value in zip(fast[key]._fields, expected):
+            gpu.testing.assert_allclose(getattr(fast[key], field), value, rtol=0,
+                                        atol=1e-8 if field == "nac_gradient" else 1e-9,
+                                        err_msg=f"{key} {field}")
+
+    # Keep two roots per multiplet and all three spin projections of the reference.
+    idx = gpu.asarray(np.r_[0:2, 3:6, np.arange(6, 30).reshape(-1, 3)[:, :2].ravel()])
+    full = si.analytic_derivatives(responses=responses)
+    for field in ("hso", "gradient"):
+        target = getattr(full, field)[..., idx[:, None], idx]
+        gpu.testing.assert_allclose(getattr(fast["soc"], field), target, rtol=0, atol=1e-10)
+
+
+def test_gpu_property_driver(gpu, gpu_ad_si, monkeypatch):
+    """Single requests contract just the required pairs. Joint requests share the reference."""
+    from XTDDFT.XTDDFT.ad_property.gpu import nuclear
+    from XTDDFT.XTDDFT.ad_property.molecular import Ground
+    from XTDDFT.XTDDFT.properties import PropertyDriver
+
+    si = gpu_ad_si
+    solvers = [si.xtda, si.sf, si.xsf]
+    names = ("gradient", "hessian", "nac", "nac_gradient", "transition_dipole", "dipole_gradient",
+             "soc", "soc_gradient")
+    ref = si.xsf.analytic_derivatives(2)
+    dnac = ref.nac(2, 1, use_etfs=True)[1]
+    contractions = []
+    original = nuclear.frozen
+
+    def record(op, pairs, *args, **kwargs):
+        contractions.append(pairs)
+        return original(op, pairs, *args, **kwargs)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unexpected dense orbital response")
+
+    monkeypatch.setattr(nuclear, "frozen", record)
+    monkeypatch.setattr(Ground, "__init__", unexpected)
+    data = PropertyDriver(solvers, names, states=(2, 1), pairs=[(1, 2), (2, 1)]).kernel()
+    assert contractions == [((1, 1), (0, 0), (0, 1))] * 3
+    contractions.clear()
+    assert set(data) == {"xtda", "sf", "xsf", "soc", "soc_gradient"}
+    for key, td in zip(("xtda", "sf", "xsf"), solvers):
+        block = data[key]
+        assert set(block) == set(names[:6])
+        for name in names[2:6]:
+            sign = -1 if name.startswith("nac") else 1
+            gpu.testing.assert_allclose(block[name][1, 2], sign * block[name][2, 1], rtol=0, atol=1e-10)
+        for engine in ("manual", "ad"):
+            joint = td.property_method(("gradient", "nac"), pairs=(2, 1), engine=engine).kernel()
+            for i in (1, 2):
+                gpu.testing.assert_allclose(joint["gradient"][i], block["gradient"][i], rtol=0, atol=1e-7)
+            gpu.testing.assert_allclose(joint["nac"][2, 1], block["nac"][2, 1], rtol=0, atol=1e-7)
+
+    subset = PropertyDriver(solvers, "soc_gradient", states=(1, 2)).kernel()
+    assert set(subset) == {"soc_gradient"}
+    gpu.testing.assert_allclose(subset["soc_gradient"], data["soc_gradient"], rtol=0, atol=1e-10)
+    dmu = si.sf.transition_dipole_grad_method((1, 2)).kernel()
+    gpu.testing.assert_allclose(dmu[1, 2], data["sf"]["dipole_gradient"][1, 2], rtol=0, atol=1e-9)
+    assert not contractions
+    h = si.xtda.hessian_method(state=2).kernel()
+    gpu.testing.assert_allclose(h, data["xtda"]["hessian"][2], rtol=0, atol=1e-9)
+    assert contractions.pop() == ((1, 1),)
+    derivative = si.xsf.nac_grad_method((2, 1)).kernel(use_etfs=True)
+    gpu.testing.assert_allclose(derivative[2, 1], dnac, rtol=0, atol=1e-8)
+    assert contractions.pop() == ((0, 1),)
+    partial = si.xtda.property_method(("hessian", "nac", "transition_dipole"), states=1, pairs=(1, 2)).kernel()
+    for name in ("nac", "transition_dipole"):
+        gpu.testing.assert_allclose(partial[name][1, 2], data["xtda"][name][1, 2], atol=1e-9, rtol=0)
+    assert contractions == [((0, 0),)]

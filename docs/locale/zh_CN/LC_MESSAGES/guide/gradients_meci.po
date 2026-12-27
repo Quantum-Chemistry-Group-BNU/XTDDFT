@@ -83,6 +83,16 @@ msgstr "解析激发态核梯度"
 msgid "Call `td.nuc_grad_method(state=...)` after `td.kernel()` with a **1-based** excited-state index:"
 msgstr "在执行 `td.kernel()` 之后，使用 **1-based**（从 1 开始计数）的激发态索引调用 `td.nuc_grad_method(state=...)`："
 
+#: ../../source/guide/gradients_meci.md:30
+msgid ""
+"The default `engine=\"manual\"` retains the hand-written gradient driver. Choose "
+"`engine=\"ad\"` to use static automatic differentiation on the same solver. The Hessian is the "
+"total energy Hessian in Hartree/bohr² with shape `(3N, 3N)`. To include grid and Becke weight "
+"derivatives, set `grid_response=True` on the AD driver."
+msgstr ""
+"默认 `engine=\"manual\"` 使用手写梯度。选用 `engine=\"ad\"` 可在同一求解器上使用静态自动微分。总能量 Hessian 形状为 `(3N, "
+"3N)`，单位为 Hartree/bohr²。AD 驱动可设置 `grid_response=True` 计入格点和 Becke 权重的导数。"
+
 #: ../../source/guide/gradients_meci.md:31
 msgid "A successful energy calculation does not guarantee that LibXC provides the derivatives needed for gradients. For example, if `pyscf.dft.libxc.max_deriv_order('hse06')` returns 2, a restricted ALDA0 spin-flip gradient can fail at weakly polarized grid points. Switching to COL changes the response model."
 msgstr "能量计算成功后，仍需确认 LibXC 是否提供梯度所需的导数。例如，若 `pyscf.dft.libxc.max_deriv_order('hse06')` 返回 2，限制性 ALDA0 自旋翻转梯度可能在弱极化格点上计算失败。改用 COL 会改变响应模型。"
@@ -146,6 +156,15 @@ msgstr "激发态几何优化"
 msgid "Run the molecular response calculation first. Install geomeTRIC with `pip install geometric` for single-state optimization. See `examples/molecule/opt_geometry.py` for the full example."
 msgstr "先完成分子响应计算。单态优化需要通过 `pip install geometric` 安装 geomeTRIC。完整示例见 `examples/molecule/opt_geometry.py`。"
 
+msgid "At each trial geometry, the optimizer selects the largest absolute overlap with the last accepted root after projecting its amplitudes into the new orbitals. This follows electronic character. Set `track_states=False` to follow a fixed energy index. Inspect the overlap near degeneracies, where a single root can be ambiguous."
+msgstr "每个试探构型都将上一接受步的振幅投影到新轨道，按重叠绝对值最大选择目标根，以追踪电子态性质。设置 `track_states=False` 可固定能量序号。近简并时单个根可能难以区分，需要检查重叠。"
+
+msgid "Only accepted geometries enter the XYZ file and `history`. The step table reports the root, overlap, energy change (Ha), RMS and maximum gradients (Ha/Bohr), and aligned RMS and maximum displacements (Å). Check `converged` before using the last energy. Use `td_opt` and `history[-1].state` for final properties."
+msgstr "仅接受的构型会写入 XYZ 和 `history`。逐步输出根序号、重叠、能量变化（Ha）、梯度均方根及最大值（Ha/Bohr）、对齐后的位移均方根及最大值（Å）。使用最终能量前应检查 `converged`。用 `td_opt` 和 `history[-1].state` 计算最终性质。"
+
+msgid "Both optimizers reuse the last accepted SCF density by default. Set `reuse_td_guess=True` to augment the default Davidson guesses with projected amplitudes. This is enabled by default for single-state optimization and optional for MECI. The extra vectors can increase work per iteration. Both guesses are skipped above `scf_guess_max_step` (default maximum atomic displacement of 0.25 Bohr). If a reused guess fails to converge, the solver retries with its standard guess."
+msgstr "两个优化器默认都复用上一个接受步的 SCF 密度。`reuse_td_guess=True` 会把投影后的响应振幅加入默认 Davidson 初猜，单态优化默认开启，MECI 可选开启。额外向量可能增加每次迭代的工作量。最大原子位移超过 `scf_guess_max_step`（默认 0.25 Bohr）时跳过两种复用。初猜未收敛时，求解器会用默认初猜重试。"
+
 #: ../../source/guide/gradients_meci.md:81
 msgid "Constrained optimization"
 msgstr "限制性优化"
@@ -182,9 +201,32 @@ msgstr "单端 MECI 优化"
 msgid "`XTDDFT.XTDDFT.optimize.MECI.MECI` optimizes Minimum Energy Conical Intersections directly from a completed molecular CPU or GPU response object (inheriting the analytic gradient `SA=0` or `SA=3` restriction for restricted `XSF_TDA_down`):"
 msgstr "完成分子 CPU 或 GPU 响应计算后，可直接使用 `XTDDFT.XTDDFT.optimize.MECI.MECI` 优化最小能量锥形交叉。限制性 `XSF_TDA_down` 沿用解析梯度的限制，仅支持 `SA=0` 或 `SA=3`。"
 
+#: ../../source/guide/gradients_meci.md:150
+msgid ""
+"For a GPU calculation, call `set_backend(\"gpu\")` before building the GPU4PySCF reference and "
+"keep that backend active through `meci.kernel()`. Set `davidson_backend=\"gpu\"` on the TDA "
+"solver to run Davidson on the same device. MECI inherits the solver settings at each geometry. "
+"The GPU handles the electronic gradients, analytic NACs and overlap contractions for root "
+"tracking. The CPU handles root selection and geometry updates. The small-gap cutoff and "
+"branching-plane fallback are unchanged."
+msgstr ""
+"使用 GPU 时，在构建 GPU4PySCF 参考态之前调用 `set_backend(\"gpu\")`，直至 `meci.kernel()` 结束都保持该后端。将 TDA 求解器的 "
+"`davidson_backend=\"gpu\"`，即可在同一设备上运行 Davidson。MECI 在每个几何构型继承求解器设置。GPU 处理电子梯度、解析 NAC "
+"和跟踪态所用的重叠收缩，CPU 负责选根和更新几何。小能隙阈值和分支平面的备用处理方式保持不变。"
+
 #: ../../source/guide/gradients_meci.md:86
 msgid "MECI checks the full pool of candidate roots for convergence and finite values before tracking. If a buffer root fails, reconverge the response before starting the optimization. State 0 remains the reference for spin-conserving intersections."
 msgstr "MECI 在态追踪前检查所有候选根是否收敛、数值是否有限。如果缓冲区内的根未收敛，请先重新求解响应，再启动优化。自旋守恒交叉点计算中，态号 0 仍表示参考态。"
+
+#: ../../source/guide/gradients_meci.md:154
+msgid ""
+"When a projection step needs the analytic NAC between two excited states, MECI uses [joint "
+"gradients and NAC](nac.md#two-gradients-and-one-nac-on-cpu-or-gpu) on supported molecular ROKS "
+"and UKS paths. The approach phase and steps below the NAC gap threshold still compute only the "
+"required gradients."
+msgstr ""
+"在支持的分子 ROKS 和 UKS 路径上，若投影步需要两个激发态间的解析 NAC，MECI 会[联合计算梯度和 NAC](nac.md#two-gradients-and-one-nac-"
+"on-cpu-or-gpu)。在接近交叉点的阶段及能隙低于 NAC 阈值时，仍只计算所需梯度。"
 
 #: ../../source/guide/gradients_meci.md:88
 msgid "When gradients run separately, spin-conserving and MCOL spin-flip calculations can reuse matching reference XC blocks at one geometry. The cache uses up to a quarter of the smaller of available system RAM and the unused PySCF memory budget. GPU calculations also respect the available device memory."
@@ -254,15 +296,6 @@ msgstr "仅常规积分（`excited_energy` 接受 `with_df`）"
 msgid "Single-ended `MECI` optimizer"
 msgstr "单端 `MECI` 优化器"
 
-#: ../../source/guide/gradients_meci.md:96
-msgid "No"
-msgstr "否"
-
-msgid "At each trial geometry, the optimizer selects the largest absolute overlap with the last accepted root after projecting its amplitudes into the new orbitals. This follows electronic character. Set `track_states=False` to follow a fixed energy index. Inspect the overlap near degeneracies, where a single root can be ambiguous."
-msgstr "每个试探构型都将上一接受步的振幅投影到新轨道，按重叠绝对值最大选择目标根，以追踪电子态性质。设置 `track_states=False` 可固定能量序号。近简并时单个根可能难以区分，需要检查重叠。"
-
-msgid "Only accepted geometries enter the XYZ file and `history`. The step table reports the root, overlap, energy change (Ha), RMS and maximum gradients (Ha/Bohr), and aligned RMS and maximum displacements (Å). Check `converged` before using the last energy. Use `td_opt` and `history[-1].state` for final properties."
-msgstr "仅接受的构型会写入 XYZ 和 `history`。逐步输出根序号、重叠、能量变化（Ha）、梯度均方根及最大值（Ha/Bohr）、对齐后的位移均方根及最大值（Å）。使用最终能量前应检查 `converged`。用 `td_opt` 和 `history[-1].state` 计算最终性质。"
-
-msgid "Both optimizers reuse the last accepted SCF density by default. Set `reuse_td_guess=True` to augment the default Davidson guesses with projected amplitudes. This is enabled by default for single-state optimization and optional for MECI. The extra vectors can increase work per iteration. Both guesses are skipped above `scf_guess_max_step` (default maximum atomic displacement of 0.25 Bohr). If a reused guess fails to converge, the solver retries with its standard guess."
-msgstr "两个优化器默认都复用上一个接受步的 SCF 密度。`reuse_td_guess=True` 会把投影后的响应振幅加入默认 Davidson 初猜，单态优化默认开启，MECI 可选开启。额外向量可能增加每次迭代的工作量。最大原子位移超过 `scf_guess_max_step`（默认 0.25 Bohr）时跳过两种复用。初猜未收敛时，求解器会用默认初猜重试。"
+#: ../../source/guide/gradients_meci.md:170
+msgid "Yes / Yes (same limits as gradients and NACs)"
+msgstr "是 / 是（与梯度和 NAC 的限制相同）"

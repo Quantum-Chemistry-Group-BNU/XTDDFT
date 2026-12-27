@@ -27,6 +27,21 @@ grad_driver = td.nuc_grad_method(state=1)
 grad = grad_driver.kernel()   # shape: (mol.natm, 3), unit: Hartree / Bohr
 ```
 
+The default `engine="manual"` retains the hand-written gradient driver.
+Choose `engine="ad"` to use static automatic differentiation on the same
+solver. The Hessian is the total energy Hessian in Hartree/bohr² with
+shape `(3N, 3N)`. To include grid and Becke weight derivatives, set
+`grid_response=True` on the AD driver.
+
+```python
+gradient = td.nuc_grad_method(state=1, engine="ad").kernel()
+hessian = td.hessian_method(state=1, engine="ad").kernel()
+
+# Share the response when both are needed
+r = td.property_method(("gradient", "hessian"), states=(1, 2), engine="ad").kernel()
+g1, h2 = r["gradient"][1], r["hessian"][2]
+```
+
 :::{warning}
 A successful energy calculation does not guarantee that LibXC provides the derivatives needed for gradients. For example, if `pyscf.dft.libxc.max_deriv_order('hse06')` returns 2, a restricted ALDA0 spin-flip gradient can fail at weakly polarized grid points. Switching to COL changes the response model.
 :::

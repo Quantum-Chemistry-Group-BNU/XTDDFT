@@ -21,7 +21,8 @@ from ..XTDDFT.grad._backend import (
     cpu_df_get_jk, cpu_full_range_jk_derivatives, supports_cpu_full_range_jk_derivatives,
     gpu_available_memory, gpu_hcore_energy, gpu_sf_block_loop, is_gpu_mf, nuclear_gradient,
     reference_xc_derivatives, retry_xc,
-    _transition_factors, df_occupied, df_spin_batch, df_transition, df_transpose, validate_gradient_backend, xc_cache_budget,
+    _df_response_dm, _transition_factors, df_occupied, df_reference_exchange, df_spin_batch,
+    df_jk_energies_per_atom, df_transition, df_transpose, validate_gradient_backend, xc_cache_budget,
 )
 from ..XTDDFT.grad.gradient_roks_sc import SC_gradient, _RO2U, _contract_xc_kernel, jk_energies_per_atom
 from .backend import _asnumpy, backend, xp
@@ -118,9 +119,15 @@ def _nac_reference_response(driver, mf, spin_coeff, occ):
                                        _opt_gpu=screening):
                     return original(dm)
             return original(dm)
+    elif hybrid and _gpu_ri_jk(mf):
+        # 态间差分密度也可能有低于 SVD 截断的分量。Z 批次已有显式因子。
+        original = response
+
+        def response(dm):
+            return original(_df_response_dm(mf, dm))
 
     tdro = None
-    if xctype != "HF":
+    if xctype != "HF" and driver is not None:
         if mf.mo_coeff.ndim == 3:
             # UKS 的两套轨道已在参考对象上，XC 核直接使用它们。
             tdro = SimpleNamespace(
@@ -175,10 +182,8 @@ class _GradientPair:
             if not all(xc.on_gpu for xc, _ in mf._numint._init_xcfuns(mf.xc, spin=1)):
                 raise NotImplementedError("GPU analytic gradients require GPU-native LibXC components")
         drivers = [td.nuc_grad_method(state=k) for k in states]
-        self.tol = min(driver.cphf_conv_tol for driver in drivers)
-        # CPU 联合解也要满足独立 NAC 的精度，避免小能隙放大残差。
-        if not is_gpu_mf(mf):
-            self.tol = min(self.tol, SC_gradient.cphf_conv_tol, 1e-11)
+        # CPU、GPU 联合解都要满足独立 NAC 的精度，避免小能隙放大残差。
+        self.tol = min(SC_gradient.cphf_conv_tol, 1e-11, *(d.cphf_conv_tol for d in drivers))
         self.steps = [driver._gradient_steps(joint=True, joint_xc=merge) for driver in drivers]
         initial = tuple(next(step) for step in self.steps)
         self.dms = initial if merge else ()
@@ -204,8 +209,7 @@ class _GradientPair:
                             x0=x0, tol=self.tol)[0]
             for r, x0 in zip(self.rhs, guesses[:2])
         ]
-        return _solve_z_vector(projected_fock, pack, rhs, diagonal, x0=guesses[2],
-                               tol=None if is_gpu_mf(self.td.mf) else self.tol)
+        return _solve_z_vector(projected_fock, pack, rhs, diagonal, x0=guesses[2], tol=self.tol)
 
 
 class _NACXCCache:
@@ -261,7 +265,7 @@ def _sym(matrix):
 
 @retry_xc
 def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xctype, xc_cache,
-                              *, reference_cache=None, joint=None):
+                              *, reference_cache=None, joint=None, diagonal_dms=None):
     """在同一次格点循环构造 SC 的 fl、fr、ft、vxc 和 kxc。
 
     对 Y = D_L、D_R、T_AO，二阶核的收缩权重为
@@ -272,8 +276,12 @@ def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xc
     见 utda_analytic_nac.pdf 式 (14)、(21)、(40)。
     """
     nao = spin_coeff.shape[1]
-    fl, fr, fock_xc, vxc_ao, mixed = (xp.zeros((2, 4, nao, nao)) for _ in range(5))
+    fl, fr, fock_xc, vxc_ao = (xp.zeros((2, 4, nao, nao)) for _ in range(4))
+    if diagonal_dms is None:
+        mixed = xp.zeros_like(fock_xc)
     if xctype == "HF":
+        if diagonal_dms is not None:
+            return (fl, fr), xp.zeros((len(diagonal_dms) + 1, *fl.shape)), vxc_ao
         return fl, fr, fock_xc[:, 1:], vxc_ao, mixed[:, 0]
 
     ni = mf._numint
@@ -287,10 +295,10 @@ def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xc
             lambda: ni.eval_xc_eff(mf.xc, rho, deriv=3, xctype=xctype)[1:], coords=coords,
         )
 
-    combine_fock = xctype == "GGA" and not is_gpu_mf(mf)
-    gradient_dms = joint.dms if joint is not None else ()
+    combine_fock = xctype == "GGA" and not is_gpu_mf(mf) and diagonal_dms is None
+    gradient_dms = joint.dms if joint is not None else diagonal_dms
     if gradient_dms:
-        grad = xp.zeros((2, *fl.shape))
+        grad = xp.zeros((len(gradient_dms), *fl.shape))
     densities = (_sym(left), _sym(right), fock_density)
     # 自旋守恒的导数每点只求一次三阶核，复用 GPU 显式导数的分块和显存预算。
     samples = 1 if xctype == "GGA" and is_gpu_mf(mf) else 0
@@ -317,7 +325,11 @@ def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xc
         fields.append(vxc * weight)
         # 对 T 和混合核的单侧中心导数使用相同的 AO 算符。
         fields.append(xp.einsum("axg,byg,axbyczg,g->czg", rho_left, rho_right, kxc, weight))
-        if combine_fock:
+        if diagonal_dms is not None:
+            # AD 的轨道项和积分导数都需要 f[T] + k[L,R]，可先在格点上相加。
+            for matrix, field in zip(fock_xc, fields[2] + fields[4]):
+                integrate(matrix, field)
+        elif combine_fock:
             fields[2] += fields[4]
             for spin in range(2):
                 integrate(fock_xc[spin], fields[2][spin], with_value=False)
@@ -330,12 +342,17 @@ def _contract_mixed_xc_kernel(mf, spin_coeff, occ, left, right, fock_density, xc
             for spin in range(2):
                 integrate(matrix[spin], field[spin])
 
-    if not combine_fock:
+    if diagonal_dms is None and not combine_fock:
         fock_xc[:, 1:] += mixed[:, 1:]
     for matrix in (fl, fr, fock_xc, vxc_ao):
         matrix[:, 1:] *= -1
     if gradient_dms:
         grad[:, :, 1:] *= -1
+    if diagonal_dms is not None:
+        # 单态只需 LL，态对需要 LL、RR、LR 三个伴随方程。
+        values = xp.concatenate((grad, fock_xc[None])) if diagonal_dms else fock_xc[None]
+        return (fl, fr), values, vxc_ao
+    if gradient_dms:
         joint.vxc = vxc_ao
         joint.rhs = joint.advance(zip((fl, fr), grad))
     return fl, fr, fock_xc[:, 1:], vxc_ao, mixed[:, 0]
@@ -378,9 +395,13 @@ def _sc_exchange_terms(td, coeff, reference, relaxed, ref_exchange, trans_exchan
         from gpu4pyscf.lib.cupy_helper import tag_array
 
         lhs, rhs = [], []
+        occupied = coeff[0, :, :td.nc + td.no], coeff[1, :, :td.nc]
+        refs = df_reference_exchange(td.mf, reference, relaxed, occupied)
         for spin, n in enumerate((td.nc + td.no, td.nc)):
-            lhs.append(df_occupied(td.mf, reference[spin], coeff[spin, :, :n]))
-            rhs.append(relaxed[spin])
+            ref, density, c = refs[spin]
+            if c.size:
+                lhs.append(df_occupied(td.mf, ref, c))
+                rhs.append(density)
             # 去掉批量势的补零列，1/Δ 只乘左态的一个因子。
             rank = min(n, coeff.shape[-1] - n)
             if rank:
@@ -456,6 +477,11 @@ def _contract_eri(mf_grad, rows_by_atom, left, right, exchange=None, *, pair_wei
     fitted = getattr(mf_grad.base, "with_df", None) is not None
     if fitted:
         mf_grad.auxbasis_response = True
+    if fitted and exchange is not None:
+        # PySCF drops singular values below 1e-8 in DF-K. Normalize each side
+        # by a power of two so this is below 1e-14 relative to its largest entry.
+        el, er = (21 - int(np.frexp(np.max(np.abs(d), initial=0.))[1]) for d in (left, right))
+        left, right = np.ldexp(left, el), np.ldexp(right, er)
     count = len(left)
     indices = np.arange(count)
     dm, weights = _eri_density_pairs(left, right, exchange is None)
@@ -492,6 +518,8 @@ def _contract_eri(mf_grad, rows_by_atom, left, right, exchange=None, *, pair_wei
             aux_left, aux_right = indices[aux_left], indices[aux_right]
         result += (derivative.aux[aux_left, aux_right]
                    + derivative.aux[aux_right, aux_left]).sum(axis=0)
+        if exchange is not None:
+            result = np.ldexp(result, -el - er)
     return result
 
 
@@ -538,23 +566,30 @@ def _unique_eri_densities(dm):
     return (dm[keep], inverse) if len(keep) < len(dm) else (dm, slice(None))
 
 
-def _gpu_eri_terms(mf, terms):
+def _gpu_eri_terms(mf, terms, *, df_opt=None):
     # GPU4PySCF 的密度对约定为 J/2 和 -K/4，K 按迹收缩。
-    if (terms and getattr(mf, "with_df", None) is None
-            and all(op is None or not op[0] for _, _, op, _ in terms)):
-        # 同一全程算符只遍历一次壳层四元组，J、K 按各自的密度对权重累加。
+    if terms and all(op is None or not op[0] for _, _, op, _ in terms):
+        # 合并全程交换与 ΔA。DF 后端将纯 J 对另分一批，不生成交换中间量。
+        fitted = _gpu_ri_jk(mf)
         pairs, jf, kf = [], [], []
         for left, right, exchange, scale in terms:
             factors = np.broadcast_to(scale, (len(left),))
-            pairs.extend([u, v.T] for u, v in zip(left, right))
+            if fitted and exchange:
+                pairs.extend([_df_response_dm(mf, u), _df_response_dm(mf, df_transpose(v))]
+                             for u, v in zip(left, right))
+            else:
+                pairs.extend([u, v.T] for u, v in zip(left, right))
             jf.extend(2 * factors if exchange is None else np.zeros(len(left)))
             kf.extend(-4 * exchange[2] * factors if exchange else np.zeros(len(left)))
+        if df_opt is not None:
+            return df_jk_energies_per_atom(mf, pairs, jf, kf, sum_results=True, opt=df_opt)
         return jk_energies_per_atom(mf, pairs, jf, kf, sum_results=True)
 
     result = np.zeros((mf.mol.natm, 3))
     for left, right, exchange, scale in terms:
         factors = np.broadcast_to(scale, (len(left),))
-        pairs = [[u, df_transpose(v)] for u, v in zip(left, right)]
+        pairs = [[_df_response_dm(mf, u), _df_response_dm(mf, df_transpose(v))]
+                 for u, v in zip(left, right)]
         if exchange is None:
             result += jk_energies_per_atom(mf, pairs, j_factor=2 * factors, sum_results=True)
         else:
@@ -567,11 +602,11 @@ def _gpu_eri_terms(mf, terms):
     return result
 
 
-def _contract_eri_terms(mf_grad, rows_by_atom, terms):
+def _contract_eri_terms(mf_grad, rows_by_atom, terms, *, df_opt=None):
     # Batch weighted AO pairs by integral operator on the conventional path.
     mf = mf_grad.base
     if is_gpu_mf(mf):
-        return _gpu_eri_terms(mf, terms)
+        return _gpu_eri_terms(mf, terms, df_opt=df_opt)
     # Keep DF aux response and large conventional batches on the original path.
     available = max(0, (mf.max_memory - lib.current_memory()[0]) * 1e6)
     budget = min(128 * 1024**2, available / 4)
@@ -679,16 +714,16 @@ def _z_precond(mf, coeff, diagonal, *, nc=None, no=None, blocks=None):
     return apply
 
 
-def _z_response(response, dm, left, right):
+def _z_response(response, dm, left, right, *, batched=False):
     from gpu4pyscf.lib.cupy_helper import tag_array
 
-    if dm.shape[1] == 1:
+    if dm.shape[1] == 1 and not batched:
         # 逐项残差复核仍走单密度 XC，只向 RI-K 传递已知的分解。
         part = tag_array(dm[:, 0], factor_l=left[:, 0], factor_r=right, symmetrize=1)
         return response(part)[:, None]
 
     def apply(i, j):
-        # 两自旋共用同一组右端。XC 与 RI-K 的左因子随密度同步切片。
+        # 静态伴随即使只有一个右端也保留批次轴，两个自旋共用一次 GGA 格点收缩。
         part = left[:, i:j]
         density = tag_array(dm[:, i:j], mo1=part, occ_coeff=right, factor_l=part,
                             factor_r=right, symmetrize=1, z_split=j - i < dm.shape[1])
@@ -726,13 +761,14 @@ def _roks_multipliers(q, coeff, occ, fock, response, nc, no, *, mf, joint=None, 
     def pack(matrix):
         return xp.concatenate([matrix[r, c].ravel() for r, c in blocks])
 
+    batched = q.ndim == 3
     fitted = backend.is_gpu and _gpu_ri_jk(mf)
-    if fitted or (joint is not None and backend.is_gpu):
+    if fitted or ((batched or joint is not None) and backend.is_gpu):
         right = xp.stack((coeff[:, :ni], coeff[:, :ni]))
 
     def projected_fock(vector, ngrad=0):
         # 前 ngrad 行为梯度。联合迭代的末行及单独计算的 NAC 都使用完整投影。
-        x = vector.reshape(-1, rhs.size)
+        x = vector.reshape(-1, rhs.shape[-1])
         vc, vo, oc = xp.split(x, [nv * nc, nv * ni], axis=1)
         vc = vc.reshape(len(x), nv, nc)
         z = xp.zeros((2, len(x), *fock.shape[1:]), dtype=fock.dtype)
@@ -745,10 +781,12 @@ def _roks_multipliers(q, coeff, occ, fock, response, nc, no, *, mf, joint=None, 
             # z 已对称化，L 取其单侧非零块，β 的开壳层占据列为零。
             # RI-K 按 symmetrize=1 恢复 D = L Rᵀ + R Lᵀ，不再除以 2。
             left = coeff[:, nc:] @ z[:, :, nc:, :ni]
-            v = _z_response(response, dm, left, right)
+            v = _z_response(response, dm, left, right, batched=batched)
         else:
             v = response(dm) if len(x) > 1 else response(dm[:, 0])[:, None]
         g = 2 * (z @ fock[:, None] + occ[:, None, :, None] * (coeff.T @ v @ coeff)).sum(axis=0)
+        if batched:
+            return dm.swapaxes(0, 1), g
         if ngrad:
             # 梯度方程消去了驻点条件下为零的 Fβ_CO、Fα_OV，NAC 保留完整的式 (39)。
             a = vc[:ngrad]
@@ -759,8 +797,11 @@ def _roks_multipliers(q, coeff, occ, fock, response, nc, no, *, mf, joint=None, 
             return (vector, v[:, 0]), g[0]
         return dm[:, 0], g[0]
 
-    rhs = q if gradient is not None else pack(q - q.T)
-    if gradient is None and joint is None and (not rhs.size or not xp.any(rhs)):
+    if batched:
+        rhs = xp.stack([pack(row - row.T) for row in q])
+    else:
+        rhs = q if gradient is not None else pack(q - q.T)
+    if not batched and gradient is None and joint is None and (not rhs.size or not xp.any(rhs)):
         # 零右端取 Z = 0，式 (40) 回代得到 W = sym(q) / 2。
         return xp.zeros((2, coeff.shape[0], coeff.shape[0])), _sym(q) * 0.5
 
@@ -787,11 +828,15 @@ def _uks_multipliers(q, coeff, occ, fock, response, blocks, *, mf, joint=None, g
     def pack(matrix):
         return xp.concatenate([matrix[spin][indices].ravel() for spin, indices in enumerate(blocks)])
 
-    rhs = q if gradient is not None else pack(q - q.swapaxes(-1, -2))
+    batched = q.ndim == 4
+    if batched:
+        rhs = xp.stack([pack(row - row.swapaxes(-1, -2)) for row in q])
+    else:
+        rhs = q if gradient is not None else pack(q - q.swapaxes(-1, -2))
     fitted = backend.is_gpu and _gpu_ri_jk(mf)
     if gradient is not None or joint is not None:
         mo_energy = xp.asarray(mf.mo_energy)
-    if fitted or (joint is not None and backend.is_gpu):
+    if fitted or ((batched or joint is not None) and backend.is_gpu):
         # 两自旋占据数可不同。仅为批量响应补零，轨道顺序由 blocks 决定。
         rank = max(i.size for a, i in blocks)
         right = xp.zeros((*coeff.shape[:2], rank), dtype=coeff.dtype)
@@ -799,7 +844,7 @@ def _uks_multipliers(q, coeff, occ, fock, response, blocks, *, mf, joint=None, g
             right[spin, :, :i.size] = coeff[spin][:, i.ravel()]
 
     def projected_fock(vector, ngrad=0):
-        x = vector.reshape(-1, rhs.size)
+        x = vector.reshape(-1, rhs.shape[-1])
         z = xp.zeros((len(x), *fock.shape), dtype=fock.dtype)
         for spin, ((a, i), part) in enumerate(zip(blocks, xp.split(x, [split], axis=1))):
             z[:, spin][:, a, i] = part.reshape(len(x), a.size, i.size)
@@ -812,7 +857,7 @@ def _uks_multipliers(q, coeff, occ, fock, response, blocks, *, mf, joint=None, g
                 left = xp.zeros((2, len(x), *right.shape[1:]), dtype=coeff.dtype)
                 for spin, (a, i) in enumerate(blocks):
                     left[spin, :, :, :i.size] = coeff[spin][:, a.ravel()] @ z[:, spin][:, a, i]
-                v = _z_response(response, spin_dm, left, right)
+                v = _z_response(response, spin_dm, left, right, batched=batched)
             else:
                 v = response(spin_dm)
             v = v.swapaxes(0, 1)
@@ -822,11 +867,13 @@ def _uks_multipliers(q, coeff, occ, fock, response, blocks, *, mf, joint=None, g
         if ngrad:
             g[:ngrad] = z[:ngrad] * mo_energy[:, None, :]
         g = 2 * (g + occ[:, :, None] * (coeff_t @ v @ coeff))
+        if batched:
+            return dm, g
         if len(x) > 1:
             return x, g
         return ((vector, v[0]) if ngrad else dm[0]), g[0]
 
-    if gradient is None and joint is None and not xp.any(rhs):
+    if not batched and gradient is None and joint is None and not xp.any(rhs):
         nao = coeff.shape[1]
         return xp.zeros((2, nao, nao)), _sym(q) * 0.5
 
@@ -839,6 +886,15 @@ def _uks_multipliers(q, coeff, occ, fock, response, blocks, *, mf, joint=None, g
 
 def _solve_multipliers(projected_fock, pack, rhs, diagonal, q, mf, coeff, joint, gradient, **blocks):
     precond = _z_precond(mf, coeff, diagonal, **blocks)
+    if rhs.ndim == 2 and gradient is None:
+        # 同一个 H 同时作用于 LL、RR、LR。各行独立归一化，避免小能隙支配容差。
+        scale = xp.linalg.norm(rhs, axis=1)
+        scale = xp.where(scale > 0, scale, 1.)
+        z, g = _solve_z_vector(
+            projected_fock, lambda mat: xp.concatenate([pack(row) for row in mat]),
+            (rhs / scale[:, None]).ravel(), xp.tile(diagonal, len(q)),
+            precond=precond, tol=min(SC_gradient.cphf_conv_tol, 1e-11) / np.sqrt(len(q)), restart=40)
+        return z * scale[:, None, None, None], _sym(q + g * scale.reshape((-1,) + (1,) * (q.ndim-1))) * 0.5
     if gradient is not None:
         # 单态复用联合梯度的投影和回代，收敛条件取自当前梯度对象。
         calls = 0
@@ -984,10 +1040,9 @@ def _contract_xc_derivative(xc, density, rows_by_atom):
     result[A,k] = 2 Σ_{s,μ∈A,ν} xc[s,k,μ,ν] M^s_{μν}。
     此处的 2 合并两个 AO 中心的导数。
     """
-    return 2 * _asnumpy(xp.stack([
-        xp.einsum("sxpq,spq->x", xc[:, :, rows], density[:, rows])
-        for rows in rows_by_atom
-    ]))
+    # 一次收缩所有 AO 行，避免每个原子单独启动一次 GPU 收缩。
+    rows = _asnumpy(xp.einsum("sxpq,spq->px", xc, density))
+    return 2 * np.asarray([rows[block].sum(axis=0) for block in rows_by_atom])
 
 
 def _contract_one_electron(hcore_overlap, rows_by_atom, metric, reference, relaxed,
@@ -1060,7 +1115,7 @@ def _longitudinal_field(density, dm, fxc, weight):
 
 @retry_xc
 def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
-                          parallel=False, joint=None):
+                          parallel=False, joint=None, adjoint_dms=None):
     """把式 (18) 的横向 XC 项 𝓜_⊥ 对左右跃迁及参考密度求偏导。
 
     left、right 是两个 (nao, nao) 的有向跃迁矩阵。式 (17) 的
@@ -1082,22 +1137,29 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
     """
     mf = td.mf
     nao = spin_coeff.shape[1]
+    adjoint = adjoint_dms is not None
     gradient_dms = joint.dms if joint is not None else ()
+    if adjoint:
+        # 单态只有最后一项，双态按 LL、RR、LR 排列。
+        gradient_dms = tuple(adjoint_dms[:-1])
+    longitudinal = bool(gradient_dms) or adjoint
     fl, fr = (xp.zeros((4, nao, nao)) for _ in range(2))
-    kxc = xp.zeros((2, 4, nao, nao))
-    if xctype == "HF" or td.method == 2:
-        return fl, fr, kxc
-    # 沿用 dense 构造 A 时实际包含的横向核分量。
-    if (
-        td.method == 0 and not td.davidson
-        and (xctype not in ("LDA", "GGA") or getattr(td, "collinear", False))
-    ):
-        return fl, fr, kxc
-    if td.method == 1 and not td.davidson and td.collinear_samples < 0:
-        return fl, fr, kxc
+    shape = ((len(adjoint_dms),) if adjoint else ()) + (2, 4, nao, nao)
+    skip = xctype == "HF" or td.method == 2
+    if not skip and not td.davidson:
+        if td.method == 0:
+            skip = xctype not in ("LDA", "GGA", "MGGA") or getattr(td, "collinear", False)
+        elif td.method == 1:
+            skip = td.collinear_samples < 0
+    if skip:
+        if adjoint and xctype != "HF":
+            return fl, fr, _joint_relaxed_xc(td, spin_coeff, occ, adjoint_dms, xc_cache, False)[0]
+        return fl, fr, xp.zeros(shape)
+    kxc = xp.zeros(shape)
+    cross = kxc[-1] if adjoint else kxc
 
     ni = mf._numint
-    density_only = td.method == 0 and xctype == "GGA" and not gradient_dms
+    density_only = td.method == 0 and xctype == "GGA" and not longitudinal
     if td.method == 0:
         def evaluate(rho, block, coords):
             # ALDA0 的梯度和动能密度分量置零，与 MCOL 的三阶核不同，不能共用其缓存。
@@ -1112,7 +1174,7 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
             sf = alda0_kernel_values(
                 ni, mf.xc, rho_alda, xctype, with_kxc=True, array_api=xp,
             )
-            if gradient_dms:
+            if longitudinal:
                 # 只有横向核投影到密度分量，纵向 f[T] 仍需完整的 GGA 密度梯度。
                 return (*sf, ni.eval_xc_eff(mf.xc, rho, deriv=2, spin=1)[2])
             return sf
@@ -1126,7 +1188,7 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
             # 只复用未加权的 fxc、kxc，跃迁密度和格点权重在本态对的收缩中再引入。
             rho_tmz = xp.stack((rho[0] + rho[1], rho[0] - rho[1]))
             key = ("spin_flip", block, mf.xc, xctype, 3, td.collinear_samples, shift)
-            if gradient_dms:
+            if longitudinal:
                 # 联合路径只用本块一次，不缓存整套三阶核。纵向核仍按 α、β 求值。
                 return (*transverse(rho_tmz), ni.eval_xc_eff(mf.xc, rho, deriv=2, spin=1)[2])
             return reference_xc_derivatives(
@@ -1135,16 +1197,16 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
             )
 
     if gradient_dms:
-        grad = xp.zeros((2, *kxc.shape))
+        grad = kxc[:-1] if adjoint else xp.zeros((2, *kxc.shape))
     left, right = _sym(left), _sym(right)
     samples = td.collinear_samples if td.method == 1 else 0
-    if td.method == 0 and gradient_dms and xctype == "GGA" and is_gpu_mf(mf):
+    if td.method == 0 and longitudinal and xctype == "GGA" and is_gpu_mf(mf):
         # 按小磁化极限的求积点数估算块长，纵向 f[T] 仍用完整 GGA。
         samples = len(_ALDA0_GL_NODES)
     blocks = _xc_grid_blocks(
         mf, spin_coeff, occ, xc_cache, "spin_flip", evaluate, density_only=density_only,
         samples=samples,
-        cache=None if gradient_dms else getattr(td, "_meci_xc_blocks", None),
+        cache=None if longitudinal else getattr(td, "_meci_xc_blocks", None),
     )
     for density, weight, xc, integrate in blocks:
         # tl[z,g] 和 tr[z,g] 分别是式 (17) 的 ρ_{L,z}(g)、ρ_{R,z}(g)。
@@ -1172,8 +1234,9 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
 
         if gradient_dms:
             # 同一对跃迁密度给出梯度 LL、RR 和 NAC 的 LR，fl、fr 也各只积一次。
-            for out, t, pair in zip(grad, (tl, tr), gradient_dms):
-                wv = _longitudinal_field(density, pair, xc[-1], weight)
+            for i, t in enumerate((tl, tr)):
+                out = grad[i]
+                wv = _longitudinal_field(density, gradient_dms[i], xc[-1], weight)
                 if td.method == 0:
                     wv[:, 0] += xp.stack((da, db)) * (weight * t[0]**2)
                 else:
@@ -1183,14 +1246,17 @@ def _contract_mixed_sf_xc(td, spin_coeff, occ, left, right, xctype, xc_cache, *,
                 for matrix, field in zip(out, wv):
                     integrate(matrix, field)
 
-        for matrix, field in zip((fl, fr, *kxc), fields):
+        if adjoint:
+            wv = _longitudinal_field(density, adjoint_dms[-1], xc[-1], weight)
+            fields = (fields[0], fields[1], fields[2] + wv[0], fields[3] + wv[1])
+        for matrix, field in zip((fl, fr, *cross), fields):
             integrate(matrix, field)
 
     # 只对 1:4 槽取负，把电子坐标导数换成 AO 中心导数。
     fl[1:] *= -1
     fr[1:] *= -1
-    kxc[:, 1:] *= -1
-    if gradient_dms:
+    kxc[..., 1:, :, :] *= -1
+    if gradient_dms and not adjoint:
         grad[:, :, 1:] *= -1
         joint.rhs = joint.advance(zip((fl, fr), grad))
     return fl, fr, kxc

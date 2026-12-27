@@ -30,6 +30,7 @@ from ._geometry import (
 from ..base import _check_solution, _is_pbc_mf
 from ..grad import _reference_family
 from ..grad._backend import gpu_available_memory, is_gpu_mf, mcol_block_size, xc_cache_budget
+from ..nac import analytic_nac_driver as _analytic_nac_driver
 from ..sf_tda_up import SF_TDA_up
 from ..xsf_tda_down import XSF_TDA_down
 from ..xtda import XTDA
@@ -43,35 +44,6 @@ _COV_RADII_BOHR = {
     "Na": 3.14, "Mg": 2.66, "Al": 2.29, "Si": 2.10, "P": 2.02, "S": 1.98, "Cl": 1.93,
     "Br": 2.27, "I": 2.63,
 }
-
-
-def _analytic_nac_driver(td):
-    """Return the matching AnalyticNAC class or None if unavailable for this route."""
-    mf = td.mf
-    is_uks = _reference_family(mf) == "uks"
-    if isinstance(td, XTDA):
-        from ..nac.nac_uks_sc import AnalyticNAC as UKSNAC
-        from ..nac.nac_roks_sc import AnalyticNAC as ROKSNAC
-        return UKSNAC if is_uks else ROKSNAC
-
-    if is_uks:
-        if (
-            (getattr(mf, "with_df", None) is not None and getattr(mf, "only_dfj", False))
-            or (hasattr(mf, "do_nlc") and mf.do_nlc())
-            or (isinstance(td, XSF_TDA_down) and (td.SA != 0 or td.re))
-        ):
-            return None
-        from ..nac.nac_uks_sf import AnalyticNAC
-        return AnalyticNAC
-
-    if isinstance(td, XSF_TDA_down):
-        if td.SA > 0 and not td.re:
-            return None
-        from ..nac.nac_roks_xsf import AnalyticNAC
-        return AnalyticNAC
-
-    from ..nac.nac_roks_sfu import AnalyticNAC
-    return AnalyticNAC
 
 
 @contextmanager

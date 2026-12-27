@@ -34,7 +34,8 @@ def excited_energy(atom, spec, state, mk, xc='b3lyp', method=1, cs=20, *,
     if with_df:
         mf = mf.density_fit(auxbasis=auxbasis, only_dfj=False)
     mf.xc = xc
-    mf.conv_tol = 1e-10
+    # A converged SCF energy can still leave first-order orbital errors in high roots.
+    mf.conv_tol = 1e-12
     mf.max_cycle = 200
     mf.grids.level = 5
     if use_gpu:

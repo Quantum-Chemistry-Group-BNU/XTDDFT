@@ -96,7 +96,8 @@ autoapi_options = [
     "show-module-summary",
     "imported-members",
 ]
-autoapi_ignore = ["*__pycache__*"]
+# The standalone CUDA adapter is installed under GPU4PySCF.
+autoapi_ignore = ["*__pycache__*", "*/ad_property/gpu/libxc4/libxc4.py"]
 
 # MathJax configuration
 mathjax3_config = {

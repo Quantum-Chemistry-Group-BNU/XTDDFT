@@ -12,7 +12,7 @@ from ...utils.backend import _asnumpy, xp
 from ...utils.hxc_part import b88_excitation_fock
 from ...utils.nac_tools import (
     _AnalyticNAC, _NACXCCache, _contract_eri_terms, _contract_mixed_sf_xc, _contract_one_electron,
-    _contract_xc_derivative, _nac_integrals, _nac_scf,
+    _contract_xc_derivative, _df_response_dm, _nac_integrals, _nac_scf,
     _nac_exchange_params, _nac_reference_response, _nac_xc_kernel,
     _roks_multipliers, _sf_exchange_dms, _sf_exchange_terms, _sym, _transition_potential,
 )
@@ -24,7 +24,7 @@ _FULL_EXCHANGE = (0.0, 1.0, 1.0)
 
 def _hf_response(mf, density):
     """式 (34) 的 𝒢_HF^σ[Y] = J_0[Y^α + Y^β] - K_0[Y^σ]，输入为两自旋 AO 矩阵。"""
-    j, k = _get_jk(mf, density, hermi=1, batch=True)
+    j, k = _get_jk(mf, _df_response_dm(mf, density), hermi=1, batch=True)
     return j.sum(axis=0) - k
 
 

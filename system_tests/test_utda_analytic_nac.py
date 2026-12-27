@@ -46,6 +46,9 @@ def test_df_eri_dedup_preserves_auxiliary_side_indices(monkeypatch):
         reference = nac_tools._contract_eri(grad, rows, left, right, (0.0, 0.25, 0.25))
     actual = nac_tools._contract_eri(grad, rows, left, right, (0.0, 0.25, 0.25))
     np.testing.assert_allclose(actual, reference, atol=1e-11, rtol=0)
+    # A response density below PySCF's absolute SVD threshold must still contribute.
+    tiny = nac_tools._contract_eri(grad, rows, left, right * 2.**-40, (0.0, 0.25, 0.25))
+    np.testing.assert_allclose(tiny * 2.**40, reference, atol=1e-11, rtol=0)
 
 
 def _determinants(td):

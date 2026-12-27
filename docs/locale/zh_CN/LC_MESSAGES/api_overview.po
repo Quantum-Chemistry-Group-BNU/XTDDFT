@@ -106,6 +106,34 @@ msgstr "`XTDDFT.XTDDFT.xsf_tda_down`"
 msgid "`XSF_TDA_down`"
 msgstr "`XSF_TDA_down`"
 
+#: ../../source/api_overview.md:33
+msgid "Joint molecular properties"
+msgstr "分子性质联合计算"
+
+#: ../../source/api_overview.md:33
+msgid "`XTDDFT.XTDDFT.properties`"
+msgstr "`XTDDFT.XTDDFT.properties`"
+
+#: ../../source/api_overview.md:33
+msgid "`td.property_method`, `soc.property_method`, `PropertyDriver`"
+msgstr "`td.property_method`, `soc.property_method`, `PropertyDriver`"
+
+#: ../../source/api_overview.md:34
+msgid "Single molecular properties"
+msgstr "分子性质单项计算"
+
+#: ../../source/api_overview.md:34
+msgid "Converged TDA or SOCSI solver"
+msgstr "已收敛的 TDA 或 SOCSI 对象"
+
+#: ../../source/api_overview.md:34
+msgid ""
+"`td.hessian_method`, `td.nac_grad_method`, `td.transition_dipole_method`, "
+"`td.transition_dipole_grad_method`, `soc.soc_method`, `soc.soc_grad_method`"
+msgstr ""
+"`td.hessian_method`, `td.nac_grad_method`, `td.transition_dipole_method`, "
+"`td.transition_dipole_grad_method`, `soc.soc_method`, `soc.soc_grad_method`"
+
 #: ../../source/api_overview.md:32
 msgid "Analytic gradients"
 msgstr "解析梯度"
@@ -117,6 +145,34 @@ msgstr "`XTDDFT.XTDDFT.grad`"
 #: ../../source/api_overview.md:32
 msgid "`nuc_grad_method`, `td.nuc_grad_method(state=...)`"
 msgstr "`nuc_grad_method`, `td.nuc_grad_method(state=...)`"
+
+#: ../../source/api_overview.md:36
+msgid "Molecular derivatives"
+msgstr "分子性质的解析导数"
+
+#: ../../source/api_overview.md:36
+msgid "`XTDDFT.XTDDFT.ad_property.molecular`"
+msgstr "`XTDDFT.XTDDFT.ad_property.molecular`"
+
+#: ../../source/api_overview.md:36
+msgid ""
+"`td.analytic_gradient`, `td.analytic_nac`, `td.analytic_pair`, `td.analytic_derivatives`, "
+"`soc.analytic_derivatives`"
+msgstr ""
+"`td.analytic_gradient`, `td.analytic_nac`, `td.analytic_pair`, `td.analytic_derivatives`, "
+"`soc.analytic_derivatives`"
+
+#: ../../source/api_overview.md:37
+msgid "Static tensor differentiation and two-root GPU response"
+msgstr "静态张量微分与 GPU 双根响应"
+
+#: ../../source/api_overview.md:37
+msgid "`XTDDFT.XTDDFT.ad_property`"
+msgstr "`XTDDFT.XTDDFT.ad_property`"
+
+#: ../../source/api_overview.md:37
+msgid "`jvp`, `vjp`, `gpu_derivatives`"
+msgstr "`jvp`, `vjp`, `gpu_derivatives`"
 
 #: ../../source/api_overview.md:33
 msgid "Finite-difference gradients"
@@ -138,9 +194,9 @@ msgstr "解析 NAC"
 msgid "`XTDDFT.XTDDFT.nac.nac_*`"
 msgstr "`XTDDFT.XTDDFT.nac.nac_*`"
 
-#: ../../source/api_overview.md:34
-msgid "`AnalyticNAC` (ROKS/UKS SC, SF-up, XSF-down)"
-msgstr "`AnalyticNAC`（ROKS/UKS SC、SF-up、XSF-down）"
+#: ../../source/api_overview.md:39
+msgid "`td.nac_method(engine=\"manual\")`, `td.nac_method(engine=\"ad\")`, `AnalyticNAC`"
+msgstr "`td.nac_method(engine=\"manual\")`, `td.nac_method(engine=\"ad\")`, `AnalyticNAC`"
 
 #: ../../source/api_overview.md:35
 msgid "Finite-difference NACs"
@@ -150,9 +206,21 @@ msgstr "有限差分 NAC"
 msgid "`XTDDFT.XTDDFT.nac`"
 msgstr "`XTDDFT.XTDDFT.nac`"
 
-#: ../../source/api_overview.md:35
-msgid "`NAC`, `td.nac_method(...)`, `finite_difference_nac`"
-msgstr "`NAC`, `td.nac_method(...)`, `finite_difference_nac`"
+#: ../../source/api_overview.md:40
+msgid "`NAC`, `td.nac_method(engine=\"fd\")`, `finite_difference_nac`"
+msgstr "`NAC`, `td.nac_method(engine=\"fd\")`, `finite_difference_nac`"
+
+#: ../../source/api_overview.md:41
+msgid "Excited-state geometry optimization"
+msgstr "激发态几何优化"
+
+#: ../../source/api_overview.md:41
+msgid "`XTDDFT.XTDDFT.optimize.opt_geometry`"
+msgstr "`XTDDFT.XTDDFT.optimize.opt_geometry`"
+
+#: ../../source/api_overview.md:41
+msgid "`GeometryOptimizer`, `GeometryStep`"
+msgstr "`GeometryOptimizer`, `GeometryStep`"
 
 #: ../../source/api_overview.md:36
 msgid "MECI optimization"

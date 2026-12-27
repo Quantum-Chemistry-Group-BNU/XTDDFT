@@ -164,6 +164,32 @@ class SOCSI:
             sp = self.xp.empty((0, 0, 3))
         return {"gs_so": gs_so, "so": so, "sm": sm, "sp": sp}
 
+    def soc_method(self, *, engine="manual"):
+        """Return a driver for the complex spin-free SOC matrix after SOCSI.kernel()."""
+        from ..properties import SOCProperty
+        return SOCProperty(self, "soc", engine=engine)
+
+    def soc_grad_method(self, *, engine="ad", grid_response=False):
+        """Return a driver for the (N, 3, M, M) SOC matrix derivative."""
+        from ..properties import SOCProperty
+        return SOCProperty(self, "soc_gradient", engine=engine, grid_response=grid_response)
+
+    def property_method(self, properties, *, states=None, pairs=None, engine="ad", grid_response=False):
+        """Request SOC and/or TDA properties using the existing SOCSI spin sectors."""
+        from ..properties import PropertyDriver
+        return PropertyDriver(self, properties, states=states, pairs=pairs,
+                              engine=engine, grid_response=grid_response)
+
+    def analytic_derivatives(self, *, responses=None, program=None, grid_response=None):
+        """Differentiate the complex SOC matrix after kernel(), in Ha/Bohr.
+
+        With cal_osc=True, also return dipole derivatives in the spin-free
+        basis and allow queries between isolated, zero-based SOC eigenstates.
+        Set grid_response=True to include moving Becke grids and weights.
+        """
+        from ..ad_property.molecular import SOCGradient
+        return SOCGradient(self, responses=responses, program=program, grid_response=grid_response)
+
     def kernel(self, printnum=40):
         """Run spin-free TDA blocks, construct ``Vso``, and solve the SOC-SI problem.
 
@@ -216,6 +242,10 @@ class SOCSI:
             self.sf.kernel(nstates=n_sp)
             n_sp = self.sf.v.shape[1]
 
+        return self._assemble(n_sm, n_so, n_sp, printnum)
+
+    def _assemble(self, n_sm, n_so, n_sp, printnum):
+        """Build the SI operator from existing TDA roots, with no additional TDA solve."""
         self.states = self._collect_states(n_sm, n_so, n_sp)
         if not self.ngs and not any(self.states.values()):
             raise ValueError("SOC-SI 空间为空，请保留基态或至少一个激发态")

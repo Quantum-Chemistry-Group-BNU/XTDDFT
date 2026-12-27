@@ -525,7 +525,7 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
             td, (oo0a, oo0b),
             (dmz1dvva, dmz1doob),
             transition,
-            hyb, alpha, omega, (scorrao, dmcorrao) if uda else None
+            hyb, alpha, omega, (scorrao, dmcorrao) if uda else None, occupied=(orbo_a, orbo_b),
         )
         dveff1_0 = gpu_rhf_grad.contract_h1e_dm(mol, vxc1[0, 1:], oo0a + dmz1dvva, hermi=0)
         dveff1_0 += gpu_rhf_grad.contract_h1e_dm(mol, vxc1[1, 1:], oo0b + dmz1doob, hermi=0)

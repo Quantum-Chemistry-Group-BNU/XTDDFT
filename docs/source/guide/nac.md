@@ -25,19 +25,28 @@ where for **excited–excited** pairs ($I, J \ge 1$) the amplitude-response term
 
 ## Native Analytic NAC Drivers
 
-Import the driver matching your reference (`roks` vs `uks`) and response family (`sc`, `sfu`, `xsf`, `sf`), construct `AnalyticNAC(td, pairs=...)` after `td.kernel()`, and call `.kernel()`:
+After `td.kernel()`, select the analytic implementation with `engine`.
+The hand-written driver is selected from the reference and the TDA solver.
+The existing `AnalyticNAC(td, pairs)` imports below still work. Omitting
+`engine` in `td.nac_method()` retains central differences.
 
 ```python
 from XTDDFT.XTDDFT.xtda import XTDA
-from XTDDFT.XTDDFT.nac.nac_roks_sc import AnalyticNAC
 
 td = XTDA(mf, method=0, davidson=False, use_delta_a=True)
 td.kernel(nstates=3)
-
-# State 0 is the reference ground state; 1, 2, 3 are excited roots
-couplings = AnalyticNAC(td, pairs=[(0, 1), (1, 2)]).kernel()
-d01 = couplings[(0, 1)]  # shape: (mol.natm, 3), unit: bohr^-1
+pairs = [(0, 1), (1, 2)]
+manual = td.nac_method(pairs=pairs, engine="manual").kernel()
+ad = td.nac_method(pairs=pairs, engine="ad").kernel()
+jac = td.nac_grad_method(pairs=pairs, engine="ad").kernel()
+d01 = ad[0, 1]
+jac12 = jac[1, 2]
 ```
+
+A vector has shape `(N, 3)` in bohr⁻¹. Its Jacobian has shape `(3N, 3N)`
+in bohr⁻², with the NAC component on the first axis and the differentiation
+coordinate on the second. State 0 is the SCF reference. Positive labels
+start at 1. The AD drivers accept `grid_response=True` for moving grids.
 
 All five analytic drivers accept `kernel(use_etfs=True)` to apply electron translation factors (ETFs) for that call. This removes the antisymmetric AO overlap contribution and preserves the orbital response. Keep the default `use_etfs=False` when comparing with finite differences.
 
@@ -62,16 +71,15 @@ For a molecular ROKS reference, use the same driver and state labels as on CPU.
 from pyscf import dft
 from XTDDFT.utils.backend import set_backend
 from XTDDFT.XTDDFT.xtda import XTDA
-from XTDDFT.XTDDFT.nac.nac_roks_sc import AnalyticNAC
 
 set_backend("gpu")
 mf = dft.ROKS(mol, xc="pbe").to_gpu().density_fit(auxbasis="weigend").run()
 td = XTDA(mf, davidson_backend="gpu")
 td.kernel(nstates=3)
-vectors = AnalyticNAC(td, pairs=[(0, 1), (1, 2)]).kernel()
+vectors = td.nac_method(pairs=[(0, 1), (1, 2)], engine="manual").kernel()
 ```
 
-The GPU evaluates the AO response, XC contractions and integral derivatives. SciPy runs GMRES on the packed orbital rotations. The Z-vector back-substitution reuses the last AO response when the residual check used the exact solution returned by GMRES. The returned vectors are NumPy arrays. Use conventional integrals or RI-JK for ROKS and UKS. GPU analytic NACs exclude meta-GGAs, NLC and nonzero GGA gradient shifts. Molecular [MECI](gradients_meci.md) uses the same GPU gradient and NAC drivers.
+The GPU evaluates the AO response, XC contractions and integral derivatives. SciPy runs GMRES on the packed orbital rotations. The Z-vector back-substitution reuses the last AO response when the residual check used the exact solution returned by GMRES. The manual NAC driver returns NumPy arrays. AD and joint property drivers return CuPy arrays on GPU. Use conventional integrals or RI-JK for ROKS and UKS. Hand-written GPU NACs exclude meta-GGAs, NLC and nonzero GGA gradient shifts. Molecular [MECI](gradients_meci.md) uses the same GPU gradient and NAC drivers.
 
 ## Two gradients and one NAC on CPU or GPU
 
@@ -82,14 +90,16 @@ integrals or RI-JK (`mf.density_fit()`, `only_dfj=False`). The restrictions on
 both the gradient and the NAC apply. This example uses ROKS `XSF_TDA_down`.
 
 ```python
-from XTDDFT.XTDDFT.nac.nac_roks_xsf import AnalyticNAC
+g1, g2, d12 = td.nac_method((1, 2), engine="manual").kernel_with_gradients()
 
-g1, g2, d12 = AnalyticNAC(td, (1, 2)).kernel_with_gradients()
+# The same request with static AD
+r = td.property_method(("gradient", "nac"), states=(1, 2), pairs=(1, 2), engine="ad").kernel()
+g1, g2, d12 = r["gradient"][1], r["gradient"][2], r["nac"][1, 2]
 ```
 
 The total gradients (Hartree/bohr) follow the requested order. The NAC
 (bohr⁻¹) follows the same sign and `use_etfs` conventions as `kernel()`.
-The three Z equations share batched Fock responses. ROKS uses the shared
+For fixed-grid excited-state pairs, the three Z equations share batched Fock responses. ROKS uses the shared
 VC, VO and OC rotations. UKS uses separate alpha and beta VO rotations.
 The ROKS GPU path shares low-rank factors between XC and RI-K. GMRES checks each
 residual again at its original scale and continues only where needed.

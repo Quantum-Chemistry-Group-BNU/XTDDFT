@@ -3,6 +3,7 @@
 import numpy as np
 
 from ..base import mf_info
+from ..grad._backend import df_occupied
 from ..xtda import XTDA
 from ...utils.backend import _asnumpy, xp
 from ...utils.nac_tools import (
@@ -96,7 +97,8 @@ class AnalyticNAC(_AnalyticNAC):
             )
             if delta_a:
                 core, opened, virtual = slice(nc), slice(nc, nc + no), slice(nc + no, None)
-                open_dm = coeff[:, opened] @ coeff[:, opened].T * 0.5
+                co = coeff[:, opened] * np.sqrt(0.5)
+                open_dm = df_occupied(mf, co @ co.T, co)
                 spin_fock = coeff.T @ mf.get_k(mol, open_dm) @ coeff
 
         results = {}
@@ -197,7 +199,8 @@ class AnalyticNAC(_AnalyticNAC):
                     eri_terms.append((reference_spin_density, relaxed, reference_exchange, -1.))
             if i and delta_a:
                 # 加上 ΔA 的全程交换积分导数 K_full^xi(D_O, D_delta)，D_delta 已包含 1/gap。
-                eri_terms.append((open_dm[None], delta_dm[None], (0, 1, 1), 1.0))
+                open_batch = [open_dm] if hasattr(open_dm, "factor_l") else open_dm[None]
+                eri_terms.append((open_batch, delta_dm[None], (0, 1, 1), 1.0))
 
             de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
             de += _contract_one_electron(

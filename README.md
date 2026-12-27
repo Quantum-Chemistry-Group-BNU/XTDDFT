@@ -281,11 +281,54 @@ above. For an ALDA0 GGA functional, their transverse AO contractions
 use only the density component while retaining the GGA functional in
 the XC evaluation.
 
+## Analytic molecular properties
+
+Run `td.kernel()` first. XTDA, SF-TDA-up and XSF-TDA-down use the same
+[property drivers](XTDDFT/properties.py) on CPU and GPU. Select
+`engine="manual"` for hand-written gradients or NACs and `engine="ad"`
+for static automatic differentiation. The numbers below are physical state
+labels. The reference is 0 and excited roots start at 1.
+
+```python
+pair = (1, 2)
+g1 = td.nuc_grad_method(state=1, engine="manual").kernel()
+g1_ad = td.nuc_grad_method(state=1, engine="ad").kernel()
+d12 = td.nac_method(pairs=pair, engine="ad").kernel()[pair]
+h1 = td.hessian_method(state=1).kernel()
+jac12 = td.nac_grad_method(pairs=pair).kernel()[pair]
+mu12 = td.transition_dipole_method(pairs=pair).kernel()[pair]
+dmu12 = td.transition_dipole_grad_method(pairs=pair).kernel()[pair]
+```
+
+When several properties are needed, share the response in one call.
+
+```python
+r = td.property_method(
+    ("gradient", "hessian", "nac", "nac_gradient", "transition_dipole", "dipole_gradient"),
+    states=(1, 2), pairs=(1, 2), engine="ad",
+).kernel()
+g1, h2, d12 = r["gradient"][1], r["hessian"][2], r["nac"][1, 2]
+
+# After soc.kernel() on a SOCSI instance
+hso = soc.soc_method().kernel()
+dhso = soc.soc_grad_method().kernel()
+```
+
+The joint driver defaults to AD. Hessians and the nuclear derivatives of
+NACs, complex SOC matrices and transition dipoles require AD. Fixed grids
+are the default. Set `grid_response=True` for moving atom-centered Becke
+grids. Existing `analytic_*` methods remain available. The
+[CH₂ example](examples/molecule/CH2/ad_property/README.md) demonstrates
+`PropertyDriver([xtda, sf, xsf], ...).kernel()` for shared orbital response
+and [two-root GPU calculations](examples/molecule/CH2/ad_property/run.py).
+
 ## Non-adiabatic couplings
 
 [Molecular NACs](docs/source/guide/nac.md) run on CPU and GPU. Set the backend
-before building the reference. GPU analytic NACs use GPU4PySCF for the AO
-response and integral derivatives and return NumPy arrays.
+before building the reference. The original `td.nac_method()` call defaults to
+`engine="fd"`. Specify `engine="manual"` or `engine="ad"` for analytic NACs.
+The original manual NAC driver returns NumPy arrays on both backends. AD
+and joint drivers return arrays on the selected backend.
 
 The finite-difference NAC driver supports molecular ROKS with XTDA
 (`method=0`), SF-TDA-up, and XSF-TDA-down. State 0 is the reference determinant.
@@ -316,10 +359,8 @@ and XSF-TDA-down (`SA=0`, `remove=False`) with ALDA0, MCOL, COL, or pure HF.
 The standard `pyscf-forge` dependency is sufficient.
 
 ```python
-from XTDDFT.XTDDFT.nac.nac_uks_sf import AnalyticNAC
-
 # td is an unrestricted SF-TDA object after td.kernel()
-vectors = AnalyticNAC(td, pairs=[(1, 2)]).kernel()
+vectors = td.nac_method(pairs=[(1, 2)], engine="manual").kernel()
 coupling_12 = vectors[(1, 2)]  # bohr^-1
 ```
 

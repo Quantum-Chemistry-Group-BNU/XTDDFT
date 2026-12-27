@@ -129,7 +129,41 @@ def sc_q_dm(dm, transition, doo, dvv):
     return df_spin_batch(dm, factors)
 
 
-def sc_jk_derivatives(td, reference, relaxed, transition, hyb, alpha, omega, delta=None):
+def _df_response_dm(mf, dm):
+    """Preserve small NAC response densities in GPU RI-JK and its derivatives."""
+    if not _gpu_ri_jk(mf) or hasattr(dm, "factor_l") or hasattr(dm, "mo_coeff"):
+        return dm
+    # GPU4PySCF 1.9.4 drops singular values below 1e-8, sometimes every column.
+    # Retain existing low-rank factors above. For a dense response use D = D Iᵀ.
+    from gpu4pyscf.lib.cupy_helper import tag_array
+    xp = require_cupy()
+    eye = xp.eye(dm.shape[-1], dtype=dm.dtype)
+    # 三维批次共享同一右因子，RI-K 每个辅助基分块只需变换 I 一次。
+    right = eye if dm.ndim == 3 else xp.broadcast_to(eye, dm.shape)
+    return tag_array(dm, factor_l=dm, factor_r=right)
+
+
+def df_reference_exchange(mf, reference, relaxed, occupied):
+    """Factor the occupied side of the two reference exchange contributions."""
+    a, b = reference
+    ra, rb = relaxed
+    ca, cb = occupied
+    if getattr(mf.mo_coeff, "ndim", None) == 2:
+        # The RO closed shell is shared. Only alpha has the open-shell columns.
+        return ((a - b, ra, ca[:, cb.shape[1]:]), (b, ra + rb, cb))
+    return ((a, ra, ca), (b, rb, cb))
+
+
+def _df_derivative_opt(mol, auxmol, omega):
+    from gpu4pyscf.df.grad.rhf import Int3c2eOpt
+
+    # 积分核显式传 omega。GPU4PySCF 1.9.4 另据 mol.omega 选择度量分解。
+    # 长程与 SCF 一样先尝试 Cholesky，避免提前丢弃小的正特征值。
+    with mol.with_range_coulomb(min(omega, 0.)), auxmol.with_range_coulomb(omega):
+        return Int3c2eOpt(mol, auxmol).build()
+
+
+def sc_jk_derivatives(td, reference, relaxed, transition, hyb, alpha, omega, delta=None, *, occupied=None):
     """XTDA、UTDA 的积分导数。常规积分的全程 J/K 与 ΔA 共用一次遍历。"""
     mf = td.base._scf
     xp = array_module(mf)
@@ -139,15 +173,30 @@ def sc_jk_derivatives(td, reference, relaxed, transition, hyb, alpha, omega, del
     x = xa[0] + xb[0]
     pairs, jf, kf = [[x, x.T]], [2.], [0.]
     de = 0
-    if fitted:
-        from gpu4pyscf.df.grad.tduks import Gradients
+    # RI-JK 直接收缩 (2D+R,R)，第二侧用占据轨道作精确因子。
+    # 大体系若单对交换中间量也放不下，仍走原来的主机分块路径。
+    paired = (fitted and occupied is not None and td.auxbasis_response and _gpu_ri_jk(mf)
+              and 2 * mf.with_df.auxmol.nao * mf.mol.nao * occupied[0].shape[1] * 8
+              <= gpu_available_memory() // 4)
+    if fitted and not paired:
+        from gpu4pyscf.df.grad.uhf import _jk_energy_per_atom
+        from ._df_host_oo import jk_energy_per_atom_host_oo, should_use_host_oo
         # RI 的密度分解有筛选阈值，保留原来两次分解的顺序和辅助基响应。
         z = xp.stack([.5 * (d + d.T) for d in relaxed])
         total = z + xp.stack(reference)
 
+        def get_veff_df(dm, j, k, op):
+            auxmol = mf.with_df.auxmol
+            int3c2e_opt = _df_derivative_opt(mf.mol, auxmol, op)
+            fn = (jk_energy_per_atom_host_oo
+                  if should_use_host_oo(int3c2e_opt.mol, auxmol, dm, hermi=1)
+                  else _jk_energy_per_atom)
+            return fn(int3c2e_opt, dm, j, k, hermi=1,
+                      auxbasis_response=td.auxbasis_response,
+                      verbose=td.verbose, omega=op) * .5
+
         def reference_term(j, k, op):
-            return 2 * (Gradients.get_veff(td, mf.mol, total, j, k, omega=op, hermi=1)
-                        - Gradients.get_veff(td, mf.mol, z, j, k, omega=op, hermi=1))
+            return 2 * (get_veff_df(total, j, k, op) - get_veff_df(z, j, k, op))
 
         de = reference_term(1., hyb, 0.)
         if omega:
@@ -162,7 +211,12 @@ def sc_jk_derivatives(td, reference, relaxed, transition, hyb, alpha, omega, del
     if hyb or omega:
         exchange = [xa, xb]
         weights = [4., 4.]
-        if not fitted:
+        if paired:
+            for r, d, c in df_reference_exchange(mf, reference, (ra, rb), occupied):
+                if c.size:
+                    exchange.append([_df_response_dm(mf, d), df_occupied(mf, r, c)])
+                    weights.append(2.)
+        elif not fitted:
             exchange.extend(([ra, a], [rb, b]))
             weights.extend((2., 2.))
         pairs.extend(exchange)
@@ -262,7 +316,7 @@ def jk_energies_per_atom(
 
 
 def df_jk_energies_per_atom(mf, dm_list, j_factor=None, k_factor=None,
-                           omega=None, hermi=0, sum_results=False, verbose=None):
+                           omega=None, hermi=0, sum_results=False, verbose=None, *, opt=None):
     """GPU4PySCF's density-pair derivative, including auxiliary-basis response.
 
     Use the same interface as gpu4pyscf.df.grad.tduks_sf (1.8.1). Preserve
@@ -272,10 +326,18 @@ def df_jk_energies_per_atom(mf, dm_list, j_factor=None, k_factor=None,
     from gpu4pyscf.df.grad.tdrhf import Gradients
 
     grad = SimpleNamespace(base=SimpleNamespace(_scf=mf), auxbasis_response=True)
-    if isinstance(dm_list, (list, tuple)) and len(dm_list) > 1:
+    if isinstance(dm_list, (list, tuple)):
         n = len(dm_list)
         if any(f is not None and len(f) != n for f in (j_factor, k_factor)):
             raise ValueError("J/K factor counts must match the density-pair count")
+        if omega and omega > 0 and k_factor is not None and (j_factor is None or not any(j_factor)):
+            from gpu4pyscf.df.grad.tdrhf import _jk_energies_per_atom
+            auxmol = mf.with_df.auxmol
+            mf.with_df.reset()
+            opt = _df_derivative_opt(mf.mol, auxmol, omega)
+            return _jk_energies_per_atom(opt, dm_list, None, k_factor, sum_results,
+                                         verbose=verbose, omega=omega)
+    if isinstance(dm_list, (list, tuple)) and (len(dm_list) > 1 or opt is not None):
         if (sum_results and not omega and isinstance(hermi, int) and is_gpu_mf(mf)
                 and all(isinstance(p, (tuple, list)) and len(p) == 2 for p in dm_list)):
             # 纯 J 对单独成批，避免生成交换中间量。保留列表语义和辅助基响应。
@@ -292,8 +354,13 @@ def df_jk_energies_per_atom(mf, dm_list, j_factor=None, k_factor=None,
                     batch = ids[start:stop]
                     jf = [j_factor[i] for i in batch] if j_factor is not None else None
                     kf = [factors[i] for i in batch] if factors is not None else None
+                    pairs = [dm_list[i] for i in batch]
+                    jf = jf if jf and any(jf) else None
+                    if opt is not None:
+                        from gpu4pyscf.df.grad.tdrhf import _jk_energies_per_atom
+                        return _jk_energies_per_atom(opt, pairs, jf, kf, True, verbose=verbose, omega=0.)
                     return Gradients.jk_energies_per_atom(
-                        grad, [dm_list[i] for i in batch], jf if jf and any(jf) else None, kf,
+                        grad, pairs, jf, kf,
                         omega=0., hermi=hermi, sum_results=True, verbose=verbose)
 
                 work = max(_df_pair_work(mf, dm_list[i], factors is not None) for i in ids)

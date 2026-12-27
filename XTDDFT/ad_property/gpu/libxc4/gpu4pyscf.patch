@@ -1,0 +1,46 @@
+--- a/dft/libxc.py
++++ b/dft/libxc.py
+@@ -173,6 +173,7 @@
+ class XCfun:
+     def __init__(self, xc, spin, omega=0):
+         self.spin = spin
++        self._lxc_omega = omega
+         self._spin = 1 if spin == 'unpolarized' else 2
+         if isinstance(xc, str):
+             xc = xc.upper()
+@@ -213,7 +214,11 @@
+     rsh_coeff = libxc_cpu.rsh_coeff
+ 
+     def compute(self, inp, output=None, do_exc=True, do_vxc=True, do_fxc=False, do_kxc=False, do_lxc=False):
+-        assert not do_lxc
++        if do_lxc:
++            if self._lxc_omega:
++                raise NotImplementedError("CUDA Lxc requires the default range separation")
++            from .libxc4 import compute
++            return compute(self.func_id, self._spin, inp, (do_exc, do_vxc, do_fxc, do_kxc, do_lxc))
+         assert self.on_gpu
+ 
+         if isinstance(inp, cupy.ndarray):
+--- a/dft/numint.py
++++ b/dft/numint.py
+@@ -1801,6 +1801,9 @@
+     Different from PySCF, this function employ cuda version libxc
+     '''
+     if omega is None: omega = ni.omega
++    if deriv == 4:
++        from .libxc4 import evaluate
++        return evaluate(xc_code, rho, deriv, spin, omega)
+     if xctype is None: xctype = ni._xc_type(xc_code)
+ 
+     if spin is None:
+@@ -2242,6 +2245,10 @@
+ 
+     def eval_xc_eff(self, xc_code, rho, deriv=1, *, omega=None, xctype=None,
+                     spin=None, work=None, inplace=False):
++        if deriv == 4:
++            if inplace:
++                raise NotImplementedError("CUDA Lxc requires out-of-place evaluation")
++            return eval_xc_eff(self, xc_code, rho, deriv, omega, xctype, spin=spin)
+         if spin is None:
+             if rho.ndim >= 2 and rho.shape[0] == 2:
+                 spin = 1

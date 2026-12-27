@@ -58,7 +58,24 @@ docs = [
 
 [tool.setuptools]
 include-package-data = true
-packages = ["XTDDFT", "XTDDFT.XTDDFT", "XTDDFT.XTDDFT.soc", "XTDDFT.XTDDFT.ssc", "XTDDFT.utils", "XTDDFT.experiment", "XTDDFT.experiment.MECI_op", "XTDDFT.experiment.nac", "XTDDFT.XTDDFT.grad", "XTDDFT.XTDDFT.optimize", "XTDDFT.XTDDFT.nac"]
+packages = [
+  "XTDDFT",
+  "XTDDFT.XTDDFT",
+  "XTDDFT.XTDDFT.ad_property",
+  "XTDDFT.XTDDFT.ad_property.autodiff",
+  "XTDDFT.XTDDFT.ad_property.gpu",
+  "XTDDFT.XTDDFT.ad_property.hf",
+  "XTDDFT.XTDDFT.ad_property.molecular",
+  "XTDDFT.XTDDFT.grad",
+  "XTDDFT.XTDDFT.nac",
+  "XTDDFT.XTDDFT.optimize",
+  "XTDDFT.XTDDFT.soc",
+  "XTDDFT.XTDDFT.ssc",
+  "XTDDFT.utils",
+  "XTDDFT.experiment",
+  "XTDDFT.experiment.MECI_op",
+  "XTDDFT.experiment.nac",
+]
 
 [tool.setuptools.package-dir]
 "XTDDFT" = "."

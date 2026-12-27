@@ -41,6 +41,148 @@ CASES = (
 )
 
 
+@pytest.mark.parametrize("spin, charge", [(2, 0), (3, 1)])
+def test_molecular_derivative_api(spin, charge):
+    from XTDDFT.XTDDFT.nac import nac_roks_sc, nac_roks_sfu, nac_roks_xsf
+    from XTDDFT.XTDDFT.optimize._geometry import _excited_overlap_matrix
+    from XTDDFT.XTDDFT.soc import SOCSI
+
+    mol = gto.M(atom=ATOM, spin=spin, charge=charge, basis="sto-3g", verbose=0)
+    mf = dft.ROKS(mol, xc="HF").run(conv_tol=1e-13, conv_tol_grad=1e-11, max_cycle=200)
+    assert mf.converged
+    soc = SOCSI(mf, nstates=(2, 2, 2), xsf_method=2, sf_method=2, davidson=False)
+    with pytest.raises(RuntimeError, match="kernel"):
+        soc.analytic_derivatives()
+    soc.kernel(printnum=0)
+    responses = {}
+    ground = None
+    for name in ("xtda", "sf", "xsf"):
+        td = getattr(soc, name)
+        r = responses[name] = td.analytic_derivatives(ground=ground)
+        ground = r.ground
+        np.testing.assert_allclose(r.gradient[0], td.nuc_grad_method(1).kernel(), atol=1e-9, rtol=0)
+        np.testing.assert_allclose(r.hessian, r.hessian.swapaxes(1, 2), atol=1e-10, rtol=0)
+        d, jac = r.nac(1, 2)
+        g1, g2, d12 = td.analytic_pair(1, 2)
+        np.testing.assert_allclose(td.analytic_gradient(), r.gradient[0], atol=1e-9, rtol=0)
+        np.testing.assert_allclose([g1, g2], r.gradient[:2], atol=1e-9, rtol=0)
+        np.testing.assert_allclose(d12, d, atol=1e-9, rtol=0)
+        np.testing.assert_allclose(td.analytic_nac(1, 2), d, atol=1e-9, rtol=0)
+        with pytest.raises(ValueError, match="distinct"):
+            td.analytic_pair(1, 1)
+        np.testing.assert_allclose(r.nac(2, 1)[0], -d, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(r.nac(2, 1)[1], -jac, atol=1e-9, rtol=0)
+        mu, dmu = r.transition_dipole(1, 2)
+        np.testing.assert_allclose(mu, td.transition_dipole_matrix()[0, 1], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(dmu.sum(axis=0), 0, atol=1e-10, rtol=0)
+
+    result = soc.analytic_derivatives(responses=responses)
+    n = 7 * (spin + 1)
+    assert result.gradient.shape == (3, 3, n, n)
+    assert result.gradient.dtype == np.complex128
+    assert np.max(abs(result.gradient.imag)) > 1e-7
+    np.testing.assert_allclose(result.gradient.sum(0), 0, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(result.dipole_gradient.sum(0), 0, atol=1e-10, rtol=0)
+
+    # 沿第二个原子的 y 方向，用旧接口直接复核一整列核响应，按跨几何重叠定相。
+    def sample(h):
+        xyz = mol.atom_coords()
+        xyz[1, 1] += h
+        other = mol.set_geom_(xyz, unit="Bohr", inplace=False)
+        ref = dft.ROKS(other, xc="HF").run(dm0=mf.make_rdm1(), conv_tol=1e-13, conv_tol_grad=1e-12,
+                                           max_cycle=200)
+        assert ref.converged
+        trial = SOCSI(ref, nstates=(2, 2, 2), xsf_method=2, sf_method=2, davidson=False)
+        trial.kernel(printnum=0)
+        signs, values = {}, {}
+        for name, module in (("xsf", nac_roks_xsf), ("xtda", nac_roks_sc), ("sf", nac_roks_sfu)):
+            td = getattr(trial, name)
+            ov = _excited_overlap_matrix(getattr(soc, name), td).diagonal()
+            assert np.min(abs(ov)) > .99
+            signs[name] = np.sign(ov)
+            parity = signs[name].prod()
+            d = module.AnalyticNAC(td, pairs=[(1, 2)]).kernel()[1, 2]
+            values[name] = np.r_[td.nuc_grad_method(1).kernel().ravel(), parity * d.ravel(),
+                                 parity * td.transition_dipole_matrix()[0, 1]]
+        phase = np.r_[np.tile(signs["xsf"], spin - 1), np.ones(spin + 1),
+                      np.tile(signs["xtda"], spin + 1), np.tile(signs["sf"], spin + 3)]
+        values["soc"] = trial.mysi.hso * phase[:, None] * phase
+        return values
+
+    step = 1e-4
+    p, m = sample(step), sample(-step)
+    p2, m2 = sample(2 * step), sample(-2 * step)
+    fd = {k: (8 * (p[k] - m[k]) - p2[k] + m2[k]) / (12 * step) for k in p}
+    for name, r in responses.items():
+        actual = np.r_[r.hessian[0, :, 4], r.nac(1, 2)[1][:, 4], r.transition_dipole(1, 2)[1][1, 1]]
+        np.testing.assert_allclose(actual, fd[name], atol=1e-7, rtol=0)
+    np.testing.assert_allclose(result.gradient[1, 1], fd["soc"], atol=1e-9, rtol=0)
+
+
+def test_unrestricted_pair_adjoint():
+    """Independent alpha and beta rotations must agree with implicit differentiation."""
+    mol = gto.M(atom=ATOM, spin=2, basis="sto-3g", verbose=0)
+    mf = dft.UKS(mol, xc="HF").density_fit(auxbasis="weigend")
+    mf.run(conv_tol=1e-13, conv_tol_grad=1e-11, direct_scf_tol=1e-16, max_cycle=200)
+    assert mf.converged
+    for solver in (XTDA, SF_TDA_up, XSF_TDA_down):
+        opts = {} if solver is XTDA else dict(method=2)
+        if solver is XSF_TDA_down:
+            opts["SA"] = 0
+        td = solver(mf, davidson=False, **opts)
+        td.kernel(nstates=2)
+        ref = td.analytic_derivatives(order=1)
+        g2, g1, d21 = td.analytic_pair(2, 1, use_etfs=True)
+        for engine in ("manual", "ad"):
+            values = td.nac_method((2, 1), engine=engine).kernel(use_etfs=True)
+            np.testing.assert_allclose(values[2, 1], d21, atol=1e-9, rtol=0)
+        np.testing.assert_allclose(td.analytic_gradient(2), ref.gradient[1], atol=1e-9, rtol=0)
+        np.testing.assert_allclose([g1, g2], ref.gradient, atol=1e-9, rtol=0)
+        np.testing.assert_allclose(d21, ref.nac(2, 1, use_etfs=True), atol=1e-9, rtol=0)
+        np.testing.assert_allclose(td.analytic_nac(2, 1, use_etfs=True), d21, atol=1e-9, rtol=0)
+
+
+def test_moving_becke_response():
+    """A collinear SF root needs only Kxc, including its moving-grid Hessian."""
+    mol = gto.M(atom=ATOM, spin=2, basis="sto-3g", verbose=0)
+
+    def solve(m):
+        mf = dft.UKS(m, xc="pbe0")
+        mf.grids.level = 0
+        mf.small_rho_cutoff = 0
+        mf.run(conv_tol=1e-13, conv_tol_grad=1e-12, max_cycle=200)
+        assert mf.converged
+        td = SF_TDA_up(mf, method=2, davidson=False)
+        td.kernel(nstates=2)
+        return td
+
+    td = solve(mol)
+    r = td.analytic_derivatives(2, grid_response=True)
+    moving = td.property_method(("gradient", "nac"), pairs=(2, 1), engine="ad", grid_response=True).kernel()
+    np.testing.assert_allclose(moving["gradient"][2], r.gradient[1], atol=1e-9, rtol=0)
+    np.testing.assert_allclose(moving["nac"][2, 1], r.nac(2, 1)[0], atol=1e-9, rtol=0)
+    grad = td.mf.nuc_grad_method()
+    grad.grid_response = True
+    np.testing.assert_allclose(r.ground.gradient.reshape(3, 3), grad.kernel(), atol=1e-9, rtol=0)
+    np.testing.assert_allclose(r.gradient.sum(1), 0, atol=1e-10, rtol=0)
+    for mat in (r.hessian, r.nac(1, 2)[1]):
+        np.testing.assert_allclose(mat.reshape(-1, 3, 3).sum(1), 0, atol=1e-9, rtol=0)
+    with pytest.raises(ValueError, match="grid response"):
+        td.analytic_derivatives(2, ground=r.ground, grid_response=False)
+
+    def sample(h):
+        coords = mol.atom_coords()
+        coords[1, 1] += h
+        displaced = solve(mol.set_geom_(coords, unit="Bohr", inplace=False))
+        first = displaced.analytic_derivatives(2, order=1, grid_response=True)
+        return np.column_stack((displaced.e + displaced.mf.e_tot, first.gradient.reshape(2, 9)))
+
+    h = 0.0005
+    fd = (8 * (sample(h) - sample(-h)) - sample(2*h) + sample(-2*h)) / (12*h)
+    np.testing.assert_allclose(r.gradient[:, 1, 1], fd[:, 0], atol=1e-7, rtol=0)
+    np.testing.assert_allclose(r.hessian[:, :, 4], fd[:, 1:], atol=1e-7, rtol=0)
+
+
 @pytest.mark.parametrize("nblock", [2, 4])
 def test_cpu_tda_derivative_batch_keeps_exchange_direction(nblock):
     from pyscf import lib
@@ -616,7 +758,9 @@ def test_alda0_density_derivative_matches_finite_difference(xc, xctype):
     np.testing.assert_allclose(df_beta, df_beta_fd, rtol=1e-6, atol=1e-7)
 
 
-@pytest.mark.parametrize("xc,xctype", [("lda,vwn", "LDA"), ("blyp", "GGA"), ("tpss", "MGGA")])
+@pytest.mark.parametrize("xc,xctype", [
+    ("lda,vwn", "LDA"), ("blyp", "GGA"), ("pbe0", "GGA"), ("tpss", "MGGA"), ("m06-2x", "MGGA"),
+])
 def test_alda0_small_spin_limit_matches_finite_difference(xc, xctype):
     """ALDA0 small-spin quadrature must stay finite at m = 0 and match FD derivatives."""
     from types import SimpleNamespace
@@ -798,6 +942,12 @@ def test_unprojected_xsf_gradient_oo_trace(xc, df, foo, fglobal):
     td = solve(mol)
     assert abs(np.trace(td._state_analysis_blocks(0)[3])) > 0.1
     gradients = [td.nuc_grad_method(state=i).kernel()[1, 1] for i in (1, 3)]
+    adjoint = td.analytic_pair(1, 3)
+    np.testing.assert_allclose([g[1, 1] for g in adjoint[:2]], gradients, atol=1e-9, rtol=0)
+    trial = deepcopy(td)
+    trial.e[1] = trial.e[2] - 1e-10
+    with pytest.raises(ValueError, match="not isolated"):
+        trial.analytic_pair(1, 3)
     for step in (2e-4, 5e-5):
         delta = np.zeros_like(mol.atom_coords())
         delta[1, 1] = step

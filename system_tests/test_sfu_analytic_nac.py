@@ -68,6 +68,7 @@ def _state_overlap(bra, ket):
 
 @pytest.mark.parametrize("xc, method, fitted, davidson, step", [
     ("0.25*HF+0.75*SLATER,VWN", 0, False, False, 5e-4),
+    ("m06-2x", 0, False, False, 1e-4),
     ("pbe0", 1, False, True, 5e-4),
     ("pbe0", 2, True, False, 5e-4),
     ("hse06", 2, True, False, 1e-4),

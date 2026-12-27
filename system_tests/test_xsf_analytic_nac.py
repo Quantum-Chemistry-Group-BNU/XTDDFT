@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from pyscf import dft, gto, scf
+from pyscf import dft, gto, lib, scf
 
 from XTDDFT.XTDDFT import xsf_tda_down
 from XTDDFT.XTDDFT.nac import nac_roks_xsf
@@ -39,7 +39,14 @@ def test_b88_shift_small_gradient_hessian():
                                    atol=2e-15, rtol=2e-7)
 
 
-def test_fock_grad_shift_default_and_davidson(mol):
+@pytest.fixture
+def serial_fock():
+    # The zero-shift checks require bitwise equality across repeated Fock builds.
+    with lib.with_omp_threads(1):
+        yield
+
+
+def test_fock_grad_shift_default_and_davidson(mol, serial_fock):
     mf = dft.ROKS(mol, xc="BLYP")
     mf.grids.level = 0
     mf.run(conv_tol=1e-12)
@@ -64,7 +71,7 @@ def test_fock_grad_shift_default_and_davidson(mol):
         XSF_TDA_down(mf, method=2, fock_grad_shift=5e-9)
 
 
-def test_mcol_and_fock_shifts_are_independent(mol):
+def test_mcol_and_fock_shifts_are_independent(mol, serial_fock):
     pytest.importorskip("mcfun")
     mf = dft.ROKS(mol, xc="BLYP")
     mf.grids.level = 0

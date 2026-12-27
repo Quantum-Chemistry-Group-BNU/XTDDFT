@@ -17,6 +17,19 @@ from XTDDFT.XTDDFT import sf_tda_up, xtda
 from XTDDFT.XTDDFT.base import XTDDFT_base
 
 
+def test_xc_derivative_by_atom():
+    from XTDDFT.utils.nac_tools import _contract_xc_derivative
+
+    rng = np.random.default_rng(64)
+    slices = [slice(0, 2), slice(2, 2), slice(2, 8), slice(8, 9)]
+    for spin in (1, 2):
+        xc = rng.normal(size=(spin, 4, 9, 9))[:, 1:]
+        dm = rng.normal(size=(spin, 9, 9))
+        expected = [np.einsum("sxpq,spq->x", xc[:, :, s], dm[:, s]) for s in slices]
+        np.testing.assert_allclose(_contract_xc_derivative(xc, dm, slices), 2 * np.array(expected),
+                                   atol=1e-13, rtol=0)
+
+
 def test_gradient_module_imports_preserve_thread_environment():
     keys = (
         "OMP_NUM_THREADS",
@@ -196,27 +209,44 @@ def test_sf_df_derivative_dispatch_preserves_nonsymmetric_pairs(monkeypatch, mod
     pairs = [[transition, transition.T]]
     expected = np.array([[1., -2., 3.]])
 
-    def df_derivative(grad, dm_list, j_factor=None, k_factor=None, **kwargs):
-        assert grad.base._scf is mf
-        assert grad.auxbasis_response is True
+    from pyscf.gto import Mole
+    mf.mol = Mole()
+    mf.with_df = SimpleNamespace(auxmol=Mole(), reset=lambda: None)
+
+    def int3c(mol, auxmol):
+        assert mol is mf.mol and mol.omega == 0.
+        assert auxmol is mf.with_df.auxmol and auxmol.omega == omega
+        return SimpleNamespace(build=lambda: opt)
+
+    opt = object()
+
+    def df_derivative(grad, dm_list, j_factor, k_factor, sum_results, **kwargs):
+        if omega is None:
+            assert grad.base._scf is mf
+            assert grad.auxbasis_response is True
+            assert j_factor == [0.]
+        else:
+            assert grad is opt and j_factor is None
         np.testing.assert_array_equal(dm_list[0][0], transition)
         np.testing.assert_array_equal(dm_list[0][1], transition.T)
-        assert j_factor == [0.]
         assert k_factor == [0.4]
         assert kwargs["omega"] == (0. if omega is None else omega)
-        assert kwargs["sum_results"] is True
+        assert sum_results is True
         return expected.copy()
 
     # Only the CUDA boundary is replaced. The production dispatch runs unchanged.
     for name in ("gpu4pyscf", "gpu4pyscf.df", "gpu4pyscf.df.grad",
-                 "gpu4pyscf.df.grad.tdrhf"):
+                 "gpu4pyscf.df.grad.tdrhf", "gpu4pyscf.df.grad.rhf"):
         stub = ModuleType(name)
         stub.__path__ = []
         monkeypatch.setitem(sys.modules, name, stub)
+    sys.modules["gpu4pyscf.df.grad.rhf"].Int3c2eOpt = int3c
+    sys.modules["gpu4pyscf.df.grad.tdrhf"]._jk_energies_per_atom = df_derivative
     sys.modules["gpu4pyscf.df.grad.tdrhf"].Gradients = SimpleNamespace(
         jk_energies_per_atom=df_derivative)
     actual = module.jk_energies_per_atom(
         mf, pairs, [0.], [0.4], omega=omega, sum_results=True)
+    assert mf.mol.omega == mf.with_df.auxmol.omega == 0.
     np.testing.assert_array_equal(actual, expected)
 
 

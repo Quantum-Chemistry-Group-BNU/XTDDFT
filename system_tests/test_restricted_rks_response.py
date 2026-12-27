@@ -16,7 +16,11 @@ from XTDDFT.utils.backend import set_backend
 
 def test_pbe0_rks_closed_shell_response():
     set_backend("cpu")
-    lib.num_threads(2)
+    with lib.with_omp_threads(2):
+        _check_pbe0_rks_closed_shell_response()
+
+
+def _check_pbe0_rks_closed_shell_response():
     mol = gto.M(
         atom="O 0 0 0; H 0 0 0.9572; H 0.9266 0 -0.2396",
         basis="sto-3g", unit="Angstrom", spin=0, verbose=0,

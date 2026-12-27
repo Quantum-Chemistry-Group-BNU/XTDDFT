@@ -28,13 +28,13 @@ msgstr ""
 #: ../../source/guide/nac.md:9
 #, python-brace-format
 msgid ""
-"govern radiationless transitions and conical-intersection branching planes. XTDDFT provides both "
-"**native analytic NAC drivers** (for molecular CPU ROKS and UKS calculations) and a **central "
+"govern radiationless transitions and conical-intersection branching planes. XTDDFT provides "
+"both **native analytic NAC drivers** (for molecular ROKS and UKS calculations) and a **central "
 "finite-difference NAC driver** with orbital and amplitude alignment. All returned coupling "
 "vectors have shape `(mol.natm, 3)` in units of $\\mathrm{bohr}^{-1}$."
 msgstr ""
-"主导无辐射跃迁以及锥形交叉点的分支平面。XTDDFT 同时提供 **原生解析 NAC 驱动**（用于分子 CPU ROKS 和 UKS 计算）和带轨道与振幅对齐的 **中心有限差分 NAC "
-"驱动**。所有返回的耦合矢量形状均为 `(mol.natm, 3)`，单位为 $\\mathrm{bohr}^{-1}$。"
+"决定了无辐射跃迁和锥形交叉的分支平面。XTDDFT 提供分子 ROKS 和 UKS 的**原生解析 NAC 驱动**，以及带轨道和振幅对齐的**中心差分 NAC 驱动**。耦合矢量形状均为 "
+"`(mol.natm, 3)`，单位为 $\\mathrm{bohr}^{-1}$。"
 
 #: ../../source/guide/nac.md:11
 msgid "Theory Overview"
@@ -43,16 +43,15 @@ msgstr "理论概述"
 #: ../../source/guide/nac.md:13
 #, python-brace-format
 msgid ""
-"Under the fixed-grid molecular CPU approximation (holding quadrature grid coordinates and weights"
-" fixed at the reference geometry while differentiating AO basis functions, core Hamiltonians, "
+"Under the fixed-grid molecular approximation (holding quadrature grid coordinates and weights "
+"fixed at the reference geometry while differentiating AO basis functions, core Hamiltonians, "
 "ERIs, and XC kernels), analytic derivative couplings between TDA states $I$ and $J$ decompose "
 "into an **explicit orbital-overlap (metric) contribution** constructed from the transition "
 "density $\\boldsymbol{\\gamma}^{IJ}$ and an **amplitude-response / Lagrangian contribution** "
-"solved via a single CPHF/CPKS Z-vector equation per state pair:"
+"solved via a single adjoint Z-vector equation per state pair:"
 msgstr ""
-"在固定格点分子 CPU 近似下（在参考构型处固定数值积分格点坐标与权重，同时对 AO 基函数、核哈密顿量、ERI 和 XC 核求导），TDA 态 $I$ 与 $J$ "
-"之间的解析导数耦合可分解为由跃迁密度 $\\boldsymbol{\\gamma}^{IJ}$ 构造的 **显式轨道重叠（度规）贡献** 以及通过为每对态求解单个 CPHF/CPKS Z "
-"矢量方程得到的 **振幅响应 / 拉格朗日贡献**："
+"在分子固定网格近似下，求导时保持参考几何的积分点和权重不变，微分 AO 基函数、单电子哈密顿量、双电子积分和 XC 核。TDA 态 $I$ 和 $J$ "
+"的解析导数耦合可分成两项。**轨道重叠项**由跃迁密度 $\\boldsymbol{\\gamma}^{IJ}$ 构造，**振幅响应项**通过每个态对的一条伴随 Z 矢量方程求解。"
 
 #: ../../source/guide/nac.md:15
 msgid ""
@@ -119,11 +118,22 @@ msgstr "原生解析 NAC 驱动"
 
 #: ../../source/guide/nac.md:28
 msgid ""
-"Import the driver matching your reference (`roks` vs `uks`) and response family (`sc`, `sfu`, "
-"`xsf`, `sf`), construct `AnalyticNAC(td, pairs=...)` after `td.kernel()`, and call `.kernel()`:"
+"After `td.kernel()`, select the analytic implementation with `engine`. The hand-written driver "
+"is selected from the reference and the TDA solver. The existing `AnalyticNAC(td, pairs)` "
+"imports below still work. Omitting `engine` in `td.nac_method()` retains central differences."
 msgstr ""
-"导入与所用参考态（`roks` 或 `uks`）及响应家族（`sc`、`sfu`、`xsf`、`sf`）匹配的驱动，在调用 `td.kernel()` 之后构造 `AnalyticNAC(td,"
-" pairs=...)`，并调用 `.kernel()`："
+"运行 `td.kernel()` 后，用 `engine` 选择解析实现。手写驱动根据参考态和 TDA 方法自动选择。下表中原有的 `AnalyticNAC(td, pairs)` "
+"仍可使用。`td.nac_method()` 省略 `engine` 时沿用中心差分。"
+
+#: ../../source/guide/nac.md:46
+msgid ""
+"A vector has shape `(N, 3)` in bohr⁻¹. Its Jacobian has shape `(3N, 3N)` in bohr⁻², with the "
+"NAC component on the first axis and the differentiation coordinate on the second. State 0 is "
+"the SCF reference. Positive labels start at 1. The AD drivers accept `grid_response=True` for "
+"moving grids."
+msgstr ""
+"NAC 矢量形状为 `(N, 3)`，单位为 bohr⁻¹。其 Jacobian 形状为 `(3N, 3N)`，单位为 bohr⁻²。第一轴为 NAC 分量，第二轴为求导坐标。态号 0 表示"
+" SCF 参考态，激发态从 1 开始。AD 驱动可设置 `grid_response=True` 计入移动网格响应。"
 
 #: ../../source/guide/nac.md:42
 msgid ""
@@ -158,9 +168,9 @@ msgstr "特定要求"
 msgid "`XTDDFT.XTDDFT.nac.nac_roks_sc`"
 msgstr "`XTDDFT.XTDDFT.nac.nac_roks_sc`"
 
-#: ../../source/guide/nac.md:46 ../../source/guide/nac.md:48 ../../source/guide/nac.md:49
-msgid "Molecular CPU ROKS/ROHF"
-msgstr "分子体系 CPU ROKS/ROHF"
+#: ../../source/guide/nac.md:57 ../../source/guide/nac.md:59 ../../source/guide/nac.md:60
+msgid "Molecular ROKS/ROHF"
+msgstr "分子 ROKS/ROHF"
 
 #: ../../source/guide/nac.md:46
 msgid "`XTDA`"
@@ -174,9 +184,9 @@ msgstr "遵循 `td.use_delta_a` 设置；实轨道/实振幅"
 msgid "`XTDDFT.XTDDFT.nac.nac_uks_sc`"
 msgstr "`XTDDFT.XTDDFT.nac.nac_uks_sc`"
 
-#: ../../source/guide/nac.md:47 ../../source/guide/nac.md:50
-msgid "Molecular CPU UKS/UHF"
-msgstr "分子体系 CPU UKS/UHF"
+#: ../../source/guide/nac.md:58 ../../source/guide/nac.md:61
+msgid "Molecular UKS/UHF"
+msgstr "分子 UKS/UHF"
 
 #: ../../source/guide/nac.md:47
 msgid "`XTDA` (UTDA)"
@@ -236,6 +246,75 @@ msgid ""
 msgstr ""
 "所有原生解析 NAC 驱动均支持常规积分与 RI-JK 密度拟合（`only_dfj=False`；注意 DF 校验会检查 ROKS/UKS 参考态族，其中 `nac_uks_sf` 显式支持 "
 "DF-UHF），并在内存预算内请求多个不同非对角态对时通过 `_NACXCCache` 自动共享已缓存的 XC 导数。"
+
+#: ../../source/guide/nac.md:65
+msgid "GPU execution"
+msgstr "GPU 计算"
+
+#: ../../source/guide/nac.md:67
+msgid ""
+"Select `set_backend(\"gpu\")` before building the reference and keep it active through the NAC "
+"call. For a molecular ROKS reference, use the same driver and state labels as on CPU."
+msgstr "构造参考态前调用 `set_backend(\"gpu\")`，直至 NAC 计算结束都保持该后端。分子 ROKS 使用与 CPU 相同的驱动和态号。"
+
+#: ../../source/guide/nac.md:82
+msgid ""
+"The GPU evaluates the AO response, XC contractions and integral derivatives. SciPy runs GMRES "
+"on the packed orbital rotations. The Z-vector back-substitution reuses the last AO response "
+"when the residual check used the exact solution returned by GMRES. The manual NAC driver "
+"returns NumPy arrays. AD and joint property drivers return CuPy arrays on GPU. Use conventional"
+" integrals or RI-JK for ROKS and UKS. Hand-written GPU NACs exclude meta-GGAs, NLC and nonzero "
+"GGA gradient shifts. Molecular [MECI](gradients_meci.md) uses the same GPU gradient and NAC "
+"drivers."
+msgstr ""
+"GPU 计算 AO 响应、XC 收缩和积分导数，SciPy 对打包的轨道旋转量求解 GMRES。若残差检查使用了 GMRES 返回的最终解，Z 矢量回代会复用最后一次 AO 响应。手写 "
+"NAC 驱动返回 NumPy 数组，GPU 上的 AD 和联合性质驱动返回 CuPy 数组。ROKS 和 UKS 可用常规积分或 RI-JK。GPU 手写 NAC 暂不支持 meta-"
+"GGA、NLC 和非零的 GGA 梯度偏移。分子 [MECI](gradients_meci.md) 复用同一套 GPU 梯度和 NAC 驱动。"
+
+#: ../../source/guide/nac.md:84
+msgid "Two gradients and one NAC on CPU or GPU"
+msgstr "在 CPU 或 GPU 上联合计算两个梯度和一个 NAC"
+
+#: ../../source/guide/nac.md:86
+msgid ""
+"Use the analytic driver for your solver and reference from the table above. After "
+"`td.kernel()`, request a single pair of distinct excited states on a single molecular grid. The"
+" joint driver supports ROKS and UKS with conventional integrals or RI-JK (`mf.density_fit()`, "
+"`only_dfj=False`). The restrictions on both the gradient and the NAC apply. This example uses "
+"ROKS `XSF_TDA_down`."
+msgstr ""
+"根据上表选择与求解器和参考态匹配的解析驱动。`td.kernel()` 收敛后，在同一分子网格上指定两个不同的激发态。联合驱动支持 ROKS 和 UKS，使用常规积分或 RI-"
+"JK（`mf.density_fit()`，`only_dfj=False`）。梯度和 NAC 各自的适用条件均需满足。此例使用 ROKS `XSF_TDA_down`。"
+
+#: ../../source/guide/nac.md:100
+msgid ""
+"The total gradients (Hartree/bohr) follow the requested order. The NAC (bohr⁻¹) follows the "
+"same sign and `use_etfs` conventions as `kernel()`. For fixed-grid excited-state pairs, the "
+"three Z equations share batched Fock responses. ROKS uses the shared VC, VO and OC rotations. "
+"UKS uses separate alpha and beta VO rotations. The ROKS GPU path shares low-rank factors "
+"between XC and RI-K. GMRES checks each residual again at its original scale and continues only "
+"where needed. This solves for Lagrange multipliers without forming nuclear derivatives of the "
+"orbital coefficients. MECI uses this path automatically when a projection step needs the "
+"analytic coupling. Independent calls to the gradient and NAC drivers retain their separate "
+"solves."
+msgstr ""
+"总梯度（Hartree/bohr）按输入顺序返回。NAC（bohr⁻¹）的符号和 `use_etfs` 约定与 `kernel()` 相同。固定网格下，两个激发态的三个 Z 方程共用批量 "
+"Fock 响应。ROKS 共用 VC、VO 和 OC 旋转，UKS 分别处理 α 和 β 自旋的 VO 旋转。在 GPU 上，ROKS 的 XC 和 RI-K 共用低秩因子。GMRES "
+"按各自原始尺度重新检查残差，仅在需要时继续迭代。由此求得拉格朗日乘子，无需构造轨道系数的核导数。MECI 投影步需要解析耦合时会自动使用此路径。单独调用梯度和 NAC 仍分别求解。"
+
+#: ../../source/guide/nac.md:111
+msgid ""
+"For spin-conserving TDA, ALDA0 (`method=0`) and MCOL spin flips (`method=1`, positive "
+"`collinear_samples`), the joint LDA/GGA driver makes two explicit XC grid passes. Before the Z "
+"solve, each block supplies both state gradients and the mixed NAC term. The driver releases the"
+" third derivatives after contracting that block. After the solve, the two gradient Z densities "
+"and the NAC response density share a second pass. For ALDA0, only the transverse kernel uses "
+"the density component alone. The longitudinal GGA response retains the density gradients on the"
+" same grid. The Fock responses inside GMRES still evaluate their own grid contributions."
+msgstr ""
+"对于自旋守恒 TDA、ALDA0（`method=0`）和 MCOL 自旋翻转（`method=1`，`collinear_samples` 为正），联合 LDA/GGA 驱动显式遍历两次 "
+"XC 网格。求解 Z 方程前，每块同时提供两态梯度和混合 NAC 项，收缩完即释放该块的三阶导数。求解后，两个梯度 Z 密度与 NAC 响应密度共享第二次遍历。ALDA0 "
+"只有横向核仅使用密度分量，纵向 GGA 响应保留同一网格上的密度梯度。GMRES 内部的 Fock 响应仍自行计算网格贡献。"
 
 #: ../../source/guide/nac.md:54
 msgid "Finite-Difference NAC Driver"
@@ -306,9 +385,9 @@ msgstr "支持（`SA>0` 需设置 `remove=True`）"
 msgid "Yes (`XSF_TDA_down` needs `SA=0, remove=False`)"
 msgstr "支持（`XSF_TDA_down` 需设置 `SA=0, remove=False`）"
 
-#: ../../source/guide/nac.md:81 ../../source/guide/nac.md:82
-msgid "CPU only"
-msgstr "仅限 CPU"
+#: ../../source/guide/nac.md:148 ../../source/guide/nac.md:149
+msgid "CPU and GPU"
+msgstr "CPU 和 GPU"
 
 #: ../../source/guide/nac.md:81 ../../source/guide/nac.md:82
 msgid "Molecular only"

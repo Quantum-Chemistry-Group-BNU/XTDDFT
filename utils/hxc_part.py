@@ -191,10 +191,13 @@ def alda0_kernel_values(ni, xc_code, rho, xctype, *, omega=None, with_kxc=False,
         rho_quad[0, 0] = ra_q
         rho_quad[1, 0] = rb_q
 
-    ev_q = ni.eval_xc_eff(
-        xc_code, rho_quad, deriv=3 if with_kxc else 2, xctype=xctype, spin=1, **omega_kw,
-    )
-    fxc_q = array_api.asarray(ev_q[2])
+    def eval_quad(deriv):
+        return ni.eval_xc_eff(xc_code, rho_quad, deriv=deriv, xctype=xctype, spin=1, **omega_kw)
+
+    ev_q = eval_quad(3 if with_kxc else 2)
+    # CPU Libxc 按最高阶选取不同算式，低密度下舍入误差被放大。Fxc 与构造 A 时用同一条路径。
+    fxc_q = eval_quad(2)[2] if with_kxc and isinstance(rho_quad, np.ndarray) else ev_q[2]
+    fxc_q = array_api.asarray(fxc_q)
     g_q = 0.5 * (
         fxc_q[0, 0, 0, 0] - fxc_q[0, 0, 1, 0] - fxc_q[1, 0, 0, 0] + fxc_q[1, 0, 1, 0]
     ).reshape(nq, ns)
@@ -527,7 +530,8 @@ def _add_hybrid_k(mf, v1, dm1, hybrid, hyb, omega, alpha, hermi):
     return v1 - _hybrid_k(mf, dm1, hyb, omega, alpha, hermi)
 
 def _add_spin_conserving_jk(mf, v1, dm1, hybrid, hyb, omega, alpha, hermi, with_j=True):
-    if (with_j and hermi == 0 and not omega and _gpu_ri_jk(mf)
+    # GPU4PySCF 的 RI 纯 J 只接收二维或三维密度，在下方先将两自旋求和。
+    if (hybrid and with_j and hermi == 0 and not omega and _gpu_ri_jk(mf)
             and hasattr(dm1, "mo1") and dm1.ndim == 4 and dm1.dtype == np.double):
         from gpu4pyscf.lib.cupy_helper import tag_array
 
@@ -539,10 +543,10 @@ def _add_spin_conserving_jk(mf, v1, dm1, hybrid, hyb, omega, alpha, hermi, with_
             left[spin, :, :, :occ.shape[1]] = mo1
             right[spin, :, :occ.shape[1]] = occ
         dm = tag_array(dm1, factor_l=left, factor_r=right)
-        vj, vk = mf.get_jk(dm=dm, hermi=0, with_k=hybrid)
+        vj, vk = mf.get_jk(dm=dm, hermi=0, with_k=True)
         # J 对两自旋求和，K 保留各自非对称的跃迁密度。
         v1 = v1 + vj.sum(axis=0)
-        return v1 - hyb * vk if hybrid else v1
+        return v1 - hyb * vk
 
     dm1 = _asarray(dm1)
     if dm1.ndim == 4 and dm1.shape[0] == 2:
