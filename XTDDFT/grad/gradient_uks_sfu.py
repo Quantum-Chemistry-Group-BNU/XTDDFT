@@ -550,8 +550,8 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
 
 
 class SFU_gradient(uhf_grad.Gradients):
-    cphf_max_cycle = getattr(__config__, 'grad_tdrhf_Gradients_cphf_max_cycle', 20) + 1000
-    cphf_conv_tol = getattr(__config__, 'grad_tdrhf_Gradients_cphf_conv_tol', 1e-12)
+    cphf_max_cycle = getattr(__config__, 'grad_tdrhf_Gradients_cphf_max_cycle', 100)
+    cphf_conv_tol = getattr(__config__, 'grad_tdrhf_Gradients_cphf_conv_tol', 1e-8)
 
     def __init__(self, td, method=1, state=1):
         self.base = td
