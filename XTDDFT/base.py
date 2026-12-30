@@ -1027,6 +1027,14 @@ def _gpu_davidson(vind, hdiag, x0, nroots, positive_eig_threshold=None,
         nroots=nroots, pick=pick, max_cycle=3000, verbose=verbose,
     )[:3]
 
+def _normalize_acceleration(value):
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, str) and value == "python":
+        return value
+    raise TypeError('accelerate must be True, False or "python"')
+
+
 def _normalize_davidson_method(method):
     method = method.lower()
     if method not in ("davidson", "krylov"):
@@ -1113,6 +1121,12 @@ class XTDDFT_base:
         Optional density-fitting CDERI cache configuration for PBC/DF paths.
     davidson_verbose : bool, default=True
         Whether to print iterative eigensolver progress logs.
+    accelerate : bool or "python", default=True
+        True selects supported optimizations automatically. "python" skips
+        XTDDFT's native kernels. False uses the reference implementation.
+    pair_mib, derivative_mib : float or "auto", optional
+        Extra space for response and derivative caches in MiB. Zero disables
+        that cache. The default estimates available memory for each request.
     """
 
     davidson_verbose = True
@@ -1132,7 +1146,18 @@ class XTDDFT_base:
 
         return apply
 
-    def __init__(self, mf, method, davidson=True, df_cache=None, *, davidson_verbose=True):
+    # Only initialized solvers may use the optional kernels.
+    accelerate = False
+    _geometry_options = ("accelerate", "pair_mib", "derivative_mib")
+
+    def __init__(self, mf, method, davidson=True, df_cache=None, *, davidson_verbose=True,
+                 accelerate=True, pair_mib="auto", derivative_mib="auto"):
+        from ..utils.ri_response import check_budget
+
+        self.accelerate = _normalize_acceleration(accelerate)
+        check_budget(pair_mib)
+        self.pair_mib = pair_mib
+        self.derivative_mib = derivative_mib
         mf = backend.cast(mf)
         self.mf = _ordered_reference(mf, _validated_occupations(mf))
         self.df_cache_config = _set_df_cache_config_on_mf(self.mf, df_cache)
@@ -1166,12 +1191,26 @@ class XTDDFT_base:
             self.hyb = 1.0
             self.xctype = None
 
+    @property
+    def derivative_mib(self):
+        """'auto' takes a fresh memory snapshot per request. Zero disables caching."""
+        return self._derivative_mib
+
+    @derivative_mib.setter
+    def derivative_mib(self, value):
+        from ..utils.ri_response import check_budget
+        check_budget(value)
+        self._derivative_mib = value
+        self.derivative_info = {}
+
     def _reset_results(self):
+        self.cache_info = {}
+        self.derivative_info = {}
         self._fock_mo = self._hf_fock_mo = None
         self.A = self.e = self.v = self._raw_v = None
         self.nstates = self.converged = self.result_file = None
         self.dS2 = self.symmetry_report = None
-        for name in ("sf_tda_A", "vect", "vects"):
+        for name in ("sf_tda_A", "vect", "vects", "_overlap_cache"):
             self.__dict__.pop(name, None)
 
     @contextmanager
@@ -1246,12 +1285,25 @@ class XTDDFT_base:
         return PropertyDriver(self, properties, states=states, pairs=pairs,
                               engine=engine, grid_response=grid_response)
 
+    def overlap(self, other):
+        """Return the many-electron overlaps with another solved geometry.
+
+        The two restricted molecular solvers must have the same type and
+        closed and open shell counts. The NumPy matrix has one row per state
+        of this solver and one column per state of ``other``. Index 0 is the
+        reference on each side. Root order and phases are preserved.
+        """
+        from ..utils.overlap import wavefunction_overlap
+        return wavefunction_overlap(self, other)
+
     def nac_method(self, pairs=(0, 1), step=1e-4, align_threshold=0.5, *,
-                   engine="fd", grid_response=False):
+                   engine="fd", grid_response=False, method="amplitude"):
         """Build a NAC driver. Its kernel returns a dict keyed by state pairs.
 
         The historical default ``engine="fd"`` takes central differences with
         ``step`` in Angstrom and matches roots above ``align_threshold``.
+        Use ``method="overlap"`` to difference phase-aligned wavefunction
+        overlaps in energy order, without matching individual orbitals.
         Choose ``"manual"`` or ``"ad"`` for analytic vectors in bohr⁻¹.
         State 0 denotes the reference and positive labels start at 1.
         """
@@ -1261,7 +1313,9 @@ class XTDDFT_base:
             from .nac import NAC
             if grid_response:
                 raise ValueError("grid_response is an analytic AD option")
-            return NAC(self, pairs, step, align_threshold)
+            return NAC(self, pairs, step, align_threshold, method=method)
+        if method != "amplitude":
+            raise ValueError("method applies only to engine='fd'")
         if step != 1e-4 or align_threshold != 0.5:
             raise ValueError("step and align_threshold apply only to engine='fd'")
         if engine == "manual":
@@ -1277,19 +1331,19 @@ class XTDDFT_base:
 
     def analytic_gradient(self, state=1, *, program=None):
         """Total open-shell gradient from one fixed-grid static adjoint."""
-        from .ad_property.molecular import analytic_pair
+        from .grad.df_response import analytic_pair
 
         return analytic_pair(self, state, program=program)
 
     def analytic_pair(self, i, j, *, program=None, use_etfs=False):
         """Fixed-grid open-shell adjoints. Return (gradient_i, gradient_j, NAC_ij)."""
-        from .ad_property.molecular import analytic_pair
+        from .grad.df_response import analytic_pair
 
         return analytic_pair(self, i, j, program=program, use_etfs=use_etfs)
 
     def analytic_nac(self, i, j, *, program=None, use_etfs=False):
         """Return the fixed-grid NAC vector in Bohr^-1 using one off-diagonal adjoint."""
-        from .ad_property.molecular import analytic_pair
+        from .grad.df_response import analytic_pair
 
         return analytic_pair(self, i, j, program=program, use_etfs=use_etfs, nac_only=True)
 

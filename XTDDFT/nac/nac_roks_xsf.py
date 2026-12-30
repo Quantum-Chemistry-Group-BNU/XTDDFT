@@ -136,7 +136,8 @@ class AnalyticNAC(_AnalyticNAC):
         self.pairs = _state_pairs(pairs)
         self.de = None
 
-    def _kernel(self, use_etfs, joint=None):
+    def _kernel(self, use_etfs, joint=None, *, integrals=_nac_integrals,
+                contract_eri=_contract_eri_terms, multipliers=_roks_multipliers):
         self.de = None
         td, mol = self.base, self.mol
         mf = td.mf
@@ -162,7 +163,7 @@ class AnalyticNAC(_AnalyticNAC):
             direct = is_gpu_mf(mf) and getattr(mf, "with_df", None) is None
             fock = xp.asarray(td._get_fock_mo())
 
-            mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
+            mf_grad, hcore_overlap, rows_by_atom = integrals(mf)
 
             # 式 (9) 的 D^σ = C n^σ C^T；Hartree 用 D^ch = D^α + D^β。
             reference_spin_density = (spin_coeff * occ[:, None, :]) @ spin_coeff.transpose(0, 2, 1)
@@ -260,7 +261,7 @@ class AnalyticNAC(_AnalyticNAC):
             q = q + matrix_q / gap
             # 式 (40)–(42) 在 VC、VO、OC 块解 HZ = (Q - Q^T)，再对称回代 W。
             # 同一态对的分自旋 AO 权重 Z^{S,σ} 和 MO 乘子 W 用于全部核坐标。
-            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, mf=mf, joint=joint)
+            z_ao, w = multipliers(q, coeff, occ, fock, response, nc, no, mf=mf, joint=joint)
             # 式 (45) 的 P_rel^σ = Z^{S,σ} + T_AO^σ / Δ_IJ。
             relaxed = z_ao + t_ao / gap
 
@@ -340,7 +341,7 @@ class AnalyticNAC(_AnalyticNAC):
                     else:
                         lhs, rhs = left_ao_by_block[x], right_ao_by_block[y]
                     eri_terms.append((lhs, rhs, exchange, weights[x, y] / gap))
-            de += _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
+            de += contract_eri(mf_grad, rows_by_atom, eri_terms)
             # 式 (60) 的完整 NAC，形状为 (natm, 3)，单位为 bohr^-1。
             results[i, j] = de
 

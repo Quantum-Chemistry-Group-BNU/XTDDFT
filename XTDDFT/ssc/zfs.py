@@ -1,6 +1,7 @@
 """Zero-field splitting from spin-orbit state interaction and direct spin-spin coupling."""
 
 import warnings
+from functools import lru_cache
 
 import numpy as np
 from pyscf.data import nist
@@ -9,6 +10,7 @@ from scipy.linalg import eigh
 from ...utils.backend import _asnumpy, require_cupy, resolve_backend
 from ...utils.symmetry import group_degenerate_roots
 from ..base import _check_reference, _check_solution, _positive_integer, _validated_occupations
+from . import ssc as impl
 from .ssc import SSC, _principal_axes
 
 
@@ -66,12 +68,25 @@ def _project_tensor(S, energies, vectors, weight_gap=1.):
     return tensor, residual
 
 
+def _ground(fn):
+    previous = None
+
+    def reuse(source, dm, **kwargs):
+        nonlocal previous
+        if (previous is None or previous[0] is not source or
+                not impl.get_array_module(dm).array_equal(previous[1], dm)):
+            previous = source, dm, fn(source, dm, **kwargs)
+        return previous[2]
+
+    return reuse
+
+
 class ZFS:
     """Zero-field splitting of an isolated spin-free multiplet.
 
     Parameters
     ----------
-    soc : SOCSI
+    soc : ``SOCSI``
         Completed molecular SOC-SI calculation. Keep its reference, roots
         and state-interaction results unchanged during the analysis.
     backend : {'auto', 'cpu', 'gpu'}, optional
@@ -141,10 +156,22 @@ class ZFS:
         order = np.argsort(e, kind='stable')
         return e[order], v[:, order]
 
+    def _ssc_class(self, ssc):
+        if ssc != "all" or not self.soc.accelerate:
+            return SSC
+
+        # The open-shell reference may be reused only within this ZFS evaluation.
+        class Shared(SSC):
+            _ground_cpu = staticmethod(_ground(impl._r_action))
+            _make_rys = staticmethod(lru_cache(1)(impl._make_rys))
+            _ground_gpu = staticmethod(_ground(impl._quadratic))
+
+        return Shared
+
     def kernel(self, block='|GS>', state=None, *, ssc='target', include_soc=True):
         """Diagonalize the combined SI matrix and return the selected 3x3 tensor.
 
-        Use '|GS>' (state 0), '|S->' (XSF), '|So>' (XTDA) or '|S+>' (UP).
+        Use ``|GS>`` (state 0), ``|S->`` (XSF), ``|So>`` (XTDA) or ``|S+>`` (UP).
         Excited states are numbered from 1 within each block and default to 1.
         Set ssc='target' for just the chosen multiplet, 'all' for the diagonal
         multiplet blocks of all retained roots, or None for SOC alone.
@@ -178,10 +205,11 @@ class ZFS:
         # 即使 SOC 为零，含 Sy 的 SSC 矩阵元仍可能是纯虚数。
         hss = np.zeros_like(si.heff, dtype=np.complex128)
         if ssc is not None:
+            driver_class = self._ssc_class(ssc)
             for label, obj in objects.items():
                 if not si.str2nS[label] or (ssc == 'target' and label != block):
                     continue
-                driver = SSC(obj, backend=self.backend)
+                driver = driver_class(obj, backend=self.backend)
                 # 一次计算同一分支的全部根可复用参考态积分。单块模式只取目标根。
                 tensors = driver.kernel(state=state if ssc == 'target' else None)
                 q = _quadrupole(driver.S)

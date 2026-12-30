@@ -49,7 +49,8 @@ class AnalyticNAC(_AnalyticNAC):
         self.pairs = _state_pairs(pairs)
         self.de = None
 
-    def _kernel(self, use_etfs, joint=None):
+    def _kernel(self, use_etfs, joint=None, *, integrals=_nac_integrals,
+                contract_eri=_contract_eri_terms, multipliers=_roks_multipliers):
         self.de = None
         td, mol = self.base, self.mol
         mf = td.mf
@@ -67,7 +68,7 @@ class AnalyticNAC(_AnalyticNAC):
             # 式 (11)–(13) 中 F^σ = C^T F_AO^σ C，α、β 共用 C。
             fock = xp.asarray(td._get_fock_mo())
 
-            mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
+            mf_grad, hcore_overlap, rows_by_atom = integrals(mf)
 
             # 式 (12) 的 D^σ_{μν} = Σ_p C_{μp} n_p^σ C_{νp}，D^ch = D^α + D^β。
             reference_spin_density = (spin_coeff * occ[:, None, :]) @ spin_coeff.transpose(0, 2, 1)
@@ -162,7 +163,7 @@ class AnalyticNAC(_AnalyticNAC):
             # (HZ)_{pq} = G_{qp}[Z] - G_{pq}[Z]，相减消去对称的 W。
             # z_ao 存分自旋的对称 AO 权重 Z^{S,σ}，w 由式 (40) 对称回代。
             # W = sym(q + G[Z]) / 2，同一态对的 Z、W 用于所有核坐标。
-            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, mf=mf, joint=joint)
+            z_ao, w = multipliers(q, coeff, occ, fock, response, nc, no, mf=mf, joint=joint)
             # 式 (44) 合并两项 Fock 导数权重，P_rel^σ = Z^{S,σ} + T_AO^σ / Δ_IJ。
             relaxed = z_ao + t_ao / gap
 
@@ -200,7 +201,7 @@ class AnalyticNAC(_AnalyticNAC):
             # 按式 (55) 加入 d_h^ξ、d_S^ξ 及两个格点收缩。
             # 格点项为 2Σ_{σ,μ∈A,ν} [(P_rel^σ)_{μν} vxc[σ,k,μ,ν]
             #                         + D^σ_{μν} density_xc[σ,k-1,μ,ν]]，k=1,2,3。
-            de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
+            de = contract_eri(mf_grad, rows_by_atom, eri_terms)
             de += _contract_one_electron(
                 hcore_overlap, rows_by_atom, metric, reference_spin_density,
                 relaxed, vxc, density_xc, use_etfs=use_etfs,

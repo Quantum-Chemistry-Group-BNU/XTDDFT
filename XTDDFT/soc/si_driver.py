@@ -5,6 +5,7 @@
 # Refactored for XTDDFT: transition dipole blocks are computed by the
 # local method classes (XTDA/XSF_TDA_down/SF_TDA_up) and passed as tdm_blocks.
 import time
+from functools import lru_cache
 
 import numpy as np
 from math import sqrt as sqrt
@@ -396,6 +397,11 @@ class SI_driver():
         M = -S + M
         return (S,M,ith,igs)
     
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _wigner(*key):
+        return w(*key)
+
     def make_heff(self):
         '''
         Construct Heff = hso + Omega
@@ -453,7 +459,7 @@ class SI_driver():
                         # Wigner 因子与根序号无关，但含左态相位，缓存键必须保留左右顺序。
                         key = (SL, ml, SR, mr)
                         if key not in factors:
-                            factors[key] = w(*key)
+                            factors[key] = self._wigner(*key)
                         # h 的末轴依次对应 ΔM = -1, 0, 1。电偶极只连接相同 S、M。
                         hso[rows, cols] = h[..., int(mr-ml)+1] * factors[key]
                         if self.cal_osc and SL == SR and ml == mr:

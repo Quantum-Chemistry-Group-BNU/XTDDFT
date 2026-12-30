@@ -38,6 +38,8 @@ from .base import (
 )
 from ..utils.backend import _asnumpy, backend, contract, require_cupy, set_backend, xp
 from ..utils.unit import ha2eV
+from ..utils import response_grid, transition_dipole
+from ..utils import ri_response as ri
 
 try:
     from loguru import logger
@@ -133,12 +135,18 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
         Print iterative solver diagnostics.
     mcol_grad_shift : float, default=0.0
         Non-negative gradient regularization shift :math:`\\eta` for MCOL GGA/MGGA kernels.
+    accelerate : bool or "python", default=True
+        True selects supported optimizations automatically. "python" skips
+        XTDDFT's native kernels. False uses the reference implementation.
+    pair_mib, derivative_mib : float or "auto", optional
+        Extra space for response and derivative caches in MiB. Zero disables
+        that cache. The default estimates available memory for each request.
     """
     def __init__(self, mf, method, davidson=True, davidson_backend="cpu",
                  davidson_method="davidson",
                  collinear_samples=20, df_cache=None,
                  davidson_matvec_batch_size=None, *, davidson_verbose=True,
-                 mcol_grad_shift=0.0):
+                 mcol_grad_shift=0.0, accelerate=True, pair_mib="auto", derivative_mib="auto"):
         if method not in (0, 1, 2):
             raise ValueError("method must be 0 (ALDA0), 1 (multicollinear), or 2 (collinear)")
         davidson_backend = davidson_backend.lower()
@@ -153,7 +161,8 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
             raise ValueError("collinear_samples must be a positive integer for method=1")
         mcol_grad_shift = normalize_mcol_grad_shift(mcol_grad_shift)
         super().__init__(mf, method, davidson=davidson, df_cache=df_cache,
-                         davidson_verbose=davidson_verbose)
+                         davidson_verbose=davidson_verbose, accelerate=accelerate,
+                         pair_mib=pair_mib, derivative_mib=derivative_mib)
         logger.info("SF_TDA_up method=0 ALDA0, method=1 multicollinear, method=2 collinear")
         self.isf = 1
         self.davidson_backend = "cpu" if davidson_backend == "auto" else davidson_backend
@@ -321,7 +330,31 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
             self.v = v[:, :nstates]
         return self.e, self.v
     
+    def _projected_response(self, occ, vir, data):
+        problem = _make_spinflip_problem(self.ctx, self._get_fock_mo(), self.isf)
+        exchange = ri.exchange(data[0], np.full((4, 4), -self.hyb), self.nc, 0,
+                               use_native=self.accelerate is True)
+        xc = response_grid.transverse(self, occ, vir)
+        xp = backend.xp
+
+        def vind(rows):
+            x = xp.asarray(rows).reshape(-1, *problem.ndim)
+            y = exchange(x)
+            if xc is not None:
+                y += xc(x)
+            y += x @ problem.vir_block.T - problem.occ_block @ x
+            return y.reshape(len(x), -1)
+
+        return vind, problem.hdiag
+
+    @ri.operator
     def gen_tda_operation_sf(self):
+        if self.accelerate and self.hyb:
+            occ, vir = self.ctx.orbo_b, self.ctx.orbv_a
+            data = ri.spin_flip(self, occ, vir)
+            if data is not None:
+                return self._projected_response(occ, vir, data)
+
         if self.method == 1:
             vresp = gen_response_sf_mc(
                 self.mf,hermi=0,collinear_samples=self.collinear_samples,
@@ -400,6 +433,8 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
 
     def transition_dipole_matrix(self):
         """Excited-state to excited-state transition dipole matrix in a.u."""
+        if self.accelerate and self.ctx.cell is None and self.v.dtype == np.float64:
+            return transition_dipole.up(self)
         mf = _as_cpu_mf(self.mf)
         ctx = _as_cpu_ctx(mf, self.ctx)
         dip_ao = _molecular_dipole_integrals(mf)
@@ -543,6 +578,7 @@ class SF_TDA_up(XTDDFT_base): # just for ROKS
 
     analyze_TDM = calculate_TDM
 
+    @ri.solver
     def kernel(self, nstates=1, save=False, save_file=None, init_space=None):
         """Solve for the lowest ``nstates`` spin-flip-up excited states.
 

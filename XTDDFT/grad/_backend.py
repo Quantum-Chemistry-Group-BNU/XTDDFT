@@ -163,8 +163,11 @@ def _df_derivative_opt(mol, auxmol, omega):
         return Int3c2eOpt(mol, auxmol).build()
 
 
-def sc_jk_derivatives(td, reference, relaxed, transition, hyb, alpha, omega, delta=None, *, occupied=None):
+def sc_jk_derivatives(td, reference, relaxed, transition, hyb, alpha, omega, delta=None,
+                      *, occupied=None, gpu_jk=None):
     """XTDA、UTDA 的积分导数。常规积分的全程 J/K 与 ΔA 共用一次遍历。"""
+    if gpu_jk is None:
+        gpu_jk = jk_energies_per_atom
     mf = td.base._scf
     xp = array_module(mf)
     fitted = getattr(mf, "with_df", None) is not None
@@ -223,7 +226,7 @@ def sc_jk_derivatives(td, reference, relaxed, transition, hyb, alpha, omega, del
         jf.extend([0.] * len(exchange))
         kf.extend(hyb * w for w in weights)
         if omega:
-            de += jk_energies_per_atom(mf, exchange, k_factor=[(alpha - hyb) * w for w in weights],
+            de += gpu_jk(mf, exchange, k_factor=[(alpha - hyb) * w for w in weights],
                                       omega=omega, sum_results=True)
     if delta is not None:
         spin, corr = delta
@@ -233,7 +236,7 @@ def sc_jk_derivatives(td, reference, relaxed, transition, hyb, alpha, omega, del
             pairs.append([spin, corr / scale])
             jf.append(0.)
             kf.append(-4 * scale)
-    return de + jk_energies_per_atom(mf, pairs, jf, kf, sum_results=True)
+    return de + gpu_jk(mf, pairs, jf, kf, sum_results=True)
 
 
 def _df_pair_work(mf, pair, exchange):

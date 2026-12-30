@@ -1,6 +1,7 @@
 """Matrix-free static adjoints of one or two molecular open-shell TDA roots."""
 
 from functools import lru_cache
+from typing import Callable, NamedTuple
 
 import numpy as np
 
@@ -153,7 +154,7 @@ def compile_pair(td, filename=None):
     return compile_module(_source(layout(td)), filename)
 
 
-def _block_response(td, program, c, blocks, terms):
+def _block_response(td, program, c, blocks, terms, *, spin_batch=df_spin_batch):
     """Apply each cut integral to both sides before the orbital pullback."""
     mf = td.mf
     potentials = []
@@ -168,7 +169,7 @@ def _block_response(td, program, c, blocks, terms):
                 densities = [
                     df_transition(d, c[:, h], m[h, p], c[:, p]) for d, m, (h, p) in zip(ao, pair, slices)
                 ]
-                ao = df_spin_batch(ao, [(d.factor_l, d.factor_r) for d in densities])
+                ao = spin_batch(ao, [(d.factor_l, d.factor_r) for d in densities])
             field = mf.get_k(mf.mol, ao, hermi=0)
         else:
             field = mf.get_j(mf.mol, _df_response_dm(mf, ao), hermi=0)
@@ -241,7 +242,24 @@ def _adjoint_potential(mf, t, ft, delta_dm, exchange, hyb, merged):
     return v
 
 
-def analytic_pair(td, i, j=None, *, program=None, use_etfs=False, nac_only=False):
+class PairKernels(NamedTuple):
+    """Per-request contractions for the same pair adjoint and Z equations."""
+
+    reference_response: Callable = _nac_reference_response
+    conserving_xc: Callable = _contract_mixed_xc_kernel
+    transverse_xc: Callable = _contract_mixed_sf_xc
+    response_dm: Callable = _df_response_dm
+    adjoint_potential: Callable = _adjoint_potential
+    roks_multipliers: Callable = _roks_multipliers
+    relaxed_xc: Callable = _joint_relaxed_xc
+    integrals: Callable = _nac_integrals
+    df_optimizer: Callable = _df_optimizer
+    contract_eri: Callable = _contract_eri_terms
+    xc_derivative: Callable = _contract_xc_derivative
+    spin_batch: Callable = df_spin_batch
+
+
+def analytic_pair(td, i, j=None, *, program=None, use_etfs=False, nac_only=False, kernels=PairKernels()):
     """Return a gradient, two gradients with d_ij, or just the off-diagonal d_ij."""
     single = j is None
     indices, pairs, gap = _targets(td, i, j, nac_only)
@@ -278,20 +296,20 @@ def analytic_pair(td, i, j=None, *, program=None, use_etfs=False, nac_only=False
     transitions = data[-1][2:4]
     t_ao = c @ t @ ct
     dm = [hole @ d @ transpose(particle) for d in transitions]
-    response, _, (xctype, hybrid, omega, alpha, hyb) = _nac_reference_response(None, mf, coeff, occ)
+    response, _, (xctype, hybrid, omega, alpha, hyb) = kernels.reference_response(None, mf, coeff, occ)
     exchange, trans_exchange = _nac_exchange_params(
         omega, alpha, hyb, davidson=td.davidson, dense_omega_tol=0.0 if sc else 1e-10
     )
     cache = _NACXCCache(mf, pairs)
     kref = reference
     if sc:
-        fx, ft, vxc = _contract_mixed_xc_kernel(
+        fx, ft, vxc = kernels.conserving_xc(
             mf, coeff, occ, *dm, t_ao[-1], xctype, cache, diagonal_dms=tuple(t_ao[:-1])
         )
         if hybrid and not omega:
             dm = [_sc_exchange_dm(td, coeff, d, ao) for d, ao in zip(transitions, dm)]
     else:
-        fl, fr, ft = _contract_mixed_sf_xc(
+        fl, fr, ft = kernels.transverse_xc(
             td, coeff, occ, *dm, xctype, cache, parallel=True, adjoint_dms=t_ao
         )
         fx = (fl[None], fr[None])
@@ -314,7 +332,7 @@ def analytic_pair(td, i, j=None, *, program=None, use_etfs=False, nac_only=False
             co = c[:, nc : nc + no] * np.sqrt(0.5)
             spin_dm = df_occupied(mf, co @ co.T, co)
             hf = c.T @ mf.get_k(mf.mol, spin_dm, hermi=1) @ c
-            vd = c.T @ mf.get_k(mf.mol, _df_response_dm(mf, delta_dm), hermi=1) @ c
+            vd = c.T @ mf.get_k(mf.mol, kernels.response_dm(mf, delta_dm), hermi=1) @ c
         else:
             hf = xp.asarray(td._get_hf_fock_mo())
     q = []
@@ -323,7 +341,7 @@ def analytic_pair(td, i, j=None, *, program=None, use_etfs=False, nac_only=False
         exc_fock, shift_v, shift_t = b88_excitation_fock(td, f, t_ao[k])
         if shift_t is not None:
             ft[k] += shift_t
-        vt = _adjoint_potential(
+        vt = kernels.adjoint_potential(
             mf, t_ao[k], ft[k, :, 0], delta_dm[k] if use_delta and not sc else None,
             exchange if hybrid else None, hyb, merged,
         )
@@ -332,7 +350,8 @@ def analytic_pair(td, i, j=None, *, program=None, use_etfs=False, nac_only=False
             extra += (vd[k],)
         (qa,) = program.orbital(t[k], *data[k][2:4], occ_mo, exc_fock, v[a], v[b], ct @ vt @ c, *extra)
         if use_delta and not sc:
-            qa += _block_response(td, program, c, data[k][4:], delta_terms[k])
+            qa += _block_response(td, program, c, data[k][4:], delta_terms[k],
+                                  spin_batch=kernels.spin_batch)
         q.append(qa if unrestricted or sa else qa.sum(0))
     del data, transitions, t, delta, v
     # 非对角拉格朗日量先乘能隙，最后收缩后再除回。
@@ -345,10 +364,10 @@ def analytic_pair(td, i, j=None, *, program=None, use_etfs=False, nac_only=False
         indices = [xp.ix_(xp.arange(n, c.shape[-1]), xp.arange(n)) for n in (nc + no, nc)]
         z, w = _uks_multipliers(xp.stack(q), c, occ, f, response, indices, mf=mf)
     else:
-        z, w = _roks_multipliers(xp.stack(q), c, occ, f, response, nc, no, mf=mf)
+        z, w = kernels.roks_multipliers(xp.stack(q), c, occ, f, response, nc, no, mf=mf)
     del response, q
     if xctype != "HF":
-        fz, potential = _joint_relaxed_xc(td, coeff, occ, z, cache, not sc)
+        fz, potential = kernels.relaxed_xc(td, coeff, occ, z, cache, not sc)
         ft[:, :, 1:] += fz[:, :, 1:]
         if not sc:
             vxc = potential
@@ -357,8 +376,8 @@ def analytic_pair(td, i, j=None, *, program=None, use_etfs=False, nac_only=False
         ground_weight = occ_mo @ f
         w[:2] += _sym(ground_weight if unrestricted else ground_weight.sum(0))
         gn = nuclear_gradient(mf)
-    grad, hcore, rows = _nac_integrals(mf)
-    df_opt = _df_optimizer(mf.with_df) if merged else None
+    grad, hcore, rows = kernels.integrals(mf)
+    df_opt = kernels.df_optimizer(mf.with_df) if merged else None
     merge_k = not sc and not unrestricted and merged and (hybrid or use_delta)
     result = []
     for k, (a, b) in enumerate(pairs):
@@ -411,7 +430,7 @@ def analytic_pair(td, i, j=None, *, program=None, use_etfs=False, nac_only=False
                 if not merge_k:
                     terms.append((kref, hfd, (0, 1, 1), -1.0))
                 terms.extend(delta_terms[k])
-        de = _contract_eri_terms(grad, rows, terms, df_opt=df_opt)
+        de = kernels.contract_eri(grad, rows, terms, df_opt=df_opt)
         de += _contract_one_electron(
             hcore,
             rows,
@@ -422,11 +441,12 @@ def analytic_pair(td, i, j=None, *, program=None, use_etfs=False, nac_only=False
             ft[k, :, 1:],
             use_etfs=use_etfs,
             hcore_charge=charge,
+            xc_derivative=kernels.xc_derivative,
         )
         if shift_v is not None:
-            de += _contract_xc_derivative(shift_v, t_ao[k], rows)
+            de += kernels.xc_derivative(shift_v, t_ao[k], rows)
         for u, r in ((a, b),) if diagonal else ((a, b), (b, a)):
             d = _sym(dm[r])
-            de += (2 if diagonal else 1) * _contract_xc_derivative(fx[u][:, 1:], d if sc else d[None], rows)
+            de += (2 if diagonal else 1) * kernels.xc_derivative(fx[u][:, 1:], d if sc else d[None], rows)
         result.append(xp.asarray(de) + gn if diagonal else xp.asarray(de) / gap)
     return result[0] if single or nac_only else tuple(result)

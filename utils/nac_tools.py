@@ -8,6 +8,7 @@ p,q 表示 MO，μ,ν,λ,η 表示 AO，
 核导数在参考构型求值，固定轨道系数、AO 密度权重和积分格点及其权重。
 """
 
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -144,10 +145,21 @@ class _AnalyticNAC(lib.StreamObject):
 
     def kernel(self, *, use_etfs=False):
         """Return the requested couplings, optionally with electron translation factors."""
-        return self._kernel(use_etfs)
+        return self._dispatch(use_etfs, joint=False)
 
     def kernel_with_gradients(self, *, use_etfs=False):
         """Return (gradient_i, gradient_j, d_ij) for one excited-state pair."""
+        return self._dispatch(use_etfs, joint=True)
+
+    def _dispatch(self, use_etfs, joint):
+        if getattr(self.base, "accelerate", False):
+            from ..XTDDFT.grad.df_response import nac
+            return nac(self, use_etfs=use_etfs, joint=joint)
+        return self._evaluate(use_etfs=use_etfs, joint=joint)
+
+    def _evaluate(self, *, use_etfs, joint, request=None, **hooks):
+        if not joint:
+            return self._kernel(use_etfs, **hooks)
         td = self.base
         if (len(self.pairs) != 1 or not hasattr(td.mf, "xc")
                 or getattr(td.mf, "second_grids", None) is not None):
@@ -156,8 +168,8 @@ class _AnalyticNAC(lib.StreamObject):
         if min(i, j) <= 0 or i == j:
             raise ValueError("Joint Z requires two distinct excited states")
         # NAC 按态编号升序收缩 LR，梯度的 LL、RR 必须与之对应。
-        joint = _GradientPair(td, sorted((i, j)))
-        self._kernel(use_etfs, joint)
+        joint = _GradientPair(td, sorted((i, j)), request)
+        self._kernel(use_etfs, joint, **hooks)
         gn = nuclear_gradient(td.mf)
         grads = [_asnumpy(g + gn) for g in joint.advance(joint.solutions)]
         if i > j:
@@ -168,7 +180,7 @@ class _AnalyticNAC(lib.StreamObject):
 class _GradientPair:
     """一次联合调用中的两个梯度。依次交换格点密度、Z 右端和回代结果。"""
 
-    def __init__(self, td, states):
+    def __init__(self, td, states, request=None):
         from ..XTDDFT.xtda import XTDA
 
         self.td = td
@@ -184,7 +196,10 @@ class _GradientPair:
         drivers = [td.nuc_grad_method(state=k) for k in states]
         # CPU、GPU 联合解都要满足独立 NAC 的精度，避免小能隙放大残差。
         self.tol = min(SC_gradient.cphf_conv_tol, 1e-11, *(d.cphf_conv_tol for d in drivers))
-        self.steps = [driver._gradient_steps(joint=True, joint_xc=merge) for driver in drivers]
+        self.steps = []
+        for driver in drivers:
+            steps = driver._gradient_steps if request is None else partial(request.steps(driver), driver)
+            self.steps.append(steps(joint=True, joint_xc=merge))
         initial = tuple(next(step) for step in self.steps)
         self.dms = initial if merge else ()
         self.rhs = () if merge else initial
@@ -566,7 +581,7 @@ def _unique_eri_densities(dm):
     return (dm[keep], inverse) if len(keep) < len(dm) else (dm, slice(None))
 
 
-def _gpu_eri_terms(mf, terms, *, df_opt=None):
+def _gpu_eri_terms(mf, terms, *, df_opt=None, df_jk=df_jk_energies_per_atom):
     # GPU4PySCF 的密度对约定为 J/2 和 -K/4，K 按迹收缩。
     if terms and all(op is None or not op[0] for _, _, op, _ in terms):
         # 合并全程交换与 ΔA。DF 后端将纯 J 对另分一批，不生成交换中间量。
@@ -582,7 +597,7 @@ def _gpu_eri_terms(mf, terms, *, df_opt=None):
             jf.extend(2 * factors if exchange is None else np.zeros(len(left)))
             kf.extend(-4 * exchange[2] * factors if exchange else np.zeros(len(left)))
         if df_opt is not None:
-            return df_jk_energies_per_atom(mf, pairs, jf, kf, sum_results=True, opt=df_opt)
+            return df_jk(mf, pairs, jf, kf, sum_results=True, opt=df_opt)
         return jk_energies_per_atom(mf, pairs, jf, kf, sum_results=True)
 
     result = np.zeros((mf.mol.natm, 3))
@@ -732,7 +747,8 @@ def _z_response(response, dm, left, right, *, batched=False):
     return _response_batches(apply, dm.shape[1], 16 * dm.shape[-1]**2 * dm.itemsize, axis=1)
 
 
-def _roks_multipliers(q, coeff, occ, fock, response, nc, no, *, mf, joint=None, gradient=None):
+def _roks_multipliers(q, coeff, occ, fock, response, nc, no, *, mf, joint=None, gradient=None,
+                      preconditioner=None):
     """按式 (39)–(42) 解 VC、VO、OC 的 Z，再回代 W。
 
     q[p,q] 存 Q^{IJ,orb}_{pq}，形状为 (nmo, nmo)。occ[σ,p] 存 n_p^σ，
@@ -812,7 +828,7 @@ def _roks_multipliers(q, coeff, occ, fock, response, nc, no, *, mf, joint=None, 
     occupations = occ[:, None, :] - occ[:, :, None]
     diagonal = pack((gaps * occupations).sum(axis=0))
     return _solve_multipliers(projected_fock, pack, rhs, diagonal, q, mf, coeff,
-                              joint, gradient, nc=nc, no=no)
+                              joint, gradient, nc=nc, no=no, preconditioner=preconditioner)
 
 
 def _uks_multipliers(q, coeff, occ, fock, response, blocks, *, mf, joint=None, gradient=None):
@@ -884,8 +900,11 @@ def _uks_multipliers(q, coeff, occ, fock, response, blocks, *, mf, joint=None, g
                               joint, gradient, blocks=blocks)
 
 
-def _solve_multipliers(projected_fock, pack, rhs, diagonal, q, mf, coeff, joint, gradient, **blocks):
-    precond = _z_precond(mf, coeff, diagonal, **blocks)
+def _solve_multipliers(projected_fock, pack, rhs, diagonal, q, mf, coeff, joint, gradient,
+                       *, preconditioner=None, **blocks):
+    if preconditioner is None:
+        preconditioner = _z_precond
+    precond = preconditioner(mf, coeff, diagonal, **blocks)
     if rhs.ndim == 2 and gradient is None:
         # 同一个 H 同时作用于 LL、RR、LR。各行独立归一化，避免小能隙支配容差。
         scale = xp.linalg.norm(rhs, axis=1)
@@ -1046,7 +1065,8 @@ def _contract_xc_derivative(xc, density, rows_by_atom):
 
 
 def _contract_one_electron(hcore_overlap, rows_by_atom, metric, reference, relaxed,
-                          vxc, density_xc, *, use_etfs=False, hcore_charge=None):
+                          vxc, density_xc, *, use_etfs=False, hcore_charge=None,
+                          xc_derivative=_contract_xc_derivative):
     """汇总式 (43a)、(45) 及式 (55) 括号内的两项 XC 收缩。
 
     relaxed = P_rel^σ，reference = D^σ，metric = C((γ^{IJ})^T - 2W)C^T。
@@ -1068,8 +1088,8 @@ def _contract_one_electron(hcore_overlap, rows_by_atom, metric, reference, relax
     # 所以不能把额外的 HF 权重直接加到 relaxed 上。
     charge = relaxed.sum(axis=0) if hcore_charge is None else hcore_charge
     result = hcore_overlap(charge, metric)
-    result += _contract_xc_derivative(vxc[:, 1:], relaxed, rows_by_atom)
-    result += _contract_xc_derivative(density_xc, reference, rows_by_atom)
+    result += xc_derivative(vxc[:, 1:], relaxed, rows_by_atom)
+    result += xc_derivative(density_xc, reference, rows_by_atom)
     return result
 
 

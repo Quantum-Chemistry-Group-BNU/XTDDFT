@@ -66,7 +66,8 @@ class AnalyticNAC(_AnalyticNAC):
         self.pairs = _state_pairs(pairs)
         self.de = None
 
-    def _kernel(self, use_etfs, joint=None):
+    def _kernel(self, use_etfs, joint=None, *, integrals=_nac_integrals,
+                contract_eri=_contract_eri_terms, multipliers=_uks_multipliers):
         self.de = None
         td, mol = self.base, self.mol
         mf = td.mf
@@ -95,7 +96,7 @@ class AnalyticNAC(_AnalyticNAC):
             # 式 (11)–(13) 中 F^σ = (C^σ)^T F_AO^σ C^σ。
             fock = xp.asarray(td._get_fock_mo())
 
-            mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
+            mf_grad, hcore_overlap, rows_by_atom = integrals(mf)
 
             # 式 (12) 的 D^σ_{μν} = Σ_p C^σ_{μp} n_p^σ C^σ_{νp}，D^ch = D^α + D^β。
             reference_spin_density = (spin_coeff * occ[:, None, :]) @ spin_coeff_t
@@ -170,7 +171,7 @@ class AnalyticNAC(_AnalyticNAC):
             q += matrix_q / gap
 
             # 式 (26) 联立 α、β 的 VO 响应方程，回代得到 W^σ。
-            z_ao, w = _uks_multipliers(q, spin_coeff, occ, fock, response, blocks, mf=mf, joint=joint)
+            z_ao, w = multipliers(q, spin_coeff, occ, fock, response, blocks, mf=mf, joint=joint)
             # 式 (27) 的弛豫密度还包含 Fock 权重 T_AO^σ / Δ_IJ。
             relaxed = z_ao + t_ao / gap
             # 式 (49) 求参考 XC 势矩阵元对核坐标的显式偏导，固定 D^σ、P_rel^σ 与格点。
@@ -188,7 +189,7 @@ class AnalyticNAC(_AnalyticNAC):
                     k_reference, relaxed, left_ao, right_ao, gap, reference_exchange, transition_exchange))
 
             # 式 (55) 加入 d_h、d_S 及参考 XC 势和参考密度的格点收缩。
-            de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
+            de = contract_eri(mf_grad, rows_by_atom, eri_terms)
             de += _contract_one_electron(
                 hcore_overlap, rows_by_atom, metric, reference_spin_density,
                 relaxed, vxc, density_xc, use_etfs=use_etfs,

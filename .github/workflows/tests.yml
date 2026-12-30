@@ -43,6 +43,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[test]"
 
+      - name: Test fallback and compiled CPU response
+        run: |
+          make check
+          make test
+
       - name: Run core CPU tests
         if: github.event_name != 'workflow_dispatch'
         run: python -m pytest -q @.github/ci-tests.txt -m "not slow and not gpu"

@@ -270,7 +270,8 @@ def grad_elec(td, atmlst=None, max_memory=2000, verbose=logger.INFO):
 
 
 def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
-                    *, joint=False, joint_xc=False):
+                    *, joint=False, joint_xc=False, cpu_jk=cpu_df_get_jk,
+                    gpu_hcore=gpu_hcore_energy, gpu_jk=None):
 
     mf = td.base._scf
     _validate_gradient_solution(td.base, td.state)
@@ -520,12 +521,13 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
         from gpu4pyscf.grad import rhf as gpu_rhf_grad
 
         mf_grad = gpu_rhf_grad.Gradients(mf)
-        de = gpu_hcore_energy(mf_grad, as_dm1, (im0 + im0.T) * 0.5)
+        de = gpu_hcore(mf_grad, as_dm1, (im0 + im0.T) * 0.5)
         de += sc_jk_derivatives(
             td, (oo0a, oo0b),
             (dmz1dvva, dmz1doob),
             transition,
             hyb, alpha, omega, (scorrao, dmcorrao) if uda else None, occupied=(orbo_a, orbo_b),
+            gpu_jk=gpu_jk,
         )
         dveff1_0 = gpu_rhf_grad.contract_h1e_dm(mol, vxc1[0, 1:], oo0a + dmz1dvva, hermi=0)
         dveff1_0 += gpu_rhf_grad.contract_h1e_dm(mol, vxc1[1, 1:], oo0b + dmz1doob, hermi=0)
@@ -549,7 +551,7 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
         fitted = getattr(mf, "with_df", None) is not None
         fused = not fitted and with_k and omega == 0 and supports_cpu_full_range_jk_derivatives()
         if fitted:
-            vj, vk = cpu_df_get_jk(mf_grad, dm, hyb, alpha, omega)
+            vj, vk = cpu_jk(mf_grad, dm, hyb, alpha, omega)
             de_aux = cpu_df_td_aux(vj, vk, response_scale=0.5)
             vj = vj.reshape(2, 4, 3, nao, nao)
             veff1 = xp.stack((vj[0] + vj[1], vj[0] + vj[1]))
@@ -573,7 +575,7 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
 
         if uda:
             if fitted:
-                _, vkc = cpu_df_get_jk(mf_grad, xp.stack((scorrao, dmcorrao)),
+                _, vkc = cpu_jk(mf_grad, xp.stack((scorrao, dmcorrao)),
                                        1., 1., 0., with_j=False)
                 de_aux += vkc.aux[0, 1] + vkc.aux[1, 0]
             elif not fused:
@@ -670,7 +672,8 @@ class SC_gradient(rohf_grad.Gradients):
     _gradient_steps = _gradient_steps
 
     def grad_elec(self, atmlst=None):
-        return grad_elec(self, atmlst=atmlst)
+        from .df_response import gradient
+        return gradient(self, grad_elec, atmlst)
     
     def kernel(self, atmlst=None):
         if atmlst is None:

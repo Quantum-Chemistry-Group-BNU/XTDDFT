@@ -7,47 +7,11 @@ from pyscf import gto, lib
 from pyscf.lib import logger
 
 from ..base import _check_solution
-from ..nac.nac import _displaced_scf
-from ..sf_tda_up import SF_TDA_up
+from ..nac.nac import _build_solver_copy, _displaced_scf
 from ..xsf_tda_down import XSF_TDA_down
 from ..xtda import XTDA
 from ...utils.backend import _asnumpy, xp
-
-
-def _build_solver_copy(reference_td, mf, nstates):
-    """Construct a fresh TDA solver on ``mf`` inheriting all reference options."""
-    option_names = (
-        "method", "davidson", "davidson_backend", "davidson_method",
-        "davidson_verbose", "davidson_matvec_batch_size",
-    )
-    kernel_options = {"nstates": nstates}
-    if isinstance(reference_td, XTDA):
-        solver = XTDA
-        option_names += (
-            "so2st", "dense_batch_size", "jk_batch_size", "jk_block_split", "use_delta_a",
-        )
-    elif isinstance(reference_td, SF_TDA_up):
-        solver = SF_TDA_up
-        option_names += ("collinear_samples", "mcol_grad_shift")
-    else:
-        solver = XSF_TDA_down
-        option_names += (
-            "SA", "collinear_samples", "delta_a_jk_batch_size",
-            "delta_a_diag_j_batch_size", "delta_a_diag_method",
-            "delta_a_diag_df_aux_batch_size", "delta_a_diag_df_backend",
-            "mcol_grad_shift", "fock_grad_shift",
-        )
-        kernel_options.update(
-            remove=reference_td.re,
-            foo=reference_td.foo,
-            fglobal=reference_td.fglobal,
-        )
-    new_td = solver(
-        mf,
-        df_cache=reference_td.df_cache_config,
-        **{name: getattr(reference_td, name) for name in option_names},
-    )
-    return new_td, kernel_options
+from ...utils.overlap import wavefunction_overlap
 
 
 def _state_energy(td, state):
@@ -85,9 +49,11 @@ def _amplitudes(td):
     return (v.T.reshape(-1, td.nc, td.nv),)
 
 
-def _project_amplitudes(prev_td, td):
+def _project_amplitudes(prev_td, td, ao_overlap=None):
     """Rotate each hole/particle block into the trial MOs, including phase changes."""
-    s = xp.asarray(gto.intor_cross("int1e_ovlp", prev_td.mf.mol, td.mf.mol))
+    if ao_overlap is None:
+        ao_overlap = gto.intor_cross("int1e_ovlp", prev_td.mf.mol, td.mf.mol)
+    s = xp.asarray(ao_overlap)
     return tuple((hp.T @ s @ h).T @ a @ (pp.T @ s @ p)
                  for a, (hp, pp), (h, p) in zip(
                      _amplitudes(prev_td), _orbitals(prev_td), _orbitals(td)))
@@ -103,13 +69,22 @@ def _initial_space(prev_td, projected):
     return xp.hstack([a.reshape(len(a), -1) for a in projected])
 
 
-def _excited_overlap_matrix(prev_td, curr_td, projected=None):
-    """Approximate state overlaps in the common trial MO basis."""
-    if projected is None:
-        projected = _project_amplitudes(prev_td, curr_td)
-    overlap = sum(a.reshape(len(a), -1) @ b.reshape(len(b), -1).T
-                  for a, b in zip(projected, _amplitudes(curr_td)))
-    return _asnumpy(overlap)
+def _excited_overlap_matrix(prev_td, curr_td, projected=None, ao_overlap=None):
+    """Compare excited roots only. State 0 remains the SCF reference."""
+    if all(td.mf.mo_coeff.ndim == 2 and
+           (not isinstance(td, XSF_TDA_down) or not td.SA or (td.re and td.no >= 2))
+           for td in (prev_td, curr_td)):
+        overlap = wavefunction_overlap(prev_td, curr_td, ao_overlap=ao_overlap)[1:, 1:]
+    else:
+        # Unrestricted orbitals and unprojected finite-spin XSF lack a V3 basis.
+        if projected is None:
+            projected = _project_amplitudes(prev_td, curr_td, ao_overlap)
+        overlap = sum(a.reshape(len(a), -1) @ b.reshape(len(b), -1).T
+                      for a, b in zip(projected, _amplitudes(curr_td)))
+        overlap = _asnumpy(overlap)
+    if not np.isfinite(overlap).all():
+        raise RuntimeError("Non-finite overlap during state tracking")
+    return overlap
 
 
 class _GeometrySolver(lib.StreamObject):
@@ -119,8 +94,11 @@ class _GeometrySolver(lib.StreamObject):
     def _solve_response(self, mf, prev_td, states, step_max):
         td, opts = _build_solver_copy(self.base, mf, self._needed_nstates(states))
         warm = td.davidson and self.reuse_td_guess and step_max <= self.scf_guess_max_step
-        projected = _project_amplitudes(prev_td, td) if self.track_states or warm else None
+        projected = ao_overlap = None
         if warm:
+            # The Davidson guess and state tracking use the same cross-geometry AO integral.
+            ao_overlap = gto.intor_cross("int1e_ovlp", prev_td.mf.mol, td.mf.mol)
+            projected = _project_amplitudes(prev_td, td, ao_overlap)
             opts["init_space"] = _initial_space(prev_td, projected)
         try:
             td.kernel(**opts)
@@ -132,7 +110,9 @@ class _GeometrySolver(lib.StreamObject):
             del opts["init_space"]
             td.kernel(**opts)
             _check_solution(td, max(states))
-        ov = _excited_overlap_matrix(prev_td, td, projected) if self.track_states else None
+        ov = None
+        if self.track_states:
+            ov = _excited_overlap_matrix(prev_td, td, projected, ao_overlap)
         return td, ov
 
     def _solve_at_coords(self, coords_bohr, prev_dm, states, step_max, prev_td):

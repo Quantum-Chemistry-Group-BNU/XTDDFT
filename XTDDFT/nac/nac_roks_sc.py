@@ -61,7 +61,8 @@ class AnalyticNAC(_AnalyticNAC):
         self.pairs = _state_pairs(pairs)
         self.de = None
 
-    def _kernel(self, use_etfs, joint=None):
+    def _kernel(self, use_etfs, joint=None, *, integrals=_nac_integrals,
+                contract_eri=_contract_eri_terms, multipliers=_roks_multipliers):
         self.de = None
         td, mol = self.base, self.mol
         mf = td.mf
@@ -78,7 +79,7 @@ class AnalyticNAC(_AnalyticNAC):
             nc, no = td.nc, td.no
             fock = xp.asarray(td._get_fock_mo())
 
-            mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
+            mf_grad, hcore_overlap, rows_by_atom = integrals(mf)
 
             reference_spin_density = (spin_coeff * occ[:, None, :]) @ spin_coeff.transpose(0, 2, 1)
             reference_charge = reference_spin_density.sum(axis=0)
@@ -166,7 +167,7 @@ class AnalyticNAC(_AnalyticNAC):
                     q[opened] += (coeff.T @ mf.get_k(mol, delta_dm) @ coeff)[opened]
 
             # 重叠和矩阵项已合进同一个 Q，每个态对只求解一次轨道响应。
-            z_ao, w = _roks_multipliers(q, coeff, occ, fock, response, nc, no, mf=mf, joint=joint)
+            z_ao, w = multipliers(q, coeff, occ, fock, response, nc, no, mf=mf, joint=joint)
             # 两个不同的激发态之间，弛豫密度还包含 Fock 权重 T_ao / gap。
             relaxed = z_ao if i == 0 else z_ao + t_ao / gap
             # \mathrm{fz}[\tau,0,\mu,\nu]=\sum_{g,y}u_Z^{\tau y}(g)B_{\mu\nu}^y(g).
@@ -202,7 +203,7 @@ class AnalyticNAC(_AnalyticNAC):
                 open_batch = [open_dm] if hasattr(open_dm, "factor_l") else open_dm[None]
                 eri_terms.append((open_batch, delta_dm[None], (0, 1, 1), 1.0))
 
-            de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
+            de = contract_eri(mf_grad, rows_by_atom, eri_terms)
             de += _contract_one_electron(
                 hcore_overlap, rows_by_atom, metric, reference_spin_density,
                 relaxed, vxc, density_xc, use_etfs=use_etfs,

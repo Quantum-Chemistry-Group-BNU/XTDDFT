@@ -3,7 +3,7 @@
 import cupy as cp
 
 from ....utils.ad_tools import blocks, pairwise_dot, sym, transpose
-from .int3c2e import first, second
+from .int3c2e import second
 from .one_electron import grouped
 from .ri import flat, reduce_k, release
 
@@ -43,7 +43,7 @@ def moving_orbitals(r, w):
         del b
     release()
     for axis in range(3):
-        e = first(ri, axis)
+        e = ri.first_integral(axis)
         for m, g in enumerate(w):
             ew = sum(reduce_k(e[s], g[s]) for s in blocks(ri.k, 128))
             for atom, (i, q) in enumerate(ri.centers):
@@ -120,7 +120,7 @@ def mixed(r, weights):
     gp = cp.empty((3, ri.k, length))
     we = []
     for axis in range(3):
-        e = first(ri, axis)
+        e = ri.first_integral(axis, overwrite=True)
         for s in blocks(ri.k, 128):
             g = sym(c.T @ e[s])
             g += (ri.v1[axis, s] @ flat(ri.t)).reshape(g.shape)
@@ -134,7 +134,7 @@ def mixed(r, weights):
     wv = w @ ri.v1
     release()
     h = cp.zeros((len(weights), p, p))
-    for s in blocks(ri.k, 24):
+    for s in blocks(ri.k, ri.mixed_block_size):
         b = (w[s] @ flat(ri.b)).reshape(-1, n, n)
         k = len(b)
         z = cp.empty((p, k, length))

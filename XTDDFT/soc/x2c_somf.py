@@ -683,7 +683,7 @@ def get_soDKH1_somf(myhf,
                     nproc=1,
                     use_1c=True,
                     backend="auto",
-                    debug=False
+                    debug=False, *, block_fn=None
     ):
     """Construct the effective one-electron spin-orbit matrix ``Vso`` (sf-X2C or BP + SOMF) in the AO basis.
 
@@ -813,7 +813,9 @@ def get_soDKH1_somf(myhf,
                 mf2e_time1 = time.time()
                 logger.info(f"mf2e timing ({resolved_impl}, nproc={nproc}): total={mf2e_time1-mf2e_time0:.2f}s")
             elif resolved_impl == 'block-par':
-                fso2e = get_fso2e_block_par(xmol,x,rp,pLL,pLS,pSS,nproc,use_1c=use_1c)
+                if block_fn is None:
+                    block_fn = get_fso2e_block_par
+                fso2e = block_fn(xmol,x,rp,pLL,pLS,pSS,nproc,use_1c=use_1c)
                 mf2e_time1 = time.time()
                 logger.info(f"mf2e timing ({resolved_impl}, nproc={nproc}): total={mf2e_time1-mf2e_time0:.2f}s")
             else:
@@ -846,3 +848,34 @@ def get_soDKH1_somf(myhf,
     time1 = time.time()
     logger.info(f"End of generating Vso, cost time={time1-time0:.2f}s")
     return VsoDKH1contr
+
+
+def _one_center_blocks(mol, x, rp, pLL, pLS, pSS, nproc, max_block_ao=_DEFAULT_BLOCK_AO, use_1c=False):
+    """Reuse shell-equivalent one-center integrals for distinct atomic densities."""
+    from ..ad_property.molecular.soc_integrals import _cross
+
+    atoms = mol.aoslice_by_atom()
+    if (not use_1c or (nproc or 1) > 1 or mol.cart or
+            any(h <= l or h-l > max_block_ao for _, _, l, h in atoms)):
+        return get_fso2e_block_par(mol, x, rp, pLL, pLS, pSS, nproc, max_block_ao, use_1c)
+    xp = get_array_module(pLL)
+    # Identical shell records including exponent/coefficient pointers in this mol
+    # imply identical translated one-center integrals. Densities remain atom specific.
+    groups = {}
+    for i, j, l, h in atoms:
+        groups.setdefault(mol._bas[i:j, 1:].tobytes(), []).append((i, j, slice(l, h)))
+    g = xp.zeros((3, 3, *pLL.shape))
+    for group in groups.values():
+        i, j, _ = group[0]
+        k = xp.asarray(_cross(mol.intor("int2e_ip1ip2_sph", shls_slice=(i, j)*4)))
+        ll, ls, ss = (xp.stack([p[q, q] for _, _, q in group]) for p in (pLL, pLS, pSS))
+
+        def field(indices, density):
+            return xp.einsum("c" + indices + ",alk->acmn", k, density)
+
+        a = -2 * field("lmkn", ss)
+        b = -field("mlkn", ls) - field("lmkn", ls)
+        c = 2 * (field("mlnk", ll) - field("mnkl", ll) - field("mnlk", ll))
+        for idx, (_, _, q) in enumerate(group):
+            g[0, :, q, q], g[1, :, q, q], g[2, :, q, q] = a[idx], b[idx], c[idx]
+    return _finalize_fso2e(*g, x, rp, xp)

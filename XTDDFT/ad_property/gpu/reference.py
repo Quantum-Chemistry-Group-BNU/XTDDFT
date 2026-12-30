@@ -12,6 +12,9 @@ from .xc import XC
 
 
 class Reference:
+    ri_class = RI
+    xc_class = XC
+
     def __init__(self, mf):
         self.mf = mf
         self.c = c = cp.asarray(mf.mo_coeff)
@@ -24,8 +27,8 @@ class Reference:
         self.dmo = dm = occ[:, None, :] * cp.eye(n)
         self.energy = float(mf.e_tot)
         self.ao = ao = One(_as_cpu_mf(mf), c)
-        self.ri = ri = RI(self)
-        self.xc = xc = XC(self)
+        self.ri = ri = self.ri_class(self)
+        self.xc = xc = self.xc_class(self)
         j, k = fields(ri.b, ri.t, occ)
         self.hf = ao.hm + j - k
         self.f = ao.hm + j - self.hyb * k + xc.f

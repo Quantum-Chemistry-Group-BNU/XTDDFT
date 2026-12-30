@@ -36,6 +36,12 @@ def gpu_derivatives(*solvers, pair_batch=True, with_soc=True):
     return solve(sectors, names, (1, 2), pair_batch=pair_batch)
 
 
+def integral_api_supported():
+    # The summed Rys kernels use private GPU4PySCF 1.9.4 interfaces.
+    import gpu4pyscf
+    return getattr(gpu4pyscf, "__version__", None) == "1.9.4"
+
+
 def unsupported_reason(mf, sectors):
     """Check eligibility before allocating the RI matrices or clearing SCF caches."""
     from ...base import _gpu_ri_jk
@@ -72,15 +78,20 @@ def unsupported_reason(mf, sectors):
     return None
 
 
-def solve(sectors, names, states, *, pair_batch=True, use_etfs=False):
+def _prepare_solvers(sectors):
     from ...base import _check_solution
     from ..molecular.layout import on_backend
-    from .driver import calculate
 
     for key, td in sectors.items():
         _check_solution(td, 3)
         if key == "xtda" and td._raw_v is None:
             raise ValueError("XTDA requires the original spin-orbital amplitudes")
-    solvers = {key: on_backend(td) for key, td in sectors.items()}
+    return {key: on_backend(td) for key, td in sectors.items()}
+
+
+def solve(sectors, names, states, *, pair_batch=True, use_etfs=False):
+    from .driver import calculate
+
+    solvers = _prepare_solvers(sectors)
     mf = next(iter(solvers.values())).mf
     return calculate(mf, solvers, names, states, pair_batch=pair_batch, use_etfs=use_etfs)

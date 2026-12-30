@@ -1,6 +1,7 @@
 """Spin-adapted spin-flip-down TDA (XSF-TDA-down) response solver."""
 
 import math
+from copy import copy
 from functools import reduce
 from operator import add
 from numbers import Integral
@@ -56,6 +57,8 @@ from .base import (
 )
 from ..utils.backend import _asarray, _asnumpy, backend, contract, require_cupy, xp
 from ..utils.unit import ha2eV
+from ..utils import response_grid, transition_dipole
+from ..utils import ri_response as ri
 
 try:
     from loguru import logger
@@ -189,6 +192,57 @@ def _validate_sa(sa):
         raise ValueError("SA must be an integer in (0, 1, 2, 3)")
 
 
+def _exchange_weights(hyb, sa, p, foo, fglobal):
+    # Rows and columns in CV, CO, OV, OO order. Delta A is full exchange.
+    w = np.full((4, 4), -hyb, dtype=float)
+    if sa >= 2:
+        w[0, 1:3] -= fglobal*(math.sqrt((p+1)/p)-1)
+        w[1, 2] -= fglobal/(p-1)
+    if sa == 3:
+        w[0, 3] -= fglobal*foo*(math.sqrt((p+1)/(p-1))-1)
+        w[1:3, 3] -= fglobal*foo*(math.sqrt(p/(p-1))-1)
+    return np.triu(w)+np.triu(w, 1).T
+
+
+def _delta_a_response(td, hf, qco, qov, foo, fglobal):
+    xp = backend.xp
+    c, o, v = td.nc, td.no, td.nv
+    fa, fb = hf
+    fs = (fb-fa)*.5
+    cc, vv, cvf = fs[:c, :c], fs[c+o:, c+o:], fs[:c, c+o:]
+    ac, bv = fa[:c, c:c+o], fb[c+o:, c:c+o]
+    bc, av = fb[:c, c:c+o], fa[c+o:, c:c+o]
+    eye = xp.eye(o)
+    f1, f2 = math.sqrt((o+1)/o)-1, math.sqrt((o+1)/(o-1))
+    f3, f4 = math.sqrt(o/(o-1))-1, 1/math.sqrt(o*(o-1))
+
+    def add(y, cv, co, ov, oo):
+        n = len(y)
+        left = co.reshape(n, -1) @ qco.T
+        right = ov.reshape(n, -1) @ qov.T
+        if td.SA >= 2:
+            left, right = left-right, right-left
+        dcv = (cv @ vv.T + cc.T @ cv) * (2/o)
+        dco = (2*cc.T @ co - (left @ qco).reshape(n, c, o))/(o-1)
+        dov = (2*ov @ vv.T - (right @ qov).reshape(n, o, v))/(o-1)
+        if td.SA >= 2:
+            dcv += f1*(co @ bv.T - ac @ ov)
+            dco += f1*(cv @ bv)
+            dov -= f1*(ac.T @ cv)
+        if td.SA == 3:
+            tr = xp.trace(oo, axis1=1, axis2=2)[:, None, None]
+            dcv += foo*(2*f2/o)*tr*cvf
+            dco += foo*(-f3*(ac @ oo)+f4*tr*bc)
+            dov += foo*(f3*(oo @ bv.T)-f4*tr*av.T)
+            trace = (2*f2/o)*(cv*cvf).sum((1, 2)) + f4*((co*bc).sum((1, 2))-(ov*av.T).sum((1, 2)))
+            y[:, c:, :o] += fglobal*foo*(trace[:, None, None]*eye + f3*(ov @ bv - ac.T @ co))
+        y[:, :c, o:] += fglobal*dcv
+        y[:, :c, :o] += fglobal*dco
+        y[:, c:, o:] += fglobal*dov
+
+    return add
+
+
 class XSF_TDA_down(XTDDFT_base): # just for ROKS
     """Spin-adapted spin-flip-down TDA solver (:math:`S_f = S_i - 1`, :math:`\\alpha \\to \\beta`).
 
@@ -244,6 +298,12 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         Non-negative B88 shift in bohr^-4 for the excitation Fock terms and
         their derivatives in molecular CPU ROKS with ALDA0 or MCOL.
         Independent of ``mcol_grad_shift``. Zero disables the shift.
+    accelerate : bool or "python", default=True
+        True selects supported optimizations automatically. "python" skips
+        XTDDFT's native kernels. False uses the reference implementation.
+    pair_mib, derivative_mib : float or "auto", optional
+        Extra space for response and derivative caches in MiB. Zero disables
+        that cache. The default estimates available memory for each request.
     """
     def __init__(self, mf, method, davidson=True, SA = None, davidson_backend="cpu",
                  davidson_method="davidson",
@@ -251,7 +311,8 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
                  delta_a_diag_j_batch_size=None, df_cache=None,
                  delta_a_diag_method=None, delta_a_diag_df_aux_batch_size=256,
                  delta_a_diag_df_backend="auto", davidson_matvec_batch_size=None,
-                 *, davidson_verbose=True, mcol_grad_shift=0.0, fock_grad_shift=0.0):
+                 *, davidson_verbose=True, mcol_grad_shift=0.0, fock_grad_shift=0.0,
+                 accelerate=True, pair_mib="auto", derivative_mib="auto"):
         """SA=0: SF-TDA
            SA=1: only add diagonal block for dA
            SA=2: add all dA except for OO block
@@ -267,7 +328,8 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         davidson_method = _normalize_davidson_method(davidson_method)
         mcol_grad_shift = normalize_mcol_grad_shift(mcol_grad_shift)
         super().__init__(mf, method, davidson=davidson, df_cache=df_cache,
-                         davidson_verbose=davidson_verbose)
+                         davidson_verbose=davidson_verbose, accelerate=accelerate,
+                         pair_mib=pair_mib, derivative_mib=derivative_mib)
         logger.info("XSF_TDA_down method=0 ALDA0, method=1 multicollinear, method=2 collinear")
         self.isf = -1
         # spin flip down
@@ -1323,6 +1385,49 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
             self._hf_fock_mo = _get_hf_mo_fock(self.mf, self.mo_coeff, self.mo_occ)
         return self._hf_fock_mo
 
+    def _projected_response(self, data, foo, fglobal, delta, project_oo):
+        xp = backend.xp
+        c, o, v = self.nc, self.no, self.nv
+        occ, vir = self.ctx.orbo_a, self.ctx.orbv_b
+        eri, q = data
+        weights = _exchange_weights(self.hyb, self.SA if delta else 0, o, foo, fglobal)
+        exchange = ri.exchange(eri, weights, c, o, use_native=self.accelerate is True)
+        xc = response_grid.transverse(self, occ, vir)
+        (fa, fb), _, _ = b88_excitation_fock(self, self._get_fock_mo())
+        view = copy(self)
+        hf = (None, None)
+        if delta:
+            hf = self._get_hf_fock_mo()
+            qco, qov = (block.reshape(len(block), -1) for block in q)
+            view._response_j_diagonals = lambda batch_size: (
+                (qco*qco).sum(0).reshape(c, o), (qov*qov).sum(0).reshape(o, v))
+            correct = _delta_a_response(self, hf, qco, qov, foo, fglobal)
+        hdiag = view._build_preconditioner_hdiag(fa, fb, fglobal, *hf)
+        if (self.re if project_oo is None else project_oo):
+            self.vects = xp.asarray(self.get_vect())
+            hdiag = self._compress_removed_hdiag(hdiag)
+
+        def vind(rows):
+            project = self.re if project_oo is None else project_oo
+            if self.accelerate == "python":
+                # Promote before expanding OO so packing the projected block cannot round it.
+                rows = xp.asarray(rows)
+                rows = rows.astype(np.result_type(rows.dtype, np.float64), copy=False)
+            cv, co, ov, oo = self._split_block_vectors(rows, project)
+            x = xp.empty((len(cv), c+o, o+v), dtype=cv.dtype)
+            x[:, :c, o:], x[:, :c, :o], x[:, c:, o:], x[:, c:, :o] = cv, co, ov, oo
+            y = exchange(x)
+            if xc is not None:
+                y += xc(x)
+            y += x @ fb[c:, c:] - fa[:c+o, :c+o] @ x
+            if delta:
+                correct(y, cv, co, ov, oo)
+            return self._join_block_vectors(y[:, :c, o:], y[:, :c, :o],
+                                            y[:, c:, o:], y[:, c:, :o], compress_oo=project)
+
+        return vind, hdiag
+
+    @ri.operator
     def gen_tda_operation_sf(self, foo=1.0, fglobal=1.0, hdiag_file=None,
                              use_delta_a=None, project_oo=None):
         """构造 spin-flip-down TDA 的 Davidson 算子和预条件器对角元。
@@ -1356,11 +1461,23 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         """
         _validate_sa(self.SA)
         nc, no, nv = self.nc, self.no, self.nv
-        si = no / 2.0
         if use_delta_a is None:
             use_delta_a = self.SA > 0 and _asnumpy(self.mf.mo_coeff).ndim != 3
         else:
             use_delta_a = bool(use_delta_a)
+        if (self.accelerate and not self.type_u and nc and no and nv
+                and (not use_delta_a or (no > 1 and self.SA)) and hdiag_file is None
+                and not self.fock_grad_shift and self.delta_a_jk_batch_size is None
+                and not (project_oo and not self.re)):
+            data = ri.spin_flip(self, self.ctx.orbo_a, self.ctx.orbv_b, no if use_delta_a else 0)
+            if data is not None:
+                return self._projected_response(data, foo, fglobal, use_delta_a, project_oo)
+        return self._reference_response(foo, fglobal, hdiag_file, use_delta_a, project_oo)
+
+    def _reference_response(self, foo, fglobal, hdiag_file=None, use_delta_a=False, project_oo=None):
+        """The static adjoint also evaluates this expression on symbolic tensors."""
+        nc, no, nv = self.nc, self.no, self.nv
+        si = no / 2.0
         # None tracks self.re when the matvec runs. An explicit flag is fixed
         # so an A-minus product does not inherit a later SA=3 / remove=True solve.
         project_oo_fixed = None if project_oo is None else bool(project_oo)
@@ -2045,6 +2162,9 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
 
     def transition_dipole_matrix(self):
         """Excited-state to excited-state transition dipole matrix in a.u."""
+        if (self.accelerate and not self.type_u and self.ctx.cell is None
+                and self.v.dtype == np.float64 and (not self.re or hasattr(self, "vects"))):
+            return transition_dipole.down(self)
         return self._transition_dipole_matrix_u() if self.type_u else self._transition_dipole_matrix_r()
 
     def calculate_TDM(self):
@@ -2211,6 +2331,7 @@ class XSF_TDA_down(XTDDFT_base): # just for ROKS
         )
         return self.omega0
 
+    @ri.solver
     def kernel(self, nstates=1, remove=None, frozen=None, foo=1.0, d_lda=0.3,
                fglobal=None, fit=True, save=False, save_file=None, init_space=None,
                hdiag_file=None, omega0=False):

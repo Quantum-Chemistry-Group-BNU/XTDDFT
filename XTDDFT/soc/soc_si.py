@@ -10,14 +10,14 @@ from numbers import Integral
 
 import numpy as np
 
-from ..base import _is_pbc_mf, _normalize_davidson_method, _reject_k_method
+from ..base import _is_pbc_mf, _normalize_acceleration, _normalize_davidson_method, _reject_k_method
 from ..sf_tda_up import SF_TDA_up
 from ...utils.backend import _asnumpy, require_cupy, resolve_backend
 from ...utils.unit import BDF_c
 from ..xtda import XTDA
 from ..xsf_tda_down import XSF_TDA_down
 from .si_driver import SI_driver
-from .x2c_somf import get_soDKH1_somf
+from .x2c_somf import get_soDKH1_somf, _one_center_blocks
 
 try:
     from loguru import logger
@@ -82,6 +82,9 @@ class SOCSI:
         Hardware backend used for ``Vso`` construction and SI contractions. The final diagonalization runs on CPU.
     davidson_verbose : bool, default=True
         Print iterative solver diagnostics for the spin-free TDA blocks.
+    accelerate : bool or "python", default=True
+        Pass the acceleration setting to each TDA block. "python" keeps
+        Python optimizations and skips XTDDFT's native kernels.
     """
 
     def __init__(self, mf, nstates=(20, 20, 20), xsf_method=0, sf_method=0,
@@ -89,7 +92,8 @@ class SOCSI:
                  ngs=1, cal_osc=True,
                  iop="x2c", include_mf2e=True, mf2e_impl="auto", nproc=1,
                  use_1c=True, c=None, xsf_kwargs=None, xtda_kwargs=None,
-                 sf_kwargs=None, backend="auto", *, davidson_verbose=True):
+                 sf_kwargs=None, backend="auto", *, davidson_verbose=True, accelerate=True):
+        self.accelerate = _normalize_acceleration(accelerate)
         _reject_k_method(mf)
         if _is_pbc_mf(mf):
             raise NotImplementedError("SOC-SI 目前只支持分子体系")
@@ -213,7 +217,7 @@ class SOCSI:
         if self.S == 0.5:
             n_sm = 0
 
-        output_options = {"davidson_verbose": self.davidson_verbose}
+        output_options = {"davidson_verbose": self.davidson_verbose, "accelerate": self.accelerate}
         self.xsf = self.xtda = self.sf = None
         if n_sm:
             self.xsf = XSF_TDA_down(
@@ -255,6 +259,7 @@ class SOCSI:
             self.mf, self.mol, c, iop=self.iop,
             include_mf2e=self.include_mf2e, mf2e_impl=self.mf2e_impl,
             nproc=self.nproc, use_1c=self.use_1c, backend=self.backend,
+            block_fn=_one_center_blocks if self.accelerate else None,
         )
         mf_states = next(
             (td.mf for td in (self.xtda, self.xsf, self.sf) if td is not None),

@@ -6,6 +6,7 @@ from ...utils.backend import backend
 from ..properties import PAIR, STATE, _assemble_soc, _dipoles
 from . import gpu
 from .molecular import Derivatives, Ground
+from .molecular.grid import device_evaluator
 
 
 def _two_root_gpu(request, sectors, soc):
@@ -20,12 +21,15 @@ def _two_root_gpu(request, sectors, soc):
     if "soc_gradient" in request.names and (soc is not None or request.nroots != 2):
         return False
     mf = next(iter(sectors.values())).mf
-    return gpu.unsupported_reason(mf, sectors) is None
+    return (gpu.unsupported_reason(mf, sectors) is None
+            and gpu.integral_api_supported() and device_evaluator() is not None)
 
 
-def _gpu_results(request, sectors, use_etfs):
+def _gpu_results(request, sectors, use_etfs, *, solve=None):
     names = request.names
-    data = gpu.solve(sectors, names, request.states, use_etfs=use_etfs)
+    if solve is None:
+        solve = gpu.solve
+    data = solve(sectors, names, request.states, use_etfs=use_etfs)
     result = {}
     for key in sectors:
         response = data[key]

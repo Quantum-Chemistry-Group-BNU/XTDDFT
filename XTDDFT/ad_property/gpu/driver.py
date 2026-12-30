@@ -1,6 +1,5 @@
 """CPHF and CP-TDA for two isolated roots of each requested spin sector."""
 
-from copy import copy
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -83,7 +82,7 @@ def _properties(op, d, names, roots, use_etfs, pair_batch):
     return PairProperties(d.omega, gradient, hessian, coupling, jacobian, mu, dmu)
 
 
-def _reference(mf, solvers):
+def _reference(mf, solvers, reference_class=Reference):
     n = mf.mol.nao
     if mf.mo_coeff.shape != (n, n) or mf.mo_coeff.dtype != cp.float64:
         raise ValueError("Expected a full set of real float64 ROKS orbitals")
@@ -97,21 +96,25 @@ def _reference(mf, solvers):
         if float(cp.diff(cp.asarray(td.e[:3])).min()) <= 1e-7:
             raise ValueError("The first two roots must be isolated by more than 1e-7 Ha")
 
-    # 响应会重建三中心积分。Newton 校正只更新工作副本中的轨道。
+    # 共享计算和显存不足后的重试都只能重置本次请求的积分缓存。
+    mf = mf.copy()
+    mf.with_df = mf.with_df.copy()
+    mf._numint = mf._numint.copy()
     mf.with_df.reset()
     mf._numint.reset()
     release()
-    ref = Reference(copy(mf))
+    ref = reference_class(mf)
     ref.orbitals("xtda" in solvers)
     ref.first()
     return ref
 
 
-def calculate(mf, solvers, names, states, *, pair_batch=True, use_etfs=False):
+def calculate(mf, solvers, names, states, *, pair_batch=True, use_etfs=False,
+              reference_class=Reference, finish_curvature=None):
     """Solve CPHF once and retain CP-TDA vectors across sectors only for SOC."""
     roots = tuple(i - 1 for i in states) if "hessian" in names else ()
     second = bool(roots or "nac_gradient" in names)
-    ref = _reference(mf, solvers)
+    ref = _reference(mf, solvers, reference_class)
     result, sections = {}, {}
     for key, td in solvers.items():
         op = Action(ref, td)
@@ -121,6 +124,9 @@ def calculate(mf, solvers, names, states, *, pair_batch=True, use_etfs=False):
             sections[key] = d
         del op, d
         release()
+
+    if finish_curvature is not None:
+        finish_curvature(ref, result)
 
     if sections:
         from .soc import interaction

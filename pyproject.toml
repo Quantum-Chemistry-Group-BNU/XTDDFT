@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xtddft"
-version = "0.1.0"
+version = "0.2.0"
 description = "Spin-adapted time-dependent density functional theory for open-shell systems"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -72,6 +72,7 @@ packages = [
   "XTDDFT.XTDDFT.soc",
   "XTDDFT.XTDDFT.ssc",
   "XTDDFT.utils",
+  "XTDDFT.utils.overlap",
   "XTDDFT.experiment",
   "XTDDFT.experiment.MECI_op",
   "XTDDFT.experiment.nac",
@@ -85,9 +86,12 @@ packages = [
 "XTDDFT.experiment.MECI_op" = "experiment/MECI_op"
 "XTDDFT.experiment.nac" = "experiment/nac"
 
+[tool.setuptools.package-data]
+"XTDDFT.utils" = ["response_kernels.cpp"]
+
 [tool.pytest.ini_options]
 testpaths = ["system_tests"]
 markers = [
-  "slow: numerical finite-difference tests",
+  "slow: numerical finite-difference and molecular regression tests",
   "gpu: requires CuPy, GPU4PySCF, and a working CUDA device",
 ]

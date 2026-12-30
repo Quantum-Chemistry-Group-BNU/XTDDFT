@@ -6,9 +6,9 @@ from gpu4pyscf.df import int3c2e_bdiv as engine
 from gpu4pyscf.gto.mole import SortedMole
 
 
-def setup(ri, tril):
+def setup(ri, tril, *, optimizer=engine.Int3c2eOpt):
     mol = SortedMole.from_mol(ri.primary, decontract=True)
-    opt = engine.Int3c2eOpt(mol, ri.mol).build(cutoff=1.0e-16, tril=tril)
+    opt = optimizer(mol, ri.mol).build(cutoff=1.0e-16, tril=tril)
     addr = opt.pair_and_diag_indices(cart=True, original_ao_order=False)[0]
     c = opt.coeff
     if c.shape != (opt.mol.nao, ri.n):
@@ -46,7 +46,7 @@ def second(ri, w):
     from gpu4pyscf.df.hessian.rhf import int3c2e_scheme_ip2
     from gpu4pyscf.lib.utils import splits_by_blocksize
 
-    opt, addr, c = setup(ri, True)
+    opt, addr, c = ri.triangle
     m, aux = opt.mol, opt.auxmol
     size = 96
     offsets, pattern = engine._split_l_ctr_pattern(

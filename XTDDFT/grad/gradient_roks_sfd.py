@@ -307,7 +307,8 @@ def grad_elec(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=log
 
 
 def _gradient_steps(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbose=logger.INFO,
-                    *, joint=False, joint_xc=False):
+                    *, joint=False, joint_xc=False, cpu_jk=cpu_df_get_jk,
+                    gpu_hcore=gpu_hcore_energy, gpu_jk=jk_energies_per_atom):
     """联合求解在右端构造后交回控制权。MCOL 还在 Z 前后交出密度以共享格点。"""
 
     mol = td.mol
@@ -623,11 +624,11 @@ def _gradient_steps(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbo
         # 常规全程积分将基础项和 ΔA 一起收缩。长程和 DF 保留各自的算符与辅助基响应。
         merge_eri = direct and uda and not omega
         if not merge_eri:
-            dvhf = jk_energies_per_atom(mf, dms, j_factors, k_factors, sum_results=True)
+            dvhf = gpu_jk(mf, dms, j_factors, k_factors, sum_results=True)
         if with_k and omega != 0:
             j_factors = [0, 0, 0]
             k_factors = [alpha - hyb, alpha - hyb, 2 * (alpha - hyb)]
-            dvhf += jk_energies_per_atom(mf, dms[1:], j_factors, k_factors, omega=omega, sum_results=True)
+            dvhf += gpu_jk(mf, dms[1:], j_factors, k_factors, omega=omega, sum_results=True)
 
         if not joint_xc:
             z1ao = z1ao.view(xp.ndarray)
@@ -642,7 +643,7 @@ def _gradient_steps(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbo
         if uda:
             dmHFao = dmHFaao + dmHFbao
             as_dm1 += dmHFao
-        de = gpu_hcore_energy(mf_grad, as_dm1, (im0 + im0.T) * 0.5)
+        de = gpu_hcore(mf_grad, as_dm1, (im0 + im0.T) * 0.5)
         if not merge_eri:
             de += 2 * dvhf
         dveff1_0 = gpu_rhf_grad.contract_h1e_dm(mol, veff1_0_a, oo0a + dmz1dooa, hermi=0)
@@ -684,7 +685,7 @@ def _gradient_steps(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbo
                 dm_pairs = dms + dm_pairs
                 delta_j = [2 * x for x in j_factors] + delta_j
                 delta_k = [2 * x for x in k_factors] + delta_k
-            de += jk_energies_per_atom(mf, dm_pairs, delta_j, delta_k, sum_results=True)
+            de += gpu_jk(mf, dm_pairs, delta_j, delta_k, sum_results=True)
         de = xp.asarray(de)
         if atmlst is not None:
             de = de[xp.asarray(tuple(atmlst), dtype=int)]
@@ -703,12 +704,12 @@ def _gradient_steps(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbo
             correction_dm = (scorrao, dmSao, dmHFaao, dmHFbao, dmtcv, dmtco, dmtov, dmtoo,
                              oo0a, oo0b, oo0j, dmtcv.T, dmtco.T, dmtov.T, dmtoo.T)
         if fitted:
-            vj, vk = cpu_df_get_jk(mf_grad, dm, hyb, alpha, omega, hermi=0)
+            vj, vk = cpu_jk(mf_grad, dm, hyb, alpha, omega, hermi=0)
             de_aux = cpu_df_td_aux(vj, vk, response_scale=1.0)
             vj = vj.reshape(2, 2, 3, nao, nao)
             if with_k:
                 vk = vk.reshape(2, 2, 3, nao, nao)
-                _, vk1 = cpu_df_get_jk(mf_grad, xp.stack((dmt, dmt.T)),
+                _, vk1 = cpu_jk(mf_grad, xp.stack((dmt, dmt.T)),
                                        hyb, alpha, omega, with_j=False)
                 de_aux -= vk1.aux[0, 1] + vk1.aux[1, 0]
                 vk1 = -xp.asarray(vk1)
@@ -745,7 +746,7 @@ def _gradient_steps(td, fglobal=None, foo=1, atmlst=None, max_memory=2000, verbo
         if uda:
             if fitted:
                 # Delta-A is full-range HF, without hybrid scaling.
-                vjcg, vkcg = cpu_df_get_jk(mf_grad, xp.stack(correction_dm), 1., 1., 0.)
+                vjcg, vkcg = cpu_jk(mf_grad, xp.stack(correction_dm), 1., 1., 0.)
                 ja, ka = vjcg.aux, vkcg.aux
                 # Same density pairs and coefficients as the GPU correction.
                 de_aux += ka[0, 1] + ka[1, 0]
@@ -915,7 +916,8 @@ class SFD_gradient(rohf_grad.Gradients):
     _gradient_steps = _gradient_steps
 
     def grad_elec(self, atmlst=None):
-        return grad_elec(self, atmlst=atmlst)
+        from .df_response import gradient
+        return gradient(self, grad_elec, atmlst)
 
     def kernel(self, atmlst=None):
         if atmlst is None:

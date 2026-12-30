@@ -1,7 +1,6 @@
 """固定格点和随核运动的 Becke 格点。Libxc 只负责局部泛函的偏导。"""
 
 import os
-from importlib.util import find_spec
 from itertools import combinations_with_replacement
 
 import numpy as np
@@ -126,22 +125,25 @@ def _weighted(terms, weights, r1, r2=None, a=None, b=None):
     return w * v, f1, f2
 
 
+def device_evaluator():
+    """Use host Libxc when the optional CUDA extension is absent or disabled."""
+    if os.getenv("XTDDFT_CUDA_XC4") == "":
+        return None
+    try:
+        from gpu4pyscf.dft.libxc4 import evaluate
+    except (ModuleNotFoundError, OSError):
+        return None
+    return evaluate
+
+
 class Grid:
     def __init__(self, m, mf, d, grid_response=False):
         self.moving = mf.grids if grid_response else None
         self.mol, self.d, self.ni = m.mol, d, m._numint
         self.xc, self.omega = mf.xc, getattr(m._numint, "omega", None)
         self._device_xc = None
-        if (
-            is_cupy_array(d)
-            and not self.omega
-            and os.getenv("XTDDFT_CUDA_XC4") != ""
-            and not libxc.parse_xc(self.xc)[0][2]
-            and find_spec("gpu4pyscf.dft.libxc4")
-        ):
-            from gpu4pyscf.dft.libxc4 import evaluate
-
-            self._device_xc = evaluate
+        if is_cupy_array(d) and not self.omega and not libxc.parse_xc(self.xc)[0][2]:
+            self._device_xc = device_evaluator()
         self.xctype = libxc.xc_type(self.xc)
         self.nf = {"LDA": 1, "GGA": 4, "MGGA": 5}[self.xctype]
         self.coords = asnumpy(mf.grids.coords)

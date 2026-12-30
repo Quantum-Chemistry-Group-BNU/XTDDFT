@@ -1,10 +1,11 @@
 """Central finite-difference non-adiabatic coupling (NAC) driver and orbital alignment utilities."""
 
 import copy
+import warnings
 from pathlib import Path
 
 import numpy as np
-from pyscf import dft, gto, lib
+from pyscf import dft, gto, lib, scf
 from pyscf.lib import logger
 
 from ..base import _check_solution, _is_pbc_mf
@@ -62,6 +63,26 @@ def signed_permutation(overlap, label, threshold=0.5):
             f"require a different alignment.\n{overlap}"
         )
     return np.where(selected, np.sign(overlap), 0.0)
+
+
+def diagonal_phase_alignment(overlap, label, threshold=0.5):
+    """Align real root phases by column sign, retaining adiabatic root order."""
+    overlap = np.asarray(overlap)
+    if np.iscomplexobj(overlap):
+        raise NotImplementedError("Diagonal phase alignment requires real overlaps")
+    diagonal = np.diag(overlap)
+    below = np.flatnonzero(np.abs(diagonal) < threshold)
+    if below.size:
+        values = ", ".join(f"{state}: {diagonal[state]:.3e}" for state in below)
+        warnings.warn(
+            f"{label}: diagonal overlap below {threshold} for state(s) "
+            f"{values}. No root permutation is applied. The adiabatic "
+            "root order may have changed, or the displacement is too large.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    phases = np.where(diagonal < 0.0, -1.0, 1.0)
+    return overlap * phases[None, :]
 
 
 def mo_overlap(reference_mf, displaced_mf):
@@ -163,6 +184,44 @@ def _displaced_scf(reference_mf, mol):
     return mf
 
 
+def _build_solver_copy(reference_td, mf, nstates):
+    """Construct a fresh TDA solver on ``mf`` inheriting all reference options."""
+    option_names = (
+        "method", "davidson", "davidson_backend", "davidson_method",
+        "davidson_verbose", "davidson_matvec_batch_size",
+    )
+    kernel_options = {"nstates": nstates}
+    if isinstance(reference_td, XTDA):
+        solver = XTDA
+        option_names += (
+            "so2st", "dense_batch_size", "jk_batch_size", "jk_block_split", "use_delta_a",
+        )
+    elif isinstance(reference_td, SF_TDA_up):
+        solver = SF_TDA_up
+        option_names += ("collinear_samples", "mcol_grad_shift")
+    else:
+        solver = XSF_TDA_down
+        option_names += (
+            "SA", "collinear_samples", "delta_a_jk_batch_size",
+            "delta_a_diag_j_batch_size", "delta_a_diag_method",
+            "delta_a_diag_df_aux_batch_size", "delta_a_diag_df_backend",
+            "mcol_grad_shift", "fock_grad_shift",
+        )
+        kernel_options.update(
+            remove=reference_td.re,
+            foo=reference_td.foo,
+            fglobal=reference_td.fglobal,
+        )
+    # 只传递构造选项，积分和响应缓存必须按新构型重建。
+    option_names += reference_td._geometry_options
+    new_td = solver(
+        mf,
+        df_cache=reference_td.df_cache_config,
+        **{name: getattr(reference_td, name) for name in option_names},
+    )
+    return new_td, kernel_options
+
+
 class NAC(lib.StreamObject):
     """Finite-difference NAC driver following the gradient driver style.
 
@@ -172,6 +231,7 @@ class NAC(lib.StreamObject):
         nac = td.nac_method(pairs=[(0, 1), (1, 2)])
         vectors = nac.kernel()  # dict: (I, J) -> (natom, 3), bohr^-1
 
+    Use method="overlap" for many-electron differences, also available for ROHF.
     Supports molecular ROKS references with XTDA, SF-TDA-up and
     XSF-TDA-down. State 0 denotes the reference. States 1, 2, ... are roots
     of the supplied TDA solution. Reference-to-spin-flip couplings vanish.
@@ -179,16 +239,23 @@ class NAC(lib.StreamObject):
     ``kernel`` always calculates all atoms and does not write files.
     """
 
-    def __init__(self, td, pairs=(0, 1), step=1e-4, align_threshold=0.5):
+    def __init__(self, td, pairs=(0, 1), step=1e-4, align_threshold=0.5, *, method="amplitude"):
+        if method not in ("amplitude", "overlap"):
+            raise ValueError("method must be 'amplitude' or 'overlap'")
+        self.method = method
         supported = (
             isinstance(td, (XTDA, SF_TDA_up, XSF_TDA_down))
             and (not isinstance(td, XTDA) or td.method == 0)
             and not _is_pbc_mf(td.mf)
-            and _reference_family(td.mf) == "roks"
+            and (
+                (method == "overlap" and isinstance(td.mf, scf.rohf.ROHF))
+                or _reference_family(td.mf) == "roks"
+            )
         )
         if not supported:
             raise NotImplementedError(
-                "Finite-difference NAC requires molecular ROKS with XTDA, SF-TDA-up or XSF-TDA-down"
+                "Finite-difference NAC requires molecular ROKS (or ROHF for overlap) "
+                "with XTDA, SF-TDA-up or XSF-TDA-down"
             )
         self.base = td
         self.mol = td.mf.mol
@@ -205,54 +272,30 @@ class NAC(lib.StreamObject):
         displaced_mf = _displaced_scf(reference_mf, mol)
         displaced_mf.kernel()
         if not displaced_mf.converged:
-            raise RuntimeError("Displaced ROKS did not converge")
+            raise RuntimeError("Displaced SCF did not converge")
 
-        # 先对齐 MO，再用对齐后的 MO 建立同一模型的 TDA 组态基。
-        aligned_mf = align_mos(
-            reference_mf, displaced_mf, self.align_threshold
-        )
+        # Only amplitude differences require a common MO ordering and phase.
+        if self.method == "amplitude":
+            displaced_mf = align_mos(reference_mf, displaced_mf, self.align_threshold)
 
-        option_names = (
-            "method", "davidson", "davidson_backend", "davidson_method",
-            "davidson_verbose", "davidson_matvec_batch_size",
-        )
-        kernel_options = {"nstates": reference_amplitudes.shape[1]}
-        if isinstance(reference_td, XTDA):
-            solver = XTDA
-            option_names += (
-                "so2st", "dense_batch_size", "jk_batch_size", "jk_block_split", "use_delta_a",
-            )
-        elif isinstance(reference_td, SF_TDA_up):
-            solver = SF_TDA_up
-            option_names += ("collinear_samples", "mcol_grad_shift")
-        else:
-            solver = XSF_TDA_down
-            option_names += (
-                "SA", "collinear_samples", "delta_a_jk_batch_size",
-                "delta_a_diag_j_batch_size", "delta_a_diag_method",
-                "delta_a_diag_df_aux_batch_size", "delta_a_diag_df_backend",
-                "mcol_grad_shift", "fock_grad_shift",
-            )
-            # 两侧位移沿用同一个有限自旋模型和 OO 投影。
-            kernel_options.update(
-                remove=reference_td.re, foo=reference_td.foo, fglobal=reference_td.fglobal,
-            )
-        displaced_td = solver(
-            aligned_mf,
-            df_cache=reference_td.df_cache_config,
-            **{name: getattr(reference_td, name) for name in option_names},
+        displaced_td, kernel_options = _build_solver_copy(
+            reference_td, displaced_mf, reference_amplitudes.shape[1]
         )
         # 跟踪参考计算已有的全部根，包括用户为稳定 Davidson 求解而额外
         # 请求的 buffer roots；根数过少时，目标态可能在位移后跑出子空间。
         displaced_td.kernel(**kernel_options)
         _check_solution(displaced_td, reference_amplitudes.shape[1])
+        if self.method == "overlap":
+            overlap = reference_td.overlap(displaced_td)
+            return displaced_mf, diagonal_phase_alignment(overlap, "TDA state", self.align_threshold)
+
         # 根换序后的两侧振幅必须对应同一个参考态 J 才能相减。
         displaced_amplitudes = align_amplitudes(
             reference_amplitudes,
             _asnumpy(displaced_td.v),
             self.align_threshold,
         )
-        return aligned_mf, displaced_amplitudes
+        return displaced_mf, displaced_amplitudes
 
     def kernel(self):
         """Return ``{(state_i, state_j): NAC}`` for all atoms."""
@@ -292,15 +335,16 @@ class NAC(lib.StreamObject):
             if reference_td.SA > 0 and not reference_td.re:
                 raise NotImplementedError("Finite-spin XSF-TDA NAC requires td.kernel(remove=True)")
 
-        # 固定参考构型的 γ^{IJ}。SF-up 的空间轨道连接对两个自旋通道相同。
-        gamma = np.asarray([
-            reference_td.transition_density_matrix(state_f=i, state_i=j) for i, j in pairs
-        ])
-        if isinstance(reference_td, SF_TDA_up):
-            nmo = reference_mf.mo_coeff.shape[1]
-            gamma = gamma[:, :nmo, :nmo] + gamma[:, nmo:, nmo:]
-        excited_pairs = np.all(pairs > 0, axis=1)
-        # gamma.shape = (npair, nmo, nmo)。
+        if self.method == "amplitude":
+            # 固定参考构型的 γ^{IJ}。SF-up 的空间轨道连接对两个自旋通道相同。
+            gamma = np.asarray([
+                reference_td.transition_density_matrix(state_f=i, state_i=j) for i, j in pairs
+            ])
+            if isinstance(reference_td, SF_TDA_up):
+                nmo = reference_mf.mo_coeff.shape[1]
+                gamma = gamma[:, :nmo, :nmo] + gamma[:, nmo:, nmo:]
+            excited_pairs = np.all(pairs > 0, axis=1)
+
         # nac[k, A, alpha] 对应第 k 个态对在原子 A、方向 alpha 的 NAC。
         nac = np.zeros((len(pairs), self.mol.natm, 3))
         # self.step 的单位为 angstrom；utils.unit.bohr 是 1 bohr 的 angstrom
@@ -308,19 +352,23 @@ class NAC(lib.StreamObject):
         dR = self.step / bohr
 
         # 对每个核坐标 R_{A alpha} 独立求解 R0+h 和 R0-h。
-        # ponytail: 非简并情形用符号置换即可；简并子空间需要更一般的
-        # 子空间对齐，目前遇到歧义直接报错，避免静默地产生错误 NAC。
         for atom in range(self.mol.natm):
             for axis in range(3):
                 logger.info(self, "NAC atom %d, %s", atom + 1, "XYZ"[axis])
                 plus_mol = displaced_mol(self.mol, atom, axis, self.step)
                 minus_mol = displaced_mol(self.mol, atom, axis, -self.step)
-                plus_mf, plus_amplitudes = self._solve_displaced(
+                plus_mf, plus = self._solve_displaced(
                     plus_mol, reference_amplitudes
                 )
-                minus_mf, minus_amplitudes = self._solve_displaced(
+                minus_mf, minus = self._solve_displaced(
                     minus_mol, reference_amplitudes
                 )
+                if self.method == "overlap":
+                    # Antisymmetrize the central difference of real state overlaps.
+                    difference = plus - minus
+                    i, j = pairs.T
+                    nac[:, atom, axis] = (difference[i, j] - difference[j, i]) / (4 * dR)
+                    continue
 
                 # PDF 式 (7)：
                 # <phi_p|d phi_q/dR> ~=
@@ -335,9 +383,7 @@ class NAC(lib.StreamObject):
                 np.fill_diagonal(orbital_derivative, 0.0)
 
                 # PDF 式 (8)：dX_J/dR ~= [X_J(R0+h)-X_J(R0-h)]/(2h)。
-                amplitude_derivative = (
-                    plus_amplitudes - minus_amplitudes
-                ) / (2.0 * dR)
+                amplitude_derivative = (plus - minus) / (2.0 * dR)
 
                 # PDF 式 (6) 第一项：sum_pq gamma_pq^{IJ}
                 #                              <phi_p|d phi_q/dR>。

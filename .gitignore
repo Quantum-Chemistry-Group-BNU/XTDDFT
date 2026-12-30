@@ -27,3 +27,8 @@ docs/locale/**/*.mo
 
 # 本地性能优化与交接记录，请勿提交
 /docs/xtddft_gpu_cpu_optimizations.md
+
+# Local source backups and optional response kernels
+/archive/
+/utils/*.so
+/dist/

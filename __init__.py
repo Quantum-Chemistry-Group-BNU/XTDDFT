@@ -83,6 +83,10 @@ print(" current equipment information ".center(75, "="))
 print(_device_information())
 print('=' * 75)
 
-from . import XTDDFT, utils
+if __package__:
+    from . import XTDDFT, utils
+else:
+    # Pytest imports this file as __init__ in unpacked source distributions.
+    from XTDDFT import XTDDFT, utils
 
 __all__ = ["XTDDFT", "utils"]

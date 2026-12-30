@@ -38,7 +38,8 @@ class GeometryOptimizer(_GeometrySolver):
     """Minimize one root of a completed molecular TDA calculation.
 
     The initial state is one-based. With tracking, select the largest absolute
-    amplitude overlap with the last accepted root among the computed roots.
+    overlap with the last accepted root. Both optimizers use wavefunction
+    overlaps where supported and projected amplitudes otherwise.
     Otherwise follow a fixed energy index. Both guesses use the maximum atomic
     displacement cutoff in Bohr. Displacement convergence thresholds are in Å.
     As in PySCF, constraints is a geomeTRIC file path ($freeze and $set,

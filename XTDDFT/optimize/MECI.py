@@ -453,13 +453,14 @@ class MECI(_GeometrySolver):
 
     Parameters
     ----------
-    td : XTDA or SF_TDA_up or XSF_TDA_down
+    td : ``XTDA`` or ``SF_TDA_up`` or ``XSF_TDA_down``
         Completed molecular response solver after calling ``td.kernel()``.
     states : tuple of int, default=(1, 2)
         Pair of distinct physical state labels ``(i, j)`` whose crossing seam
         is optimized. Spin-flip solvers require excited roots ``>= 1``.
     track_states : bool, default=True
-        Track target roots across steps using wavefunction overlap.
+        Track the target subspace using wavefunction overlaps where supported
+        and projected amplitudes otherwise.
     buffer_states : int, default=2
         Extra roots solved above ``max(states)`` to prevent root-flipping loss.
     max_steps : int, default=60

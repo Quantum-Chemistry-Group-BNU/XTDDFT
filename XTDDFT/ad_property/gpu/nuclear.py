@@ -3,7 +3,7 @@
 import cupy as cp
 
 from ....utils.ad_tools import check_residual, pairwise_dot, transpose
-from . import ri_derivatives, xc_derivatives
+from . import xc_derivatives
 from .adjoint import relaxed
 
 
@@ -16,7 +16,7 @@ def frozen(op, pairs, gamma_gap, *, last):
     h += xc_derivatives.curvature(op, cp.stack([w.t for w in weights]), pairs)
     if last:
         del op.rho, op.drho
-    h += ri_derivatives.curvature(r, weights)
+    h += r.ri.curvature(r, weights)
     check_residual(h - transpose(h), 1e-9, "fixed-amplitude curvature symmetry")
     return h
 

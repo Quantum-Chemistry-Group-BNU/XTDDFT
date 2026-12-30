@@ -47,7 +47,8 @@ class AnalyticNAC(_AnalyticNAC):
         self.pairs = _state_pairs(pairs)
         self.de = None
 
-    def _kernel(self, use_etfs, joint=None):
+    def _kernel(self, use_etfs, joint=None, *, integrals=_nac_integrals,
+                contract_eri=_contract_eri_terms, multipliers=_uks_multipliers):
         self.de = None
         td, mol = self.base, self.mol
         mf = td.mf
@@ -67,7 +68,7 @@ class AnalyticNAC(_AnalyticNAC):
             blocks = (xp.ix_(ctx.viridx_a, ctx.occidx_a), xp.ix_(ctx.viridx_b, ctx.occidx_b))
             fock = xp.asarray(td._get_fock_mo())
 
-            mf_grad, hcore_overlap, rows_by_atom = _nac_integrals(mf)
+            mf_grad, hcore_overlap, rows_by_atom = integrals(mf)
 
             reference_spin_density = (coeff * occ[:, None, :]) @ coeff_t
             reference_charge = reference_spin_density.sum(axis=0)
@@ -139,7 +140,7 @@ class AnalyticNAC(_AnalyticNAC):
                 q += matrix_q / gap
 
             # 式 (26)。两个自旋的 VO 方程通过 J 和 XC 核联立求解，再回代 W^σ。
-            z_ao, w = _uks_multipliers(q, coeff, occ, fock, response, blocks, mf=mf, joint=joint)
+            z_ao, w = multipliers(q, coeff, occ, fock, response, blocks, mf=mf, joint=joint)
             # 式 (27)。激发态对的弛豫密度还包含 Fock 权重 T_ao / gap。
             relaxed = z_ao if i == 0 else z_ao + t_ao / gap
             # 式 (14)、(40)。u_Z[τ,y,g] = w_g Σ_{σ,z} ρ_Z[σ,z,g] f[σ,z,τ,y,g]。
@@ -171,7 +172,7 @@ class AnalyticNAC(_AnalyticNAC):
                     eri_terms.append((reference_spin_density, relaxed, reference_exchange, -1.))
 
             # 式 (30)、(31)、(41)。收缩重叠、核芯及参考 XC 势和参考密度的核偏导。
-            de = _contract_eri_terms(mf_grad, rows_by_atom, eri_terms)
+            de = contract_eri(mf_grad, rows_by_atom, eri_terms)
             de += _contract_one_electron(
                 hcore_overlap, rows_by_atom, metric, reference_spin_density,
                 relaxed, vxc, density_xc, use_etfs=use_etfs,

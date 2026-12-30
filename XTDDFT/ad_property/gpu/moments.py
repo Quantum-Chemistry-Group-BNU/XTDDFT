@@ -46,10 +46,8 @@ def pair_density(op, d, *, derivative):
             sqrt=np.sqrt,
         )
         if op.sc:
-            split = bind_globals(td._split_analysis_vectors, _asnumpy=cp.asarray)
-
             def parts(i):
-                a = split(td, (left if i == 0 else right).T)
+                a = td._analysis_blocks((left if i == 0 else right).T)
                 return [((x if i == 0 else x.transpose(1, 2, 0)),) for x in a]
 
             td._state_blocks = parts

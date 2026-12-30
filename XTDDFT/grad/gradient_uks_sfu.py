@@ -277,7 +277,8 @@ def grad_elec(td, atmlst=None, max_memory=2000, verbose=logger.INFO):
 
 
 def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
-                    *, joint=False, joint_xc=False):
+                    *, joint=False, joint_xc=False, cpu_jk=cpu_df_get_jk,
+                    gpu_hcore=gpu_hcore_energy, gpu_jk=jk_energies_per_atom):
     mf = td.base._scf
     _validate_gradient_solution(td.base, td.state)
     mol = td.mol
@@ -437,17 +438,17 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
                 transition]
             j_factors = [0.5, 0, 0, 0]
             k_factors = [0, hyb, hyb, 2 * hyb]
-            dvhf = jk_energies_per_atom(mf, dms, j_factors, k_factors, sum_results=True)
+            dvhf = gpu_jk(mf, dms, j_factors, k_factors, sum_results=True)
         else:
             dms = [[dmz1doo + oo0, oo0]]
             j_factors = [0.5]
             k_factors = [0]
-            dvhf = jk_energies_per_atom(mf, dms, j_factors, k_factors, sum_results=True)
+            dvhf = gpu_jk(mf, dms, j_factors, k_factors, sum_results=True)
 
         if with_k and omega != 0:
             j_factors = [0, 0, 0]
             k_factors = [alpha - hyb, alpha - hyb, 2 * (alpha - hyb)]
-            dvhf += jk_energies_per_atom(mf, dms[1:], j_factors, k_factors, omega=omega, sum_results=True)
+            dvhf += gpu_jk(mf, dms[1:], j_factors, k_factors, omega=omega, sum_results=True)
 
         if not joint_xc:
             z1ao = z1ao.view(xp.ndarray)
@@ -457,7 +458,7 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
         veff1_0_a, veff1_0_b = veff1_0
         veff1_1_a, veff1_1_b = veff1_1
 
-        de = gpu_hcore_energy(mf_grad, as_dm1, (im0 + im0.T) * 0.5) + 2 * dvhf
+        de = gpu_hcore(mf_grad, as_dm1, (im0 + im0.T) * 0.5) + 2 * dvhf
         dveff1_0 = gpu_rhf_grad.contract_h1e_dm(mol, veff1_0_a, oo0a + dmz1dvva * 0.5, hermi=0)
         dveff1_0 += gpu_rhf_grad.contract_h1e_dm(mol, veff1_0_b, oo0b + dmz1doob * 0.5, hermi=0)
         dveff1_1 = gpu_rhf_grad.contract_h1e_dm(mol, veff1_1_a, oo0a, hermi=1) * 0.25
@@ -477,12 +478,12 @@ def _gradient_steps(td, atmlst=None, max_memory=2000, verbose=logger.INFO,
                        oo0b, dmz1doob + dmz1doob.T))
         fitted = getattr(mf, "with_df", None) is not None
         if fitted:
-            vj, vk = cpu_df_get_jk(mf_grad, dm, hyb, alpha, omega, hermi=1)
+            vj, vk = cpu_jk(mf_grad, dm, hyb, alpha, omega, hermi=1)
             de_aux = cpu_df_td_aux(vj, vk, response_scale=0.25)
             vj = vj.reshape(2, 2, 3, nao, nao)
             if with_k:
                 vk = vk.reshape(2, 2, 3, nao, nao)
-                _, vk1 = cpu_df_get_jk(mf_grad, xp.stack((dmt, dmt.T)),
+                _, vk1 = cpu_jk(mf_grad, xp.stack((dmt, dmt.T)),
                                        hyb, alpha, omega, with_j=False)
                 de_aux -= vk1.aux[0, 1] + vk1.aux[1, 0]
                 vk1 = -xp.asarray(vk1)
@@ -578,7 +579,8 @@ class SFU_gradient(uhf_grad.Gradients):
     _gradient_steps = _gradient_steps
 
     def grad_elec(self, atmlst=None):
-        return grad_elec(self, atmlst=atmlst)
+        from .df_response import gradient
+        return gradient(self, grad_elec, atmlst)
     
     def kernel(self, atmlst=None):
         if atmlst is None:

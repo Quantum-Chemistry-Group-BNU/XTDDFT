@@ -88,7 +88,7 @@ def xtda(nc, no, nv, delta, c, f, hf, g, k, x, *, response=None):
 
     array = SimpleNamespace(asarray=lambda a: a, hstack=lambda xs: concatenate(xs, 1), sqrt=math.sqrt)
     build = bind_globals(
-        XTDA.gen_tda_operation,
+        XTDA._reference_response,
         xp=array,
         contract=contraction,
         _asarray=array.asarray,
@@ -206,7 +206,7 @@ def xsf_down(
     td._split_block_vectors = split_x
     td._join_block_vectors = join_ax
     build = bind_globals(
-        XSF_TDA_down.gen_tda_operation_sf,
+        XSF_TDA_down._reference_response,
         **ops,
         _asarray=array.asarray,
         _gpu_ri_jk=lambda mf: False,

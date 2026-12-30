@@ -59,6 +59,13 @@ def _dipoles(td, pairs):
     return result
 
 
+def _pair_result(states, pair, values):
+    i, j = pair
+    gi, gj, d = values
+    gradients = {i: asarray(gi), j: asarray(gj)}
+    return {"gradient": {k: gradients[k] for k in states}, "nac": {pair: asarray(d)}}
+
+
 def _first_order(td, names, states, pairs, engine, use_etfs):
     """Use a single three-RHS solve for the two gradients and their NAC."""
     result = {}
@@ -74,9 +81,7 @@ def _first_order(td, names, states, pairs, engine, use_etfs):
             gi, gj, d = driver.kernel_with_gradients(use_etfs=use_etfs)
         else:
             gi, gj, d = td.analytic_pair(i, j, use_etfs=use_etfs)
-        gradients = {i: asarray(gi), j: asarray(gj)}
-        result["gradient"] = {k: gradients[k] for k in states}
-        result["nac"] = {(i, j): asarray(d)}
+        result.update(_pair_result(states, (i, j), (gi, gj, d)))
         return result
 
     if "gradient" in names:
@@ -121,7 +126,9 @@ def _requires_response(names, sectors, pairs, grid_response):
 def _assemble_soc(sectors, count):
     """Build SOC from an existing TDA solution without solving those roots again."""
     mf = next(iter(sectors.values())).mf
-    soc = SOCSI(mf, cal_osc=False)
+    modes = [td.accelerate for td in sectors.values()]
+    mode = "python" if "python" in modes else True
+    soc = SOCSI(mf, cal_osc=False, accelerate=mode if all(modes) else False)
     counts = []
     for key in ("xsf", "xtda", "sf"):
         td = sectors.get(key)
@@ -189,6 +196,7 @@ class PropertyDriver:
 
     def kernel(self, *, use_etfs=False):
         """Return only requested quantities, in atomic units, on the selected backend."""
+        self.cache_bytes = 0
         if not isinstance(use_etfs, (bool, np.bool_)):
             raise TypeError("use_etfs must be a boolean")
         soc = self.base if isinstance(self.base, SOCSI) else None
@@ -210,13 +218,28 @@ class PropertyDriver:
         for td in sectors.values():
             _check_solution(td, max(self.nroots, 1))
 
-        if self.engine == "ad" and _requires_response(self.names, sectors, self.pairs, self.grid_response):
-            from .ad_property.driver import compute
+        response = self.engine == "ad" and _requires_response(
+            self.names, sectors, self.pairs, self.grid_response
+        )
+        result = None
+        if (backend.is_gpu and soc is None and self.engine == "ad"
+                and all(td.accelerate is True and td.derivative_mib for td in sectors.values())):
+            if self.names & AD_ONLY and ("soc" not in self.names or "soc_gradient" in self.names):
+                from .ad_property.gpu.shared import solve
+                result = solve(self, sectors, use_etfs)
+            elif (not response and len(sectors) > 1 and self.names == {"gradient", "nac"}
+                  and len(self.states) == 2 and len(self.pairs) == 1 and min(self.states) > 0
+                  and set(self.states) == set(self.pairs[0])):
+                from .grad.df_response import shared_pair
+                result = shared_pair(self, sectors, use_etfs)
 
-            result = compute(self, sectors, soc, use_etfs)
-        else:
-            result = {key: _first_order(td, self.names, self.states, self.pairs, self.engine, use_etfs)
-                      for key, td in sectors.items()}
+        if result is None:
+            if response:
+                from .ad_property.driver import compute
+                result = compute(self, sectors, soc, use_etfs)
+            else:
+                result = {key: _first_order(td, self.names, self.states, self.pairs, self.engine, use_etfs)
+                          for key, td in sectors.items()}
 
         if "soc" in self.names and "soc" not in result:
             soc = soc or _assemble_soc(sectors, self.nroots)

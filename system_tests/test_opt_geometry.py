@@ -35,7 +35,15 @@ def test_projected_initial_space(ref, solver):
     opt = MECI(td, buffer_states=1, reuse_td_guess=True)
     warm, ov = opt._solve_at_coords(coords, td.mf.make_rdm1(), (1, 2), .005, td)
     opt.reuse_td_guess = False
-    cold, _ = opt._solve_at_coords(coords, td.mf.make_rdm1(), (1, 2), .005, td)
+    cold, cold_ov = opt._solve_at_coords(coords, td.mf.make_rdm1(), (1, 2), .005, td)
+    if ref is dft.ROKS:
+        for trial, actual in ((warm, ov), (cold, cold_ov)):
+            np.testing.assert_allclose(actual, td.overlap(trial)[1:, 1:], rtol=0, atol=2e-12)
+    else:
+        projected = _geometry._project_amplitudes(td, warm)
+        expected = sum(a.reshape(len(a), -1) @ b.reshape(len(b), -1).T
+                       for a, b in zip(projected, _geometry._amplitudes(warm)))
+        np.testing.assert_allclose(ov, expected, rtol=0, atol=2e-12)
     np.testing.assert_allclose(warm.e, cold.e, rtol=0, atol=2e-7)
     assert np.all(np.max(abs(ov), axis=1) > .95)
 
@@ -53,7 +61,10 @@ def test_guess_fallback_and_cutoff(monkeypatch):
             self.converged[-1] = False
 
     monkeypatch.setattr(XSF_TDA_down, "kernel", solve)
-    opt._solve_response(td.mf, td, (1,), .01)
+    with patch.object(_geometry.gto, "intor_cross", wraps=gto.intor_cross) as cross:
+        trial, ov = opt._solve_response(td.mf, td, (1,), .01)
+        cross.assert_called_once()
+    np.testing.assert_allclose(ov, td.overlap(trial)[1:, 1:], rtol=0, atol=2e-12)
     opt._solve_response(td.mf, td, (1,), .26)
     assert calls == [True, False, False]
 

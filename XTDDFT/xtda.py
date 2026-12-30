@@ -1,5 +1,6 @@
 """Spin-conserving open-shell TDA (XTDA / UTDA) response solver."""
 
+from copy import copy
 import warnings
 
 import numpy as np
@@ -9,6 +10,7 @@ from .base import (
     _as_cpu_ctx,
     _as_cpu_mf,
     _build_initial_guess_from_gaps,
+    _get_hcore,
     _get_hf_mo_fock,
     _get_mo_fock,
     _get_ovlp,
@@ -20,7 +22,8 @@ from .base import (
     _run_davidson,
     _system,
 )
-from ..utils import hxc_part
+from ..utils import cpu_response, hxc_part, native, response_grid, transition_dipole
+from ..utils import ri_response as ri
 from ..utils.hxc_part import gen_response_tda
 from ..utils.backend import _asarray, _asnumpy, backend, contract, get_array_module, require_cupy, set_backend, xp
 from ..utils.unit import ha2eV
@@ -30,6 +33,13 @@ try:
 except ModuleNotFoundError:
     import logging
     logger = logging.getLogger(__name__)
+
+
+class _Default(str):
+    """Distinguish omission from an explicit conflict with the older CPU caches."""
+
+
+_AUTO = _Default("auto")
 
 
 def _order_pyscf2my(nc, no, nv):
@@ -119,13 +129,38 @@ class XTDA(XTDDFT_base):
         Maximum number of trial vectors contracted simultaneously per matvec.
     davidson_verbose : bool, default=True
         Print iterative solver diagnostics.
+    accelerate : bool or "python", default=True
+        True selects supported optimizations automatically. "python" skips
+        XTDDFT's native kernels. False uses the reference implementation.
+    pair_mib, derivative_mib : float or "auto", optional
+        Extra space for response and derivative caches in MiB. Zero disables
+        that cache. The default estimates available memory for each request.
     """
+
+    _geometry_options = XTDDFT_base._geometry_options + (
+        "ri_k_mib", "ao_cache_mib", "ri_k_pairs", "mo_grid", "reuse_fock",
+    )
 
     def __init__(self, mf, method=0, davidson=True, davidson_backend="cpu",
                  davidson_method="davidson",
                  so2st=True, dense_batch_size=64, jk_batch_size=None,
                  jk_block_split=False, use_delta_a=True, df_cache=None,
-                 davidson_matvec_batch_size=None, *, davidson_verbose=True):
+                 davidson_matvec_batch_size=None, *, davidson_verbose=True,
+                 accelerate=True, pair_mib=_AUTO, derivative_mib="auto",
+                 ri_k_mib=0, ao_cache_mib=0, ri_k_pairs=False, mo_grid=False,
+                 reuse_fock=False, batch_size=None):
+        if not (0 <= ri_k_mib < np.inf and 0 <= ao_cache_mib < np.inf):
+            raise ValueError("Expected finite nonnegative CPU cache budgets in MiB")
+        if pair_mib is _AUTO:
+            pair_mib = 0 if ri_k_mib or ao_cache_mib else "auto"
+        if pair_mib and (ri_k_mib or ao_cache_mib):
+            raise ValueError("Use pair_mib separately from CPU caches")
+        if batch_size is not None:
+            if davidson_matvec_batch_size is not None:
+                raise ValueError("Specify only one of batch_size and davidson_matvec_batch_size")
+            davidson_matvec_batch_size = batch_size
+        self.ri_k_mib, self.ao_cache_mib = ri_k_mib, ao_cache_mib
+        self.ri_k_pairs, self.mo_grid, self.reuse_fock = ri_k_pairs, mo_grid, reuse_fock
         if method != 0:
             raise NotImplementedError("XTDA currently implements method=0 spin-conserving response only.")
         davidson_backend = davidson_backend.lower()
@@ -133,7 +168,8 @@ class XTDA(XTDDFT_base):
             raise ValueError("davidson_backend must be 'cpu', 'gpu', or 'auto'")
         davidson_method = _normalize_davidson_method(davidson_method)
         super().__init__(mf, method, davidson=davidson, df_cache=df_cache,
-                         davidson_verbose=davidson_verbose)
+                         davidson_verbose=davidson_verbose, accelerate=accelerate,
+                         pair_mib=pair_mib, derivative_mib=derivative_mib)
         logger.info("XTDA spin-conserving TDA response")
         self.davidson_backend = "cpu" if davidson_backend == "auto" else davidson_backend
         self.davidson_method = davidson_method
@@ -246,7 +282,172 @@ class XTDA(XTDDFT_base):
             and _system(mf).spin != 0
         )
 
+    @ri.operator
     def gen_tda_operation(self, mf=None, ctx=None, use_delta_a=None):
+        """Choose an operator for this reference without changing the Davidson solve."""
+        if (not self.accelerate or mf is not None or ctx is not None or self.jk_block_split
+                or self.ctx.cell is not None or self.mo_coeff.dtype != np.float64):
+            return self._reference_response(mf, ctx, use_delta_a)
+        if not self.type_u:
+            if self.no != self.mf.mol.spin or self.no <= 0:
+                return self._reference_response(use_delta_a=use_delta_a)
+            if self.accelerate is True:
+                return self._restricted_response(use_delta_a)
+            if not backend.is_gpu and self.ao_cache_mib and self.mfxctype:
+                self.cache_info.update(ao_hits=0, ao_bytes=0, ao_build_s=0.)
+                mf = self.mf.copy()
+                mf._numint = cpu_response._grid(self, self.cache_info)
+                return self._reference_response(mf, use_delta_a=use_delta_a)
+            if not ri.restricted(self):
+                return self._reference_response(use_delta_a=use_delta_a)
+        add = ri.spin_conserving(self)
+        if add is not None:
+            return self._projected_response(add, use_delta_a)
+        return self._reference_response(use_delta_a=use_delta_a)
+
+    def _projected_response(self, add, use_delta_a):
+        # 先用完整 J/K 构造参考态 Fock 和 ΔA，再从响应中去掉已投影的 J/K。
+        view = copy(self)
+        need_hf = not self.type_u and self._should_use_delta_a(self.mf, self.ctx, enabled=use_delta_a)
+        view._fock_mo, hf = self._reference_focks(need_hf)
+        if self.mo_grid and self.accelerate is True:
+            direct = response_grid.operation(self, backend.xp.stack(view._fock_mo), None, add)
+            if direct is not None:
+                return direct, self._hdiag_from_fock(self.ctx, *view._fock_mo)
+        view.mf = self.mf.copy()
+        view.mf.get_j = view.mf.get_k = ri.zero_k
+        view._tag_transition_dm = lambda dm, *_: dm
+        view.davidson_matvec_batch_size = None
+        base, diag = view._reference_response(use_delta_a=use_delta_a, hf_fock=hf)
+
+        def vind(rows):
+            x = backend.xp.asarray(rows).reshape(-1, diag.size)
+            y = base(x)
+            add(x, y)
+            return y
+
+        return vind, diag
+
+
+    def _reference_focks(self, need_hf):
+        ref = self.mf
+        if not need_hf:
+            return self._get_fock_mo(), (None, None)
+        if self._hf_fock_mo is not None:
+            return self._get_fock_mo(), self._hf_fock_mo
+        if (not self.reuse_fock or self._fock_mo is not None or not self.mfxctype
+                or self.omega or not self.hyb or not getattr(ref, "with_df", None)
+                or "get_veff" in vars(ref)):
+            return self._get_fock_mo(), _get_hf_mo_fock(ref, self.mo_coeff, self.mo_occ)
+
+        # ROKS and the Delta A HF reference use the same core and spin density.
+        # Keep the unscaled K before get_veff weights it in place.
+        view = ref.copy()
+        core = _get_hcore(ref)
+        cached = None
+
+        def get_jk(mol=None, dm=None, hermi=1, *args, **kwargs):
+            nonlocal cached
+            if (mol is not ref.mol or hermi != 1 or args or kwargs or
+                    getattr(dm, "shape", None) != (2, self.nao, self.nao)):
+                return ref.get_jk(mol, dm, hermi, *args, **kwargs)
+            if cached is not None and backend.xp.array_equal(dm, cached[0]):
+                self.cache_info["reused_jk"] = True
+                return cached[1:]
+            j, k = ref.get_jk(mol, dm, hermi)
+            if j is not None and k is not None:
+                cached = dm.copy(), j.copy(), k.copy()
+            return j, k
+
+        view.get_hcore = lambda mol=None: core
+        view.get_jk = get_jk
+        self._fock_mo = _get_mo_fock(view, self.mo_coeff, self.mo_occ)
+        return self._fock_mo, _get_hf_mo_fock(view, self.mo_coeff, self.mo_occ)
+
+    def _restricted_response(self, use_delta_a):
+        xp = backend.xp
+        location = native.location(xp)
+
+        def check_location():
+            if backend.xp is not xp or native.location(xp) != location:
+                raise RuntimeError("Backend, device or stream changed after building the operator")
+
+        lib = native.optional_library(xp is not np, self.cache_info)
+        if lib is None:
+            return self._reference_response(use_delta_a=use_delta_a)
+        c, o, v, nao = self.nc, self.no, self.nv, self.nao
+        n = (c + o) * v + c * (o + v)
+        if not n or n > 2**31 - 1:
+            raise ValueError("Invalid excitation dimension")
+        coeff = xp.ascontiguousarray(self.mo_coeff[0])
+        self.cache_info = dict(k="library", k_bytes=0, k_work=0, k_build_s=0.,
+                               ao_bytes=0, ao_hits=0, ao_build_s=0., reused_jk=False)
+        need_hf = c and o and v and (self.use_delta_a if use_delta_a is None else use_delta_a)
+        projected = ri.spin_conserving(self)
+        focks, hf = self._reference_focks(need_hf)
+        fock = xp.ascontiguousarray(xp.stack(focks))
+        if coeff.shape != (nao, c+o+v) or fock.shape != (2, c+o+v, c+o+v):
+            raise ValueError("Inconsistent orbital or Fock dimensions")
+        delta = None
+        if need_hf:
+            delta = xp.ascontiguousarray(hf[1] - hf[0])
+            if delta.shape != fock.shape[1:]:
+                raise ValueError("Inconsistent HF Fock dimensions")
+        diag = self._hdiag_from_fock(self.ctx, *fock, *hf, spin=o)
+        occ = [coeff[:, :c+o], coeff[:, :c]]
+        projections = ()
+        if projected is not None:
+            direct = response_grid.operation(self, fock, delta, projected)
+            if direct is not None:
+                return direct, diag
+            view = self.mf.copy()
+            view.get_j = view.get_k = ri.zero_k
+            hxc = response_grid.screened(self)
+            if hxc is None:
+                hxc = gen_response_tda(view, hermi=0, ctx=self.ctx)
+            projections = (projected,)
+
+            def apply(dm, a, b):
+                return self._apply_response_in_batches(hxc, dm)
+        elif xp is np and (self.ri_k_mib or self.ao_cache_mib):
+            apply, projections = cpu_response.response(self, coeff)
+        else:
+            hxc = gen_response_tda(self.mf, hermi=0, ctx=self.ctx)
+
+            def apply(dm, a, b):
+                tagged = self._tag_transition_dm(dm, a, b, *occ)
+                return self._apply_response_in_batches(hxc, tagged)
+
+        def vind(trials):
+            check_location()
+            x = native.trials(xp, trials, n, location)
+            batch = len(x)
+            mo_a = xp.empty((batch, nao, c+o))
+            mo_b = xp.empty((batch, nao, c))
+            dm = xp.empty((2, batch, nao, nao))
+            if not v:
+                mo_a.fill(0)
+                dm[0].fill(0)
+            if not c:
+                dm[1].fill(0)
+            y = xp.empty_like(x)
+            args = (*native.context(xp), nao, c, o, v, batch)
+            common = (coeff, fock, delta, x, mo_a, mo_b)
+            native.check(lib.xtda(*args, native.buffers(*common, dm, y, None, xp=xp), 0))
+            potential = xp.ascontiguousarray(apply(dm, mo_a, mo_b))
+            check_location()
+            if potential.shape != dm.shape:
+                raise ValueError("Unexpected Hxc potential shape")
+            work = xp.empty((4, batch, c, v)) if delta is not None else None
+            native.check(lib.xtda(*args, native.buffers(*common, potential, y, work, xp=xp), 1))
+            for project in projections:
+                project(x, y)
+            return y
+
+        return (vind if projected is not None else self._batched_vind(vind)), diag
+
+
+    def _reference_response(self, mf=None, ctx=None, use_delta_a=None, hf_fock=None):
         mf = self.mf if mf is None else mf
         ctx = self.ctx if ctx is None else ctx
 
@@ -273,7 +474,9 @@ class XTDA(XTDDFT_base):
             if abs(si) < 1e-14:  # 如果是0，那么
                 apply_delta_a = False
             else:
-                focka_hf, fockb_hf = _get_hf_mo_fock(mf, mo_coeff, mo_occ)
+                if hf_fock is None:
+                    hf_fock = _get_hf_mo_fock(mf, mo_coeff, mo_occ)
+                focka_hf, fockb_hf = hf_fock
                 # 固定参考态时 ΔF = Fβ−Fα 与 Davidson 试探向量无关。ΔA 只作用在 C→V，
                 # 因而在 vind 外取一次闭壳层 CC 和虚轨道 VV 块即可，开壳层 O 不参与。
                 v0, nc = ctx.nocc_a, ctx.nc
@@ -738,8 +941,10 @@ class XTDA(XTDDFT_base):
         return self.e, self.v
 
     def _split_analysis_vectors(self, data=None):
+        return self._analysis_blocks(_asnumpy(self.v if data is None else data))
+
+    def _analysis_blocks(self, data):
         # CVα | OVα | COβ | CVβ  (UKS)  or CV(0) | CO(0) | OV(0) | CV(1) (ROKS)
-        data = _asnumpy(self.v if data is None else data)
         dim1 = self.nc * self.nv
         if self.type_u:
             dim2 = dim1 + self.no * self.nv
@@ -1047,6 +1252,8 @@ class XTDA(XTDDFT_base):
 
     def transition_dipoles_ground(self):
         """Ground-state to excited-state transition dipoles in a.u."""
+        if self.accelerate and self.ctx.cell is None and self.v.dtype == np.float64:
+            return transition_dipole.transition_dipoles_ground(self)
         ints_aa, ints_bb, ctx, _mf = self._dipole_mo_blocks()
         nstates = min(self.nstates, _asnumpy(self.v).shape[1])
 
@@ -1151,6 +1358,8 @@ class XTDA(XTDDFT_base):
 
     def transition_dipole_matrix(self, include_ground_dipole=False):
         """Excited-state to excited-state transition dipole matrix in a.u."""
+        if self.accelerate and self.ctx.cell is None and self.v.dtype == np.float64 and self.no:
+            return transition_dipole.transition_dipole_matrix(self, include_ground_dipole)
         if not self.type_u:
             return self._transition_dipole_matrix_restricted(include_ground_dipole=include_ground_dipole)
 
@@ -1236,6 +1445,7 @@ class XTDA(XTDDFT_base):
 
     analyze_TDM = calculate_TDM
 
+    @ri.solver
     def kernel(self, nstates=1, save=False, save_file=None, init_space=None):
         """Solve for the lowest ``nstates`` spin-conserving excited states.
 

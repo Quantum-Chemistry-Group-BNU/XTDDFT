@@ -4,7 +4,6 @@ import cupy as cp
 
 from ....utils.ad_tools import blocks, sym, transpose
 from ..molecular.grid import _orbitals
-from .int3c2e import first
 from .linalg import addmm
 from .ri import flat, release
 from .xc import center, density, expand_left, first_density, mul, project, transform
@@ -98,8 +97,8 @@ def transition_ri(op, axis):
     m = 2 * len(dk)
     ks = cp.zeros((len(ri.centers), *dk.shape))
     js = cp.zeros((len(ri.centers), *dj.shape)) if dj is not None else None
-    ip = first(ri, axis)
-    for s in blocks(ri.k, 160):
+    ip = ri.first_integral(axis)
+    for s in blocks(ri.k, ri.transition_block_size):
         t = ri.t[s]
         b = len(t)
         # P = T_oo D, Q = D T_vv. Each derivative is a pair of rectangular GEMMs.

@@ -1,9 +1,11 @@
 """Direct electron spin-spin contribution to molecular zero-field splitting."""
 
 from functools import partial
+from itertools import islice
 from types import CodeType, FunctionType, SimpleNamespace
 
 import numpy as np
+from pyscf import lib
 from pyscf.data import nist
 from pyscf.scf import jk
 
@@ -19,14 +21,21 @@ from ..xsf_tda_down import XSF_TDA_down
 
 def _r_action(mol, dm):
     """Contract R[hp,kq] = J[hk,qp] - J[hp,kq] against dm[k,q] in the AO basis."""
+    return next(_r_actions(mol, [dm]))
+
+
+def _r_actions(mol, densities):
+    """Evaluate the same R operator for a batch of nonsymmetric AO densities."""
     # int2e_ip1ip2 仅对 i 和 k 求导。两对 AO 乘积分别补齐导数，
     # 交换项的四种位置都要保留，激发振幅对应的 dm 通常不对称。
     # 直接项可先合并被收缩的一对，再补上输出指标的转置。
     scripts = ('ijkl,jk->il', 'ijkl,ik->jl', 'ijkl,jl->ik', 'ijkl,il->jk', 'ijkl,lk->ij')
-    k1, k2, k3, k4, j = jk.get_jk(
-        mol, [dm]*4 + [dm + dm.T], scripts, intor='int2e_ip1ip2', aosym='s1', comp=9,
-    )
-    return k1 + k2 + k3 + k4 - j - j.transpose(0, 2, 1)
+    matrices = [m for dm in densities for m in (dm, dm, dm, dm, dm + dm.T)]
+    result = jk.get_jk(mol, matrices, scripts * len(densities), intor='int2e_ip1ip2',
+                       aosym='s1', comp=9)
+    for i in range(len(densities)):
+        k1, k2, k3, k4, j = result[5*i:5*i+5]
+        yield k1 + k2 + k3 + k4 - j - j.transpose(0, 2, 1)
 
 
 def _make_rys(mol):
@@ -66,6 +75,23 @@ def _quadratic(rys, x, symmetric=False):
     if not symmetric:
         w += rys((x-x.T)*0.5, j_factor=0.).sum(axis=(0, 1))
     return w
+
+
+def _batched_quadratic(rys, x, symmetric=False):
+    if symmetric:
+        return _quadratic(rys, x, symmetric=True)
+    # Two spin channels X/2 and X.T/2 give J(sym X) and K(sym X)+K(antisym X)
+    # with the UHF exchange prefactor. Only one Rys integral pass is needed.
+    pair = require_cupy().stack((x, x.T)) * .5
+    return rys(pair, j_factor=-1.).sum(axis=(0, 1))
+
+
+def _actions(mol, densities):
+    # Bound density and Cartesian output panels, including per-thread JK buffers.
+    panels = 64 + 45 * lib.num_threads()
+    count = max(1, min(8, (256 << 20) // (8 * mol.nao**2 * panels)))
+    while batch := list(islice(densities, count)):
+        yield from zip(batch, _r_actions(mol, batch))
 
 
 def _xtda_coefficients(n):
@@ -127,28 +153,28 @@ def _root_w(w0, contract, blocks, coeff, residual):
     return w + contract(density, g, residual)
 
 
-def _contract_cpu(mol, mo, f, density, g, residual):
+def _contract_cpu(mol, mo, f, density, g, residual, *, action=_r_action):
     w = np.einsum('xij,ij->x', f, density)
     # R 的左右振幅都转到 AO 基，逐组收缩，避免构造四指标积分和组态矩阵。
     dm = mo @ residual @ mo.T
     for i, right in enumerate(dm):
         if np.any(right):
             left = np.einsum('j,jpq->pq', g[i], dm)
-            w += np.einsum('xij,ij->x', _r_action(mol, right), left)
+            w += np.einsum('xij,ij->x', action(mol, right), left)
     return w.reshape(3, 3)
 
 
-def _contract_gpu(rys, mo, dm, density, g, residual):
+def _contract_gpu(rys, mo, dm, density, g, residual, *, quadratic=_quadratic):
     cp = require_cupy()
     d = mo @ density @ mo.T
     # f:D = -P:R(D)/2 = [Q(P-D) - Q(P+D)]/8，P 为单占轨道密度。
-    w = (_quadratic(rys, dm-d, symmetric=True) - _quadratic(rys, dm+d, symmetric=True)) / 8
+    w = (quadratic(rys, dm-d, symmetric=True) - quadratic(rys, dm+d, symmetric=True)) / 8
     # 对至多 3×3 的实对称 g 作谱分解，保留不同组态之间的两个交叉项。
     values, vectors = np.linalg.eigh(g)
     for value, col in zip(values, vectors.T):
         if abs(value) > 1e-15:
             z = cp.tensordot(cp.asarray(col), residual, axes=1)
-            w += value * _quadratic(rys, mo @ z @ mo.T)
+            w += value * quadratic(rys, mo @ z @ mo.T)
     return w
 
 
@@ -179,8 +205,6 @@ class SSC:
 
     Attributes
     ----------
-    S : float
-        Spin of the selected multiplets.
     states : ndarray
         Physical state labels. Zero denotes the SCF reference.
     tensor : ndarray
@@ -207,6 +231,7 @@ class SSC:
         if self.mf.mo_occ is not None and np.ndim(self.mf.mo_occ) != 1:
             raise NotImplementedError("SSC requires a restricted ROHF/ROKS reference")
         self.mol = self.mf.mol
+        #: Spin of the selected multiplets.
         self.S = self.mol.spin / 2.0
         if isinstance(obj, SF_TDA_up):
             self.S += 1
@@ -267,6 +292,46 @@ class SSC:
             w += _root_w(w0, contract, x.imag, coeff, residual.imag)
         return w
 
+    _make_rys = staticmethod(_make_rys)
+    _ground_gpu = staticmethod(_quadratic)
+    _ground_cpu = None
+
+    def _cpu_actions(self, states, mo):
+        if self.td is not None and not self.td.accelerate:
+            return _r_action, _r_action
+        ground = self._ground_cpu
+        if self.td is None:
+            return ground or _r_action, _r_action
+
+        def requests():
+            for label in states:
+                rows = []
+
+                def collect(density, g, residual):
+                    rows.extend(m for m in mo @ residual @ mo.T if m.any())
+                    return 0.
+
+                self._excited_w(label - 1, mo, np.zeros((3, 3)), collect)
+                yield from rows
+
+        def densities(dm):
+            if ground is None:
+                yield dm
+            yield from requests()
+
+        responses = None
+
+        def consume(mol, dm):
+            nonlocal responses
+            if responses is None:
+                responses = _actions(mol, densities(dm))
+            source, value = next(responses)
+            if not np.array_equal(source, dm):
+                raise RuntimeError("SSC contraction order changed")
+            return value
+
+        return ground or consume, consume
+
     def kernel(self, state=None):
         """Calculate the Cartesian SSC tensors and principal-axis parameters.
 
@@ -301,14 +366,16 @@ class SSC:
             # 所有根共用 f[p,q] = 1/2 Σu A[pu;qu]，u 只遍历单占轨道。
             # R(P_open) = -2 f，W0 = 1/2 Tr_open f。
             if self.backend == 'gpu':
-                rys = _make_rys(self.mol)
-                w0 = -0.25 * _quadratic(rys, dm, symmetric=True)
-                contract = partial(_contract_gpu, rys, mo, dm)
+                rys = self._make_rys(self.mol)
+                w0 = -0.25 * self._ground_gpu(rys, dm, symmetric=True)
+                quadratic = _batched_quadratic if self.td is not None and self.td.accelerate else _quadratic
+                contract = partial(_contract_gpu, rys, mo, dm, quadratic=quadratic)
             else:
-                f_ao = -0.5 * _r_action(self.mol, dm)
+                ground, action = self._cpu_actions(states, mo)
+                f_ao = -0.5 * ground(self.mol, dm)
                 w0 = np.einsum('xij,ij->x', f_ao, dm).reshape(3, 3) / 2
                 if self.td is not None:
-                    contract = partial(_contract_cpu, self.mol, mo, mo.T @ f_ao @ mo)
+                    contract = partial(_contract_cpu, self.mol, mo, mo.T @ f_ao @ mo, action=action)
             if self.td is None:
                 tensor[0] = _asnumpy(w0)
             else:

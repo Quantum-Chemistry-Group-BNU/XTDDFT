@@ -30,6 +30,10 @@ def release():
 
 
 class RI:
+    aux_e2 = staticmethod(int3c2e_bdiv.aux_e2)
+    mixed_block_size = 24
+    transition_block_size = 160
+
     def __init__(self, r):
         m, aux = r.mf.mol, r.mf.with_df.auxmol
         self.n = m.nao
@@ -48,17 +52,32 @@ class RI:
         self.v1 = int3c2e_bdiv.int2c2e_ip1(aux)
         with cupyx.errstate(linalg="raise"):
             self.whiten = cp.linalg.inv(cp.linalg.cholesky(int3c2e_bdiv.int2c2e(aux)))
-        b = int3c2e_bdiv.aux_e2(m, aux).transpose(2, 0, 1)
+        b = self.aux_e2(m, aux).transpose(2, 0, 1)
         b = r.c.T @ b @ r.c
         self.b = b = cp.ascontiguousarray(b)
         bt = self.whiten @ flat(b)
         self.t = (self.whiten.T @ bt).reshape(b.shape)
 
-    def axis(self, axis):
-        """AO-row derivative E and the auxiliary-center term G for one Cartesian axis."""
+    @property
+    def triangle(self):
+        from .int3c2e import setup
+
+        return setup(self, True)
+
+    def first_integral(self, axis, *, overwrite=False):
+        """The caller may whiten the AO derivative in place only with overwrite=True."""
         from .int3c2e import first
 
-        e = first(self, axis)
+        return first(self, axis)
+
+    def curvature(self, ref, weights):
+        from .ri_derivatives import curvature
+
+        return curvature(ref, weights)
+
+    def axis(self, axis):
+        """AO-row derivative E and the auxiliary-center term G for one Cartesian axis."""
+        e = self.first_integral(axis)
         g = (self.v1[axis] @ flat(self.t)).reshape(self.t.shape)
         for s in blocks(self.k, 96):
             g[s] += sym(self.c.T @ e[s])

@@ -1,0 +1,4 @@
+include Makefile
+include conftest.py
+recursive-include system_tests *.py *.npz *.npy *.xyz
+prune archive
