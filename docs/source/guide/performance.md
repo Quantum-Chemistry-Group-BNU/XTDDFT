@@ -108,3 +108,68 @@ Individual gradients reuse the joint solver’s orbital projections, with the co
 With one visible GPU, the ROKS and UKS GGA joint Z solve contracts both spins and up to three right-hand sides together on each grid block. Molecular ALDA0 and MCOL GGA also batch real double-precision Davidson vectors when GPU4PySCF lacks a dedicated spin-flip response. ALDA0 contracts just the density component with AO values. The final transpose sum restores the factor of two for the stored half kernel. Both paths reuse the density product buffer for weighted AOs. GPU4PySCF still evaluates J/K with the original densities. The original response handles individual Z residual checks and batches whose estimated workspace would use at least half the available device memory.
 
 CPU one-center SOMF uses per-atom blocks in `auto` mode and falls back to `direct` if the blocks exceed the memory budget.
+
+## Optional molecular acceleration
+
+### Build and select a solver
+
+Install the checkout in editable mode with the test dependencies. Build only the library for the backend you plan to use. The portable wheel includes the kernel source and excludes machine-specific binaries.
+
+```bash
+python -m pip install -e ".[test]"
+make cpu
+make cuda ARCH=sm_80
+```
+
+The CPU build uses a C++20 compiler and BLAS. On macOS it selects Accelerate. Override `BLAS` to select a different provider and `OMPFLAGS` to enable OpenMP. The CUDA build uses NVCC and cuBLAS. Set `ARCH` to the target device. Rebuild with `make -B cpu` or `make -B cuda` after changing compiler options.
+
+Select the backend before constructing the reference. Given a converged molecular high-spin ROKS reference with real orbitals and RI-JK, compute three roots, the first excited-state gradient and one non-adiabatic coupling.
+
+```python
+from XTDDFT.XTDDFT.xtda import XTDA
+from XTDDFT.XTDDFT.sf_tda_up import SF_TDA_up
+from XTDDFT.XTDDFT.xsf_tda_down import XSF_TDA_down
+from XTDDFT.XTDDFT.properties import PropertyDriver
+
+td = XTDA(mf)
+energies_eV, vectors = td.kernel(nstates=3)
+print(td.cache_info)
+gradient = td.analytic_gradient(1)
+coupling = td.analytic_nac(1, 2)
+print(td.derivative_info)
+```
+
+Use `XTDA(uks)` for separate alpha and beta orbitals (UTDA). Use `SF_TDA_up(mf, method=0)` and `XSF_TDA_down(mf, method=0, SA=3)` for the two ALDA0 spin-flip sectors. The reference is state 0. Excited roots start at 1. The solver returns eV and stores Hartree in `td.e`. Gradient and NAC units are Hartree/bohr and inverse bohr.
+
+For two gradients and the coupling on the same signed eigenvectors, call `td.analytic_pair(1, 2)`. For several sectors sharing one SCF, use `PropertyDriver([td, sf, xsf], ("gradient", "nac"), pairs=(1, 2)).kernel()`. Joint GPU acceleration requires supported restricted references. It does not extend to unrestricted orbitals or periodic cells.
+
+All three solvers and `SOCSI` select optimizations automatically by default (`accelerate=True`). Set `accelerate="python"` to skip XTDDFT's C++ and CUDA kernels while keeping eligible Python optimizations such as RI projection, derivative caches and batched transition dipoles. NumPy, CuPy and the underlying libraries still run on the selected backend. Use `accelerate=False` for the reference implementation. Geometry optimization and finite-difference NACs carry the setting to displaced geometries.
+
+The derivative `engine` is independent. Gradients support `"manual"` (default) and `"ad"`. NACs also support `"fd"` (default). These choices leave the Davidson backend unchanged. Geometry optimization and MECI retain their manual analytic derivatives in every acceleration mode.
+
+### Budgets and recovery
+
+`pair_mib` controls the response projection. `derivative_mib` controls derivative workspaces. Each accepts a positive MiB limit, zero to disable the corresponding cache, or `"auto"` to plan each request using two thirds of available memory. The limits cover additional arrays. They do not cap the entire process. For the older XTDA CPU caches, set `ri_k_mib` or `ao_cache_mib` and omit `pair_mib`. Use `batch_size` or `davidson_matvec_batch_size` for the same Davidson batch setting.
+
+A missing library selects the original response on the same device. The next request tries loading it again. Check `td.cache_info` for `native_unavailable`. Invalid shapes, missing required symbols and unrelated kernel errors propagate. Call `XTDDFT.utils.native.library(False)` for CPU or `library(True)` for CUDA to diagnose a load failure.
+
+When an eligible single-GPU RI-JK request runs out of memory, the solver releases the failed cache and retries with blocked three-center integrals. A matvec replays the affected batch. A solver workspace failure restarts the solve once. A gradient or NAC restarts the request. Check `cache_info` or `derivative_info` for `gpu_oom`. Subsequent requests plan again. Allocation failure at the minimum workspace still raises an error.
+
+The specialized first-order GPU adjoint requires GPU4PySCF 1.9.4, real full-rank RI-JK factors and a supported fixed-grid hybrid GGA reference. Other cases retain the applicable general path. The Python and native operators use FP64. The original Davidson convergence settings remain in effect.
+
+### Source map and regression tests
+
+The operator selection is in `XTDDFT/xtda.py`, `sf_tda_up.py` and `xsf_tda_down.py`. The shared modules in `utils/` handle RI projection and retries (`ri_response.py`), grid work (`response_grid.py`), CPU contractions (`cpu_response.py`) and the FP64 library (`native.py`, `response_kernels.cpp`).
+
+Follow gradients and NACs from `XTDDFT/grad/df_response.py` to `df_integrals.py`. The GPU adjoint and shared property calculations live in `XTDDFT/ad_property/gpu/`. The original SOCSI, SSC and ZFS classes select the corresponding magnetic contractions.
+
+Wavefunction overlaps use `utils/overlap/wavefunction.py` to group amplitudes, `utils/overlap/basis.py` for spin coefficients and `utils/overlap/determinant.py` for the contraction. The [NAC guide](nac.md#wavefunction-overlaps) explains the phase convention and fallback to direct minors.
+
+Run `make check` for synthetic data and `make test` to build and require a working CPU library. Neither command performs SCF calculations. The synthetic comparison sets the same residual tolerance on both sides for the duration of the test. It checks the response, excitation energies, residuals and subspace overlap for near-degenerate roots.
+
+Python-only molecular cases run without a compiled XTDDFT library. Build the matching library for native cases. The CPU cases use diethylcarbene. The GPU cases require one visible CUDA device and include DNC memory recovery. The DNC test allows an extra 1 GiB before projection and 3 GiB after derivative planning.
+
+```bash
+python -m pytest -q system_tests/test_acceleration_molecular.py -m "not gpu"
+python -m pytest -q system_tests/test_acceleration_molecular.py -m gpu
+```

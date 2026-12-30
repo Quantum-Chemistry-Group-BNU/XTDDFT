@@ -143,7 +143,7 @@ def write_nto_cubes(
 
     Parameters
     ----------
-    method : XTDA or SF_TDA_up or XSF_TDA_down
+    method : ``XTDA`` or ``SF_TDA_up`` or ``XSF_TDA_down``
         Completed response solver after calling ``kernel()``.
     state_f : int, default=1
         Final physical state label (``0`` denotes the reference state for XTDA).

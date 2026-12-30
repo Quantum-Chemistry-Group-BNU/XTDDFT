@@ -38,7 +38,7 @@ def nuc_grad_method(td, state=1):
 
     Parameters
     ----------
-    td : XTDA or SF_TDA_up or XSF_TDA_down
+    td : ``XTDA`` or ``SF_TDA_up`` or ``XSF_TDA_down``
         Completed response solver after calling ``td.kernel()``.
     state : int, default=1
         One-based excited-state index.

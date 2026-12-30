@@ -87,7 +87,7 @@ if not opt.converged:
 print(opt.history[-1].state, opt.history[-1].energy)
 ```
 
-At each trial geometry, the optimizer selects the largest absolute overlap with the last accepted root after projecting its amplitudes into the new orbitals. This follows electronic character. Set `track_states=False` to follow a fixed energy index. Inspect the overlap near degeneracies, where a single root can be ambiguous.
+Both optimizers use V3 many-electron overlaps for supported restricted references. UKS and finite-spin XSF without the traceless OO projection use projected amplitudes. Single-state optimization selects the largest absolute overlap with the last accepted root. MECI compares the two-state subspaces for a pair of excited roots. Set `track_states=False` to follow a fixed energy index. Inspect the overlap near degeneracies, where a single root can be ambiguous.
 
 Only accepted geometries enter the XYZ file and `history`. The step table reports the root, overlap, energy change (Ha), RMS and maximum gradients (Ha/Bohr), and aligned RMS and maximum displacements (Å). Check `converged` before using the last energy. Use `td_opt` and `history[-1].state` for final properties.
 
@@ -147,7 +147,7 @@ mol_opt = meci.kernel()
 print("Converged:", meci.converged, "Final gap (Ha):", meci.history[-1].gap)
 ```
 
-For a GPU calculation, call `set_backend("gpu")` before building the GPU4PySCF reference and keep that backend active through `meci.kernel()`. Set `davidson_backend="gpu"` on the TDA solver to run Davidson on the same device. MECI inherits the solver settings at each geometry. The GPU handles the electronic gradients, analytic NACs and overlap contractions for root tracking. The CPU handles root selection and geometry updates. The small-gap cutoff and branching-plane fallback are unchanged.
+For a GPU calculation, call `set_backend("gpu")` before building the GPU4PySCF reference and keep that backend active through `meci.kernel()`. Set `davidson_backend="gpu"` on the TDA solver to run Davidson on the same device. MECI inherits the solver settings at each geometry. The GPU handles the electronic gradients, analytic NACs and batched V3 contractions. The CPU handles occupied-space minors, root selection and geometry updates. The small-gap cutoff and branching-plane fallback are unchanged.
 
 MECI checks the full pool of candidate roots for convergence and finite values before tracking. If a buffer root fails, reconverge the response before starting the optimization. State 0 remains the reference for spin-conserving intersections.
 

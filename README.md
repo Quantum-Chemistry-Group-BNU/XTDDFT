@@ -59,7 +59,34 @@ tests to use the CPU backend for reproducible local and GitHub Actions runs.
 default (`davidson_verbose=True`). Pass `davidson_verbose=False` to silence
 the Davidson or Krylov solver log. The same option is available on `SOCSI`
 and the finite-difference gradient and NAC helpers. Displaced NAC solves
-inherit the setting from the reference XTDA solver.
+inherit the setting from the reference solver.
+
+## Automatic molecular acceleration
+
+The standard solvers select the available FP64 kernels for each calculation.
+For example, `XTDA(mf)` handles both restricted and unrestricted orbitals.
+The original imports, Davidson defaults and energy units are unchanged.
+
+The native kernels are optional. To enable them, run the command for your
+backend from the root of an editable checkout.
+
+```bash
+make cpu                       # C++20 and BLAS
+make cuda ARCH=sm_80           # set ARCH for your CUDA device
+```
+
+All three TDA solvers and `SOCSI` accept the same `accelerate` option.
+
+| Setting | Behavior |
+| --- | --- |
+| `True` (default) | Select supported optimizations automatically and fall back when needed. |
+| `"python"` | Keep Python optimizations and skip XTDDFT's C++ and CUDA kernels, even after building them. |
+| `False` | Use the reference implementation on the same backend. |
+
+For example, `td = XTDA(mf, accelerate="python")` still uses NumPy or CuPy.
+Use `engine` on the gradient or NAC driver to select a derivative method.
+Changing `accelerate` leaves the device and derivative method unchanged.
+See [memory limits and recovery](docs/source/guide/performance.md#optional-molecular-acceleration).
 
 ## Response methods
 
@@ -322,6 +349,26 @@ grids. Existing `analytic_*` methods remain available. The
 `PropertyDriver([xtda, sf, xsf], ...).kernel()` for shared orbital response
 and [two-root GPU calculations](examples/molecule/CH2/ad_property/run.py).
 
+## Cross-geometry wavefunction overlaps
+
+After solving two molecular geometries with the same restricted model
+(`XTDA`, `SF_TDA_up` or `XSF_TDA_down`), use
+
+```python
+W = left.overlap(right)
+w12 = W[1, 2]  # left root 1 against right root 2
+```
+
+The NumPy matrix includes reference state 0 and preserves root order and
+phase. Both `accelerate=True` and `accelerate="python"` group virtual orbitals
+and reuse unchanged determinant coefficients. Set `accelerate=False` on either
+solver for the original V3 contraction on the CPU. Both geometry optimization
+and MECI use these overlaps for state tracking on supported references.
+They use projected amplitudes for Davidson guesses and for tracking when
+V3 is unavailable, including UKS.
+The [NAC guide](docs/source/guide/nac.md#wavefunction-overlaps)
+describes the restrictions, fallback and phase convention.
+
 ## Non-adiabatic couplings
 
 [Molecular NACs](docs/source/guide/nac.md) run on CPU and GPU. Set the backend
@@ -346,10 +393,14 @@ vectors = nac.kernel()
 coupling_01 = vectors[(0, 1)]  # shape: (mol.natm, 3), unit: bohr^-1
 ```
 
-The driver aligns molecular orbitals and excited-state amplitudes at displaced
-geometries before applying the central finite difference. Excited-state labels
+The default `method="amplitude"` aligns molecular orbitals and excited-state
+amplitudes at displaced geometries before applying the central finite difference. Excited-state labels
 refer to the original `td.kernel()` solution. Finite-spin XSF-TDA requires the
 untruncated excitation space with the traceless OO projection (`remove=True`).
+
+For real molecular ROKS or ROHF, `td.nac_method(pairs=[(1, 2)], method="overlap").kernel()`
+uses central differences of phase-aligned many-electron overlaps, keeping the
+root order at each displacement. This option only applies to `engine="fd"`.
 
 ### Analytic unrestricted SF-TDA
 

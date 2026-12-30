@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 project = "XTDDFT"
 author = "XTDDFT developers"
 copyright = "2026, XTDDFT developers"
-release = "0.1.0"
-version = "0.1.0"
+release = "0.2.0"
+version = release
 
 extensions = [
     "myst_nb",
@@ -77,7 +77,7 @@ for _sub in ("XTDDFT", "utils"):
     shutil.copytree(
         ROOT / _sub,
         AUTOAPI_STAGE / _sub,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store"),
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.so", ".DS_Store"),
     )
 if str(AUTOAPI_STAGE.parent) not in sys.path:
     sys.path.insert(0, str(AUTOAPI_STAGE.parent))
@@ -145,3 +145,13 @@ suppress_warnings = [
     "autoapi.python_import_resolution",
     "mystnb.unknown_mime_type",
 ]
+
+
+def _skip_meci_alias(app, what, name, obj, skip, options):
+    # The module and its re-exported class share a name. Index the class in its module.
+    if what == "class" and name == "XTDDFT.XTDDFT.optimize.MECI":
+        return True
+
+
+def setup(app):
+    app.connect("autoapi-skip-member", _skip_meci_alias)

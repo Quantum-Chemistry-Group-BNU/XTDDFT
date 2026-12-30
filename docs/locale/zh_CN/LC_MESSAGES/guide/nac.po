@@ -398,9 +398,21 @@ msgid "Finite-difference `td.nac_method(...)`"
 msgstr "有限差分 `td.nac_method(...)`"
 
 #: ../../source/guide/nac.md:82
-msgid "ROKS only (rejects pure ROHF via `_reference_family`)"
-msgstr "仅限 ROKS（通过 `_reference_family` 拒绝纯 ROHF）"
+msgid "ROKS, also ROHF with `method=\"overlap\"`"
+msgstr "ROKS，`method=\"overlap\"` 还支持 ROHF"
 
 #: ../../source/guide/nac.md:82
-msgid "No (ROKS driver)"
-msgstr "不支持（ROKS 驱动）"
+msgid "No (restricted references only)"
+msgstr "不支持（仅限限制性参考态）"
+
+msgid "Wavefunction overlaps"
+msgstr "波函数重叠"
+
+msgid "Call `left.overlap(right)` after both solves. Rows and columns index the left and right states, including reference state 0. The NumPy result preserves phases and root order. The two solvers must use the same restricted molecular model and the same closed and open shell counts. Their root counts may differ. For spin flips the reference-to-excited blocks vanish. Finite-spin XSF requires at least two open shells, the full excitation space and `remove=True`."
+msgstr "两次求解完成后调用 `left.overlap(right)`。返回的 NumPy 矩阵保留原始相位和根顺序，行、列分别对应左、右态，均包含参考态 0。两侧须使用同一限制性分子模型，闭壳层和单占轨道数分别相同，根数可以不同。自旋翻转态与参考态的重叠为零。有限自旋 XSF 要求至少两个单占轨道、完整激发空间和 `remove=True`。"
+
+msgid "V3 evaluates Slater determinant overlaps using the Schur complement and complementary minors. The grouped implementation batches virtuals on NumPy or CuPy, retains small occupied-space operations on the CPU and checks amplitudes before cache reuse. If either solver disables acceleration or the grouped workspace runs out of memory, the original CPU implementation takes over. A smallest singular value below `1e-2` in the occupied MO block triggers direct minors. Geometry optimization and MECI use the excited-state block for tracking when V3 is supported."
+msgstr "V3 通过 Schur 补和互补子式计算 Slater 行列式重叠。优化实现用 NumPy 或 CuPy 批量处理虚轨道，占据空间的小矩阵计算保留在 CPU 上，复用缓存前检查振幅。任一侧关闭加速或分组计算内存不足时，回退到原始 CPU 实现。占据 MO 子块最小奇异值低于 `1e-2` 时直接计算子行列式。在支持 V3 的体系中，激发态几何优化和 MECI 都使用激发态重叠子矩阵跟踪态。"
+
+msgid "For real ROKS or ROHF wavefunctions, `td.nac_method(pairs=[(1, 2)], method=\"overlap\").kernel()` aligns each displaced column by the sign of its diagonal overlap, then antisymmetrizes the central difference. A diagonal magnitude below `align_threshold` issues a warning. Inspect possible root exchanges before using the result. Only `engine=\"fd\"` accepts this option. The default `method=\"amplitude\"` follows the orbital alignment procedure below."
+msgstr "对于实 ROKS 或 ROHF 波函数，`td.nac_method(pairs=[(1, 2)], method=\"overlap\").kernel()` 根据对角重叠的符号调整位移构型各列的相位，然后将中心差分反对称化。对角重叠的绝对值低于 `align_threshold` 时会发出警告，使用结果前请检查是否发生根交换。此选项仅适用于 `engine=\"fd\"`。默认的 `method=\"amplitude\"` 使用下述轨道对齐流程。"

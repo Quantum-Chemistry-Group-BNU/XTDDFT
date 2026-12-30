@@ -118,6 +118,14 @@ For ALDA0, only the transverse kernel uses the density component alone.
 The longitudinal GGA response retains the density gradients on the same grid.
 The Fock responses inside GMRES still evaluate their own grid contributions.
 
+## Wavefunction overlaps
+
+Call `left.overlap(right)` after both solves. Rows and columns index the left and right states, including reference state 0. The NumPy result preserves phases and root order. The two solvers must use the same restricted molecular model and the same closed and open shell counts. Their root counts may differ. For spin flips the reference-to-excited blocks vanish. Finite-spin XSF requires at least two open shells, the full excitation space and `remove=True`.
+
+V3 evaluates Slater determinant overlaps using the Schur complement and complementary minors. The grouped implementation batches virtuals on NumPy or CuPy, retains small occupied-space operations on the CPU and checks amplitudes before cache reuse. If either solver disables acceleration or the grouped workspace runs out of memory, the original CPU implementation takes over. A smallest singular value below `1e-2` in the occupied MO block triggers direct minors. Geometry optimization and MECI use the excited-state block for tracking when V3 is supported.
+
+For real ROKS or ROHF wavefunctions, `td.nac_method(pairs=[(1, 2)], method="overlap").kernel()` aligns each displaced column by the sign of its diagonal overlap, then antisymmetrizes the central difference. A diagonal magnitude below `align_threshold` issues a warning. Inspect possible root exchanges before using the result. Only `engine="fd"` accepts this option. The default `method="amplitude"` follows the orbital alignment procedure below.
+
 ## Finite-Difference NAC Driver
 
 For cross-checking analytic NACs or handling routes without an analytic driver, call `td.nac_method(...)`:
@@ -146,4 +154,4 @@ Finite-spin `XSF_TDA_down` finite-difference NACs require an untruncated excitat
 | NAC Path | ROKS/ROHF | UKS/UHF | CPU / GPU | Molecular / PBC |
 | --- | :---: | :---: | :---: | :---: |
 | Native `AnalyticNAC` (`XTDA`, `SF_TDA_up`, `XSF_TDA_down`) | Yes (`SA>0` needs `remove=True`) | Yes (`XSF_TDA_down` needs `SA=0, remove=False`) | CPU and GPU | Molecular only |
-| Finite-difference `td.nac_method(...)` | ROKS only (rejects pure ROHF via `_reference_family`) | No (ROKS driver) | CPU and GPU | Molecular only |
+| Finite-difference `td.nac_method(...)` | ROKS, also ROHF with `method="overlap"` | No (restricted references only) | CPU and GPU | Molecular only |

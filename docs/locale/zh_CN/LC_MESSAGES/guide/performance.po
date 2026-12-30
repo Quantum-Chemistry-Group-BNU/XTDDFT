@@ -227,3 +227,161 @@ msgstr "`aux_block_size=None` 按本次调用的密度批量、可用主存及 G
 #: ../../source/guide/performance.md:52
 msgid "CPU one-center SOMF uses per-atom blocks in `auto` mode and falls back to `direct` if the blocks exceed the memory budget."
 msgstr "CPU 单中心 SOMF 的 `auto` 模式按原子分块。分块超出内存预算时改用 `direct`。"
+
+#: ../../source/guide/performance.md:112
+msgid "Optional molecular acceleration"
+msgstr "可选的分子计算加速"
+
+#: ../../source/guide/performance.md:114
+msgid "Build and select a solver"
+msgstr "构建与选择求解器"
+
+#: ../../source/guide/performance.md:116
+msgid ""
+"Install the checkout in editable mode with the test dependencies. Build only the library for "
+"the backend you plan to use. The portable wheel includes the kernel source and excludes "
+"machine-specific binaries."
+msgstr "请以可编辑模式安装项目和测试依赖，再按所用后端构建对应的动态库。通用 wheel 包中包含内核源码，不包含与本机绑定的二进制文件。"
+
+#: ../../source/guide/performance.md:124
+msgid ""
+"The CPU build uses a C++20 compiler and BLAS. On macOS it selects Accelerate. Override `BLAS` "
+"to select a different provider and `OMPFLAGS` to enable OpenMP. The CUDA build uses NVCC and "
+"cuBLAS. Set `ARCH` to the target device. Rebuild with `make -B cpu` or `make -B cuda` after "
+"changing compiler options."
+msgstr ""
+"CPU 构建需要支持 C++20 的编译器和 BLAS。macOS 默认使用 Accelerate。可通过 `BLAS` 指定其他实现，用 `OMPFLAGS` 开启 "
+"OpenMP。CUDA 构建使用 NVCC 和 cuBLAS。请按目标设备设置 `ARCH`。更改编译参数后用 `make -B cpu` 或 `make -B cuda` 重新构建。"
+
+#: ../../source/guide/performance.md:126
+msgid ""
+"Select the backend before constructing the reference. Given a converged molecular high-spin "
+"ROKS reference with real orbitals and RI-JK, compute three roots, the first excited-state "
+"gradient and one non-adiabatic coupling."
+msgstr "请在构建参考态之前选择计算后端。以下示例使用已收敛的高自旋分子 ROKS 参考态、实轨道和 RI-JK，计算三个激发态、第一激发态的梯度以及一对态之间的非绝热耦合。"
+
+#: ../../source/guide/performance.md:142
+msgid ""
+"Use `XTDA(uks)` for separate alpha and beta orbitals (UTDA). Use `SF_TDA_up(mf, method=0)` and"
+" `XSF_TDA_down(mf, method=0, SA=3)` for the two ALDA0 spin-flip sectors. The reference is "
+"state 0. Excited roots start at 1. The solver returns eV and stores Hartree in `td.e`. "
+"Gradient and NAC units are Hartree/bohr and inverse bohr."
+msgstr ""
+"α 和 β 轨道独立时（UTDA）使用 `XTDA(uks)`。ALDA0 的两种自旋翻转分别使用 `SF_TDA_up(mf, method=0)` 和 "
+"`XSF_TDA_down(mf, method=0, SA=3)`。参考态编号为 0，激发态从 1 开始。求解器返回 eV，`td.e` 中保存 Hartree。梯度单位为 "
+"Hartree/bohr，非绝热耦合的单位为 bohr 的倒数。"
+
+#: ../../source/guide/performance.md:144
+msgid ""
+"For two gradients and the coupling on the same signed eigenvectors, call `td.analytic_pair(1, "
+"2)`. For several sectors sharing one SCF, use `PropertyDriver([td, sf, xsf], (\"gradient\", "
+"\"nac\"), pairs=(1, 2)).kernel()`. Joint GPU acceleration requires supported restricted "
+"references. It does not extend to unrestricted orbitals or periodic cells."
+msgstr ""
+"使用相位一致的本征矢同时求两个梯度和一个非绝热耦合时，调用 `td.analytic_pair(1, 2)`。多种方法共用同一个 SCF 对象时，可调用 "
+"`PropertyDriver([td, sf, xsf], (\"gradient\", \"nac\"), pairs=(1, 2)).kernel()`。GPU "
+"联算加速要求使用支持的受限参考态，不适用于非受限轨道或周期体系。"
+
+#: ../../source/guide/performance.md:146
+msgid "All three solvers and `SOCSI` select optimizations automatically by default (`accelerate=True`). Set `accelerate=\"python\"` to skip XTDDFT's C++ and CUDA kernels while keeping eligible Python optimizations such as RI projection, derivative caches and batched transition dipoles. NumPy, CuPy and the underlying libraries still run on the selected backend. Use `accelerate=False` for the reference implementation. Geometry optimization and finite-difference NACs carry the setting to displaced geometries."
+msgstr "三个求解器和 `SOCSI` 默认自动选择优化路径（`accelerate=True`）。使用 `accelerate=\"python\"` 跳过 XTDDFT 自带的 C++ 和 CUDA 内核，保留满足条件的 RI 投影、导数缓存和批量跃迁偶极矩计算等 Python 优化。NumPy、CuPy 和底层库仍按所选后端运行。使用 `accelerate=False` 可对照原版实现。几何优化和有限差分 NAC 在位移后沿用该设置。"
+
+msgid "The derivative `engine` is independent. Gradients support `\"manual\"` (default) and `\"ad\"`. NACs also support `\"fd\"` (default). These choices leave the Davidson backend unchanged. Geometry optimization and MECI retain their manual analytic derivatives in every acceleration mode."
+msgstr "导数算法由 `engine` 独立选择。梯度支持手写解析公式 `\"manual\"`（默认）和自动微分 `\"ad\"`。NAC 还支持有限差分 `\"fd\"`（默认）。这些设置不改变 Davidson 后端。激发态几何优化和 MECI 在各加速模式下均沿用手写解析导数。"
+
+#: ../../source/guide/performance.md:148
+msgid "Budgets and recovery"
+msgstr "内存预算与自动回退"
+
+#: ../../source/guide/performance.md:150
+msgid ""
+"`pair_mib` controls the response projection. `derivative_mib` controls derivative workspaces. "
+"Each accepts a positive MiB limit, zero to disable the corresponding cache, or `\"auto\"` to "
+"plan each request using two thirds of available memory. The limits cover additional arrays. "
+"They do not cap the entire process. For the older XTDA CPU caches, set `ri_k_mib` or "
+"`ao_cache_mib` and omit `pair_mib`. Use `batch_size` or `davidson_matvec_batch_size` for the "
+"same Davidson batch setting."
+msgstr ""
+"`pair_mib` 控制响应投影，`derivative_mib` 控制导数工作区。二者都可取正数（单位 MiB）、0（关闭该项缓存）或 "
+"`\"auto\"`（每次请求按当前可用内存的三分之二规划）。预算针对新增数组，无法限制整个进程的总用量。使用 XTDA 原有的 CPU 缓存时，设置 `ri_k_mib` 或 "
+"`ao_cache_mib` 并省略 `pair_mib`。Davidson 批大小可以用 `batch_size` 或 `davidson_matvec_batch_size` 指定。"
+
+#: ../../source/guide/performance.md:152
+msgid ""
+"A missing library selects the original response on the same device. The next request tries "
+"loading it again. Check `td.cache_info` for `native_unavailable`. Invalid shapes, missing "
+"required symbols and unrelated kernel errors propagate. Call "
+"`XTDDFT.utils.native.library(False)` for CPU or `library(True)` for CUDA to diagnose a load "
+"failure."
+msgstr ""
+"动态库无法加载时，程序在同一设备上调用原版响应，下次请求重新尝试加载。可在 `td.cache_info` 中查看 "
+"`native_unavailable`。数组形状错误、缺少必要符号和其他内核错误仍会抛出。诊断 CPU 库的加载问题可调用 "
+"`XTDDFT.utils.native.library(False)`，CUDA 库使用 `library(True)`。"
+
+#: ../../source/guide/performance.md:154
+msgid ""
+"When an eligible single-GPU RI-JK request runs out of memory, the solver releases the failed "
+"cache and retries with blocked three-center integrals. A matvec replays the affected batch. A "
+"solver workspace failure restarts the solve once. A gradient or NAC restarts the request. "
+"Check `cache_info` or `derivative_info` for `gpu_oom`. Subsequent requests plan again. "
+"Allocation failure at the minimum workspace still raises an error."
+msgstr ""
+"受支持的单卡 RI-JK "
+"计算出现显存不足时，程序释放失败的缓存，改用分块三中心积分重试。矩阵向量乘法仅重算受影响的批次。求解器工作区分配失败时重新求解一次。梯度或非绝热耦合会重新执行整次请求。可在 "
+"`cache_info` 或 `derivative_info` 中查看 `gpu_oom`。下次请求重新规划，若最小工作区仍无法分配则抛出异常。"
+
+#: ../../source/guide/performance.md:156
+msgid ""
+"The specialized first-order GPU adjoint requires GPU4PySCF 1.9.4, real full-rank RI-JK factors"
+" and a supported fixed-grid hybrid GGA reference. Other cases retain the applicable general "
+"path. The Python and native operators use FP64. The original Davidson convergence settings "
+"remain in effect."
+msgstr ""
+"GPU 专用一阶伴随路径需要 GPU4PySCF 1.9.4、实数全秩 RI-JK 因子和受支持的固定格点杂化 GGA 参考态。其他情况按适用条件走通用路径。Python 和原生算子均使用"
+" FP64，保持原版 Davidson 收敛设置。"
+
+#: ../../source/guide/performance.md:158
+msgid "Source map and regression tests"
+msgstr "源码导航与回归测试"
+
+#: ../../source/guide/performance.md:160
+msgid ""
+"The operator selection is in `XTDDFT/xtda.py`, `sf_tda_up.py` and `xsf_tda_down.py`. The "
+"shared modules in `utils/` handle RI projection and retries (`ri_response.py`), grid work "
+"(`response_grid.py`), CPU contractions (`cpu_response.py`) and the FP64 library (`native.py`, "
+"`response_kernels.cpp`)."
+msgstr ""
+"在 `XTDDFT/xtda.py`、`sf_tda_up.py` 和 `xsf_tda_down.py` 中选择响应算子。`utils/` 下的共享模块分别负责 RI "
+"投影及重试（`ri_response.py`）、格点计算（`response_grid.py`）、CPU 收缩（`cpu_response.py`）和 FP64 "
+"动态库（`native.py`、`response_kernels.cpp`）。"
+
+#: ../../source/guide/performance.md:162
+msgid ""
+"Follow gradients and NACs from `XTDDFT/grad/df_response.py` to `df_integrals.py`. The GPU "
+"adjoint and shared property calculations live in `XTDDFT/ad_property/gpu/`. The original "
+"SOCSI, SSC and ZFS classes select the corresponding magnetic contractions."
+msgstr ""
+"可从 `XTDDFT/grad/df_response.py` 和 `df_integrals.py` 了解梯度和 NAC 的计算过程。GPU 伴随和性质联算位于 "
+"`XTDDFT/ad_property/gpu/`。原版 SOCSI、SSC、ZFS 类各自选择适合的磁性质收缩。"
+
+#: ../../source/guide/performance.md:164
+msgid ""
+"Run `make check` for synthetic data and `make test` to build and require a working CPU "
+"library. Neither command performs SCF calculations. The synthetic comparison sets the same "
+"residual tolerance on both sides for the duration of the test. It checks the response, "
+"excitation energies, residuals and subspace overlap for near-degenerate roots."
+msgstr ""
+"`make check` 用合成数据测试。`make test` 会构建 CPU 库并要求其可以加载。两条命令均不执行 SCF "
+"计算。合成对照只在测试期间为两版指定同一残差要求，比较响应、激发能、残差和近简并态的子空间重叠。"
+
+#: ../../source/guide/performance.md:166
+msgid ""
+"Python-only molecular cases run without a compiled XTDDFT library. Build the matching library for native cases. The CPU cases use "
+"diethylcarbene. The GPU cases require one visible CUDA device and include DNC memory recovery."
+" The DNC test allows an extra 1 GiB before projection and 3 GiB after derivative planning."
+msgstr ""
+"纯 Python 分子用例无需编译 XTDDFT 动态库。原生用例需要先构建对应后端的动态库。CPU 用例使用二乙基卡宾。GPU 用例要求只有一张可见的 CUDA 设备，包含 DNC 显存不足后的回退与恢复。DNC 在投影前允许新增 1 "
+"GiB，在导数规划后允许新增 3 GiB。"
+
+msgid "Wavefunction overlaps use `utils/overlap/wavefunction.py` to group amplitudes, `utils/overlap/basis.py` for spin coefficients and `utils/overlap/determinant.py` for the contraction. The [NAC guide](nac.md#wavefunction-overlaps) explains the phase convention and fallback to direct minors."
+msgstr "波函数重叠由 `utils/overlap/wavefunction.py` 对振幅分组，`utils/overlap/basis.py` 生成自旋系数，`utils/overlap/determinant.py` 完成收缩。[NAC 指南](nac.md#wavefunction-overlaps) 介绍了相位约定和直接计算子行列式的回退条件。"

@@ -11,8 +11,9 @@ from pyscf.dft import libxc
 print(libxc.libxc_version(), libxc.max_deriv_order("PBE0"))
 ```
 
-[`gpu_derivatives`](../__init__.py) 需要带有四阶接口的 GPU4PySCF。这里保存已在
-GPU4PySCF 1.9.4、CUDA 12.4、A100 和 A800 上验证的安装材料。它们用于独立的 GPU4PySCF
+通过 `PropertyDriver` 请求高阶性质时，缺少 CUDA 扩展或积分接口版本不匹配会自动转到通用求解器。
+主机库和泛函仍须支持请求的导数阶数。显式调用 [`gpu_derivatives`](../__init__.py) 需要带有四阶接口的 GPU4PySCF。这里保存已在
+GPU4PySCF 1.9.4、CUDA 12.4、A30、A100 和 A800 上验证的安装材料。它们用于独立的 GPU4PySCF
 环境，安装 XTDDFT 不会自动修改该环境。通过 [Python 接口](libxc4.py) 调用独立的
 CUDA Libxc 7.2.2，并为该库创建及释放自己的泛函句柄。四阶泛函偏导数由 Libxc 计算，
 梯度变量变换和核坐标链式法则用 CuPy 完成。
