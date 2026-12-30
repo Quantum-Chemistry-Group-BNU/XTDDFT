@@ -137,7 +137,7 @@ class _RIRS:
         dms, single = _normalize_dm(dm, xp)
         if dms.shape[1:] != (self.cell.nao, self.cell.nao):
             raise ValueError("Density matrix dimensions do not match the cell")
-        key = _omega_key(omega)
+        key = _omega_key(self.cell.omega if omega is None else omega)
         v = self.build(key)
         x = self.x
         dtype = xp.result_type(dms.dtype, x.dtype)

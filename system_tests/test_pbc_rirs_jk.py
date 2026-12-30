@@ -46,6 +46,18 @@ def test_batched_jk(cell, omega, hermi):
     np.testing.assert_allclose(j0, j[0], atol=1e-10)
 
 
+def test_implicit_cell_range(cell):
+    ri = install_pbc_rirs_jk(dft.ROKS(cell))
+    dm = np.eye(cell.nao)
+    full = ri.get_jk(dm, exxdiv="ewald")
+    short = ri.get_jk(dm, omega=-0.11, exxdiv="ewald")
+    assert not np.allclose(short[1], full[1])
+    with cell.with_range_coulomb(-0.11):
+        np.testing.assert_allclose(ri.get_jk(dm, exxdiv="ewald"), short)
+        np.testing.assert_allclose(ri.get_jk(dm, omega=0.0, exxdiv="ewald"), full)
+    np.testing.assert_allclose(ri.get_jk(dm, exxdiv="ewald"), full)
+
+
 @pytest.mark.parametrize("omega", [0.0, -0.11])
 def test_gdf(cell, omega):
     mf = dft.ROKS(cell, xc="hse06").density_fit()
