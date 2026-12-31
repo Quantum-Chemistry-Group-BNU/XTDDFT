@@ -81,6 +81,23 @@ Use `load` to require an existing compatible cache, `auto` to rebuild missing or
 
 Custom Gamma-point writers must cover every AO-pair column exactly once. Blocks may arrive out of order but must share one dtype. Overlaps, gaps and mixed dtypes abort the write. Both Gamma-point and molecular CDERI builders validate the new file before replacing the previous cache.
 
+## Real-Space Separable J/K
+
+For iterative `XTDA`, `SF_TDA_up` and `XSF_TDA_down` on a three-dimensional Gamma-point cell, RI-RS (ISDF) fits AO products on the periodic FFT grid. It builds no three-center CDERI and writes no HDF5 cache. Install it after SCF or checkpoint loading, on the device used for response.
+
+```python
+from XTDDFT.utils.pbc_rirs_jk import install_pbc_rirs_jk
+
+response_mf = mf.copy()
+install_pbc_rirs_jk(response_mf, ratio=24)
+xsf = XSF_TDA_down(response_mf, method=0, SA=3, davidson=True, davidson_backend="gpu")
+energies_ev, vectors = xsf.kernel(nstates=6)
+```
+
+`ratio` (default 24) caps the number of interpolation points per AO. Converge `cell.mesh` first, then increase `ratio` and compare the roots of interest. A small ratio can split degeneracies or introduce spurious roots. The backend builds each Coulomb range on first use, including full-range exchange and HSE06 short-range exchange. It supports `exxdiv="ewald"` and `None`.
+
+With $P$ points, the fit retains $P \times N_\mathrm{AO}$ orbital values and a $P \times P$ interaction matrix per range. Construction also needs a temporary $N_\mathrm{grid} \times P$ interpolation table. Start from a fresh checkpoint reference to avoid retaining SCF integrals. Leave `df_cache` off and reinstall after changing the cell.
+
 ## Periodic Support Matrix
 
 | PBC Capability | CPU (PySCF PBC) | GPU (GPU4PySCF PBC) | Notes |
@@ -89,5 +106,6 @@ Custom Gamma-point writers must cover every AO-pair column exactly once. Blocks 
 | Multi-$k$ (`KROKS` / `KUKS`) | No | No | Raises `NotImplementedError` |
 | Out-of-core CDERI cache build (`pbc_cderi_outcore`) | No (requires GPU4PySCF) | Yes | Uses `gpu4pyscf.pbc.df.rsdf_builder` |
 | Streaming JK from existing HDF5 cache | Yes (`use_gpu=False`) | Yes (`use_gpu=True`) | Patches `mf.with_df.get_jk` |
+| RI-RS J/K | Yes | Yes | 3D Gamma-point Davidson response |
 | Symmetry analysis (`spglib`) & NTO cubes | Yes | Partial (cast `td.e`/`td.v` to CPU for symmetry) | `pbc_chk_to_molden.py` also provided |
 | Analytic gradients / NAC / MECI / SOC-SI | No | No | Molecular systems only |
